@@ -2442,7 +2442,8 @@ SELECT 'raw_profile',
        MAX(CASE WHEN key='raw_batch_query_returned_points' THEN value END)
   FROM timeless_stats('em');
 BEGIN;
-INSERT INTO em(em) VALUES (readfile('$E34BLOB'));
+INSERT INTO em(name, ts, value, labels)
+  VALUES ('cpu', 30, 4.5, '{"host":"web-1","env":"prod"}');
 SELECT 'raw_frame_tx', length(frame)
   FROM timeless_raw_frame('em','cpu','{"host":{"re":"web-.*"}}',0,30,4);
 ROLLBACK;
@@ -2464,7 +2465,7 @@ check_eq "raw frame emits one versioned columnar blob for all non-empty series" 
 $'raw_frame|60|54524631010000000200000000000000\nraw_frame_limit|60\nempty_frame|0'
 check_eq "raw frame work limits preserve transaction and rollback visibility" \
   "$(grep -E '^raw_frame_(tx|rollback)\|' <<<"$got")" \
-$'raw_frame_tx|92\nraw_frame_rollback|60'
+$'raw_frame_tx|76\nraw_frame_rollback|60'
 check_eq "packed raw stats expose candidates, decode, bytes, and returned work" \
   "$(grep '^raw_profile|' <<<"$got")" \
   'raw_profile|4|3|3|1|6|6'
@@ -2598,25 +2599,25 @@ SQL
 check_eq "aggregate sees buffered rows and count stays SQLite INTEGER" \
   "$(grep '^buffered|' <<<"$got")" \
 'buffered|{"env":"dev","host":"b"}|integer|2
-buffered|{"env":"prod","host":"a"}|integer|4'
+buffered|{"env":"prod","host":"a"}|integer|3'
 check_eq "aggregate transaction visibility rolls back exactly" \
   "$(grep -E '^(txn|rollback)\|' <<<"$got")" \
-$'txn|111.0\nrollback|11.0'
+$'txn|108.0\nrollback|8.0'
 check_eq "all native scalar operations and duplicate timestamps" \
   "$(grep '^native|' <<<"$got")" \
 'native|avg|{"env":"dev","host":"b"}|1.0
-native|avg|{"env":"prod","host":"a"}|2.75
+native|avg|{"env":"prod","host":"a"}|2.6666666666666665
 native|count|{"env":"dev","host":"b"}|2
-native|count|{"env":"prod","host":"a"}|4
+native|count|{"env":"prod","host":"a"}|3
 native|max|{"env":"dev","host":"b"}|6.0
 native|max|{"env":"prod","host":"a"}|5.0
 native|min|{"env":"dev","host":"b"}|-4.0
 native|min|{"env":"prod","host":"a"}|1.0
 native|sum|{"env":"dev","host":"b"}|2.0
-native|sum|{"env":"prod","host":"a"}|11.0'
+native|sum|{"env":"prod","host":"a"}|8.0'
 check_eq "aggregate bounds, matcher, and empty omission" \
   "$(grep -E '^(partial|regex|empty_)' <<<"$got")" \
-'partial|{"env":"prod","host":"a"}|10.0
+'partial|{"env":"prod","host":"a"}|7.0
 regex|{"env":"dev","host":"b"}|6.0
 empty_range|0
 empty_series|0'
@@ -2643,7 +2644,7 @@ SQL
 )
 check_eq "aggregate survives a new-process reopen" "$got" \
 'reopen|{"env":"dev","host":"b"}|integer|2
-reopen|{"env":"prod","host":"a"}|integer|4'
+reopen|{"env":"prod","host":"a"}|integer|3'
 
 err=$(sqlite3 "$E35DB" ".load $EXT" \
   "SELECT * FROM timeless_aggregate('ag','cpu',NULL,0,10,'median');" 2>&1 || true)
@@ -2677,8 +2678,7 @@ SELECT 'rollback', ts, value
   FROM timeless_latest('latest','cpu','{"host":"a"}',0,100);
 INSERT INTO latest(latest) VALUES ('flush');
 
--- A later-created chunk with a smaller min_ts sorts first in engine order;
--- its first ts=30 duplicate is therefore the pinned winner.
+-- A later write at the same timestamp wins even across flushed chunks.
 INSERT INTO latest(name, labels, ts, value) VALUES
   ('cpu', '{"host":"a","env":"prod"}', 30, 4.0),
   ('cpu', '{"host":"a","env":"prod"}',  5, 0.5);
@@ -2714,7 +2714,7 @@ txn|40|9.0
 rollback|30|3.0'
 check_eq "latest preserves duplicate ties, bounds, matchers, and omission" \
   "$(grep -E '^(tie|newest|bounded|matcher|empty_|reverse_)' <<<"$got")" \
-'tie|{"env":"prod","host":"a"}|30|4.0
+'tie|{"env":"prod","host":"a"}|30|5.0
 newest|{"env":"prod","host":"a"}|40|6.0
 bounded|{"env":"prod","host":"a"}|10|1.0
 matcher|{"env":"dev","host":"b"}|20|2.0

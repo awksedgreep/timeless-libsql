@@ -3144,7 +3144,11 @@ impl Engine {
             }
             // Whether its chunks are still there is asked once for the
             // whole step, below.
-            let group = plan.groups.pop_front().expect("the front group is there");
+            let mut group = plan.groups.pop_front().expect("the front group is there");
+            // Every planner path must decode duplicate timestamps in the
+            // index's order, even if it grouped sources by another rule.
+            // Stable deduplication below keeps the last source's value.
+            group.sources.sort_by_key(|(key, _)| *key);
             selected_points = selected_points.saturating_add(points);
             selected_bytes = selected_bytes.saturating_add(bytes);
             selected_series.insert(group.key);
@@ -3584,7 +3588,7 @@ impl Engine {
         {
             raw.clear();
         }
-        raw.sort_by_key(|(_, meta)| (meta.min_ts, meta.max_ts));
+        raw.sort_by_key(|(chunk_key, _)| **chunk_key);
         let mut current: Vec<MetricsCandidate<'_>> = Vec::new();
         let mut current_points = 0usize;
         for source in raw {
@@ -3628,10 +3632,10 @@ impl Engine {
         Self::plan_metrics_compressed_groups(key, compressed, groups, at_least);
     }
 
-    /// Size-tiered: smallest first, and a chunk joins a run only while it is
-    /// no larger than what the run already holds, so that a run is always at
-    /// least twice its largest member and a small arrival never rewrites a
-    /// large tail. A run is merged when it has `at_least` members
+    /// Size-tier non-overlapping chunks, starting with the smallest peers.
+    /// Overlapping chunks stay in index order so an output cannot move a
+    /// newer duplicate timestamp ahead of an unmerged older chunk.
+    /// A run is merged when it has `at_least` members
     /// ([`METRICS_MERGE_MIN_CHUNKS`] for a series still being written, two
     /// for one that has ended) or holds at least half the target; the result
     /// is cut at the target, with a quarter's grace so two half-full peers
@@ -3642,7 +3646,13 @@ impl Engine {
         groups: &mut Vec<MetricsCompactionGroup>,
         at_least: usize,
     ) {
-        chunks.sort_by_key(|(_, meta)| (meta.point_count, meta.min_ts, meta.max_ts));
+        chunks.sort_by_key(|(chunk_key, _)| **chunk_key);
+        let overlaps = chunks
+            .windows(2)
+            .any(|pair| pair[0].1.max_ts >= pair[1].1.min_ts);
+        if !overlaps {
+            chunks.sort_by_key(|(_, meta)| (meta.point_count, meta.min_ts, meta.max_ts));
+        }
         let merge_limit = METRICS_COMPACTION_TARGET_POINTS
             .saturating_add(METRICS_COMPACTION_TARGET_POINTS.div_ceil(4));
         let mut current = Vec::new();
@@ -7103,6 +7113,61 @@ mod decode_tests {
         assert!(
             Engine::decode_chunk_data(&meta, &bytes, i64::MIN, i64::MAX).is_err(),
             "corrupt pco payload must fail"
+        );
+    }
+}
+
+#[cfg(test)]
+mod compaction_order_tests {
+    use super::*;
+
+    #[test]
+    fn compressed_groups_keep_neighbouring_chunks_in_index_order() {
+        let series = PartitionKey { series_id: 1 };
+        let specs = [
+            (10, 11, 2),
+            (12, 17, 6),
+            (17, 17, 1),
+            (18, 22, 5),
+            (23, 23, 1),
+        ];
+        let chunks: Vec<(ChunkKey, ChunkMeta)> = specs
+            .into_iter()
+            .enumerate()
+            .map(|(i, (min_ts, max_ts, point_count))| {
+                let rowid = i as i64 + 1;
+                (
+                    (series, min_ts, rowid as u64),
+                    ChunkMeta {
+                        min_ts,
+                        max_ts,
+                        max_ts_val: None,
+                        point_count,
+                        payload_bytes: 0,
+                        min_val: 0.0,
+                        max_val: 0.0,
+                        sum_val: 0.0,
+                        loc: ChunkLoc::Row { rowid },
+                        encoding: ENC_PCO,
+                    },
+                )
+            })
+            .collect();
+        let mut groups = Vec::new();
+        Engine::plan_metrics_compressed_groups(
+            series,
+            chunks.iter().map(|(key, meta)| (key, meta)).collect(),
+            &mut groups,
+            2,
+        );
+        assert!(!groups.is_empty());
+        let keys: Vec<_> = groups
+            .iter()
+            .flat_map(|group| group.sources.iter().map(|(key, _)| *key))
+            .collect();
+        assert!(
+            keys.windows(2).all(|pair| pair[0] < pair[1]),
+            "compaction must preserve duplicate-timestamp precedence: {keys:?}"
         );
     }
 }

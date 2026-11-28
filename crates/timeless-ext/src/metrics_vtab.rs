@@ -3233,6 +3233,55 @@ mod disk_series_tests {
         assert_eq!(agree("after a flush following retention"), 2);
     }
 
+    #[test]
+    fn compaction_keeps_the_later_value_at_a_duplicate_timestamp() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::register_telemetry(&db).unwrap();
+        db.execute_batch("CREATE VIRTUAL TABLE m USING timeless_metrics;")
+            .unwrap();
+
+        // Different transaction sizes make the compactor's size ordering
+        // differ from write order. The one-point transaction overwrites the
+        // last point of the preceding six-point transaction.
+        for points in [
+            vec![(10, 10.0), (11, 11.0)],
+            vec![
+                (12, 12.0),
+                (13, 13.0),
+                (14, 14.0),
+                (15, 15.0),
+                (16, 16.0),
+                (17, 17.0),
+            ],
+            vec![(17, -17.0)],
+            vec![(18, 18.0), (19, 19.0), (20, 20.0), (21, 21.0), (22, 22.0)],
+            vec![(23, 23.0)],
+        ] {
+            db.execute_batch("BEGIN").unwrap();
+            for (ts, value) in points {
+                db.execute(
+                    "INSERT INTO m(name, ts, value, labels) VALUES ('disk', ?1, ?2, '{}')",
+                    params![ts, value],
+                )
+                .unwrap();
+            }
+            db.execute_batch("COMMIT").unwrap();
+        }
+
+        let value = || {
+            db.query_row(
+                "SELECT value FROM m WHERE name='disk' AND ts=17",
+                [],
+                |row| row.get::<_, f64>(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(value(), -17.0);
+        db.execute("INSERT INTO m(m) VALUES ('compact')", [])
+            .unwrap();
+        assert_eq!(value(), -17.0);
+    }
+
     /// A table from before #132 has no label index and no `index_cache`
     /// setting. The first open that can write builds the index from the
     /// catalog and records the setting as unbounded, in the form older
