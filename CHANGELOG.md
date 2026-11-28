@@ -10,9 +10,11 @@ capability document remains authoritative for a particular binary pairing.
 See the [compatibility statement](docs/COMPATIBILITY.md) and
 [upgrade guide](docs/UPGRADE.md).
 
-<!-- release-target: 0.9.0 -->
+<!-- release-target: 0.10.0 -->
 
 ## [Unreleased]
+
+## [0.10.0] — 2026-11-28
 
 ### Added
 

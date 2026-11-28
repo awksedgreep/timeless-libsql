@@ -3323,7 +3323,14 @@ pub(crate) fn series_request(
     params: &Params,
     prometheus_alias: bool,
 ) -> Result<ReadRequest, String> {
-    params.ensure_only(&["metric", "match[]", "match", "start", "end", "after_series_id"])?;
+    params.ensure_only(&[
+        "metric",
+        "match[]",
+        "match",
+        "start",
+        "end",
+        "after_series_id",
+    ])?;
     let window = if params.get("start").is_some() || params.get("end").is_some() {
         let start = parse_prom_time(params.get("start"), i64::MIN)?;
         let stop = parse_prom_time(params.get("end"), i64::MAX)?;
@@ -3360,9 +3367,9 @@ pub(crate) fn series_request(
     let after_series_id = match params.get("after_series_id") {
         None => None,
         Some(value) => {
-            let value: i64 = value.parse().map_err(|_| {
-                format!("after_series_id: invalid id {value:?}")
-            })?;
+            let value: i64 = value
+                .parse()
+                .map_err(|_| format!("after_series_id: invalid id {value:?}"))?;
             if value < 0 {
                 return Err("after_series_id must not be negative".into());
             }
@@ -5371,7 +5378,9 @@ fn execute_instant_sum_selector(
         // A series whose newest sample is the stale marker is not in the
         // answer: the marker says the series ended at that sample.
         let Some(value) = selected else { continue };
-        if is_prometheus_stale_nan(value) { continue };
+        if is_prometheus_stale_nan(value) {
+            continue;
+        };
         admit_prometheus_point(points, limits)?;
         points += 1;
         enforce_intermediate_work(points, limits)?;
@@ -8980,7 +8989,11 @@ fn execute_prometheus_selector_value(
                         };
                         write_prometheus_sample(&mut body, t, value)?;
                         item_points += 1;
-                        enforce_prometheus_output(&body, points.saturating_add(item_points), limits)?;
+                        enforce_prometheus_output(
+                            &body,
+                            points.saturating_add(item_points),
+                            limits,
+                        )?;
                     }
                 }
                 if t >= stop {
@@ -9246,7 +9259,8 @@ fn execute_prometheus_range_raw(
                         let quantile = parameters.get(&t).copied().ok_or_else(|| {
                             "quantile_over_time is missing its scalar parameter".to_string()
                         })?;
-                        let mut values = window.iter().map(|(_, value)| *value).collect::<Vec<f64>>();
+                        let mut values =
+                            window.iter().map(|(_, value)| *value).collect::<Vec<f64>>();
                         check_cancelled(cancelled)?;
                         Some(prometheus_quantile(quantile, &mut values))
                     } else if matches!(
@@ -9282,10 +9296,7 @@ fn execute_prometheus_range_raw(
                         if window.len() < 2 {
                             None
                         } else {
-                            let values = [
-                                window[window.len() - 2],
-                                window[window.len() - 1],
-                            ];
+                            let values = [window[window.len() - 2], window[window.len() - 1]];
                             prometheus_instant_delta(
                                 &values,
                                 matches!(op, PromRangeOp::IRate),
@@ -9324,10 +9335,7 @@ fn execute_prometheus_range_raw(
                         let aggregate = op
                             .aggregate_op()
                             .expect("non-positional range reduction has an aggregate state");
-                        let mut reduction = PromAggregateState::new(
-                            aggregate,
-                            window[0].1,
-                        );
+                        let mut reduction = PromAggregateState::new(aggregate, window[0].1);
                         for (_, value) in window.iter().skip(1) {
                             check_cancelled(cancelled)?;
                             reduction.add(aggregate, *value);

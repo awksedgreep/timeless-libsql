@@ -307,31 +307,29 @@ async fn scrape_loop(storage: Storage, controller: ScrapeController, target: Scr
             .unwrap_or(0);
 
         match result {
-            Ok(body) => {
-                match storage.submit_prometheus(body).await {
-                    Ok((points, _errors)) => {
-                        controller
-                            .update_report(target.id, |report| {
-                                report.health = "up".into();
-                                report.last_scrape_unix = Some(now);
-                                report.last_duration_ms = Some(duration_ms);
-                                report.last_error = None;
-                                report.samples_scraped = Some(points as u64);
-                            })
-                            .await;
-                    }
-                    Err(error) => {
-                        controller
-                            .update_report(target.id, |report| {
-                                report.health = "down".into();
-                                report.last_scrape_unix = Some(now);
-                                report.last_duration_ms = Some(duration_ms);
-                                report.last_error = Some(error);
-                            })
-                            .await;
-                    }
+            Ok(body) => match storage.submit_prometheus(body).await {
+                Ok((points, _errors)) => {
+                    controller
+                        .update_report(target.id, |report| {
+                            report.health = "up".into();
+                            report.last_scrape_unix = Some(now);
+                            report.last_duration_ms = Some(duration_ms);
+                            report.last_error = None;
+                            report.samples_scraped = Some(points as u64);
+                        })
+                        .await;
                 }
-            }
+                Err(error) => {
+                    controller
+                        .update_report(target.id, |report| {
+                            report.health = "down".into();
+                            report.last_scrape_unix = Some(now);
+                            report.last_duration_ms = Some(duration_ms);
+                            report.last_error = Some(error);
+                        })
+                        .await;
+                }
+            },
             Err(error) => {
                 controller
                     .update_report(target.id, |report| {

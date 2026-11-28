@@ -171,7 +171,11 @@ async fn series_discovery_pages_deterministically_via_after_series_id() {
     assert_eq!(hosts, vec!["c", "d"]);
 
     // The same filter applies to the PromQL series alias.
-    let alias = get_json(&app, "/prometheus/api/v1/series?match%5B%5D=m&after_series_id=1").await;
+    let alias = get_json(
+        &app,
+        "/prometheus/api/v1/series?match%5B%5D=m&after_series_id=1",
+    )
+    .await;
     let hosts: Vec<String> = alias.1["data"]
         .as_array()
         .unwrap()
@@ -1204,9 +1208,7 @@ async fn grouped_aggregates_go_through_match_and_promql_by_grouping() {
             }
         }
     }
-    assert_no_content(
-        post_body(&app, "/api/v1/import/prometheus", fixture.as_bytes()).await,
-    );
+    assert_no_content(post_body(&app, "/api/v1/import/prometheus", fixture.as_bytes()).await);
     assert_eq!(post_json(&app, "/api/v1/flush").await.0, StatusCode::OK);
 
     // The native range route rejects group_by with a message naming both
@@ -1305,7 +1307,12 @@ async fn the_stale_marker_is_written_over_text_import_and_honored_by_promql() {
         (base - 2) * 1_000,
     );
     let (status, body) = post_body(&app, "/api/v1/import/prometheus", fixture.as_bytes()).await;
-    assert_eq!(status, StatusCode::NO_CONTENT, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
     assert_eq!(post_json(&app, "/api/v1/flush").await.0, StatusCode::OK);
 
     // Instant: the series with the marker as its newest sample is not in
@@ -1401,11 +1408,8 @@ async fn admin_delete_removes_the_scope_window_only() {
         (base + 10) * 1_000,
         (base - 5) * 1_000,
     );
-    assert_no_content(
-        post_body(&app, "/api/v1/import/prometheus", fixture.as_bytes()).await,
-    );
+    assert_no_content(post_body(&app, "/api/v1/import/prometheus", fixture.as_bytes()).await);
     assert_eq!(post_json(&app, "/api/v1/flush").await.0, StatusCode::OK);
-
 
     // The scope: series with node="ohm" between base-1 and base+20.
     let delete = post_query(
@@ -1433,14 +1437,14 @@ async fn admin_delete_removes_the_scope_window_only() {
     assert_eq!(labels, vec!["wall"]);
     let remaining = get_json(
         &app,
-        &format!("/prometheus/api/v1/query?query=recorded_metric&time={}", base),
+        &format!(
+            "/prometheus/api/v1/query?query=recorded_metric&time={}",
+            base
+        ),
     )
     .await;
     assert_eq!(remaining.0, StatusCode::OK, "{}", remaining.1);
-    assert_eq!(
-        remaining.1["data"]["result"].as_array().unwrap().len(),
-        1
-    );
+    assert_eq!(remaining.1["data"]["result"].as_array().unwrap().len(), 1);
     assert_eq!(
         remaining.1["data"]["result"][0]["metric"]["node"],
         serde_json::json!("wall")
@@ -1503,7 +1507,12 @@ async fn an_instant_selector_is_charged_one_point_a_series() {
         }
     }
     let (status, body) = post_body(&app, "/api/v1/import/prometheus", fixture.as_bytes()).await;
-    assert_eq!(status, StatusCode::NO_CONTENT, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
     assert_eq!(post_json(&app, "/api/v1/flush").await.0, StatusCode::OK);
 
     // A query that would refuse on window size must answer: the charge is

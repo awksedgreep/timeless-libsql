@@ -115,6 +115,50 @@ such a binary starts open instead of failing. If you want token verification,
 set `TIMELESS_AUTH_MODE=required` with `TIMELESS_AUTH_POLICY_FILE` — one
 line, and the enforcement is exactly as before.
 
+## 0.10 behavior changes
+
+Five things change for an existing deployment, and none of them is done to
+the database at the first start.
+
+**A body sent twice is kept once.** A duplicate timestamp is kept once, with
+the last write winning, in every query path. A sender that re-sends its
+body after a lost reply no longer double-counts; a dashboard that reads
+`count_over_time` over a re-sent window reads the older sample's value
+only once, not twice. The catalog still counts stored rows, so
+`/api/v1/series`' point figures can exceed the number a query returns.
+
+**Instant selectors charge one point per series.** A bare instant selector
+or the instant-sum fast path charges one point against `max_work_points`
+per series, not every point in the lookback. A query that previously
+refused on `work point limit` because of a large lookback is now answered
+at the default limits. `max_storage_points` still bounds what is decoded
+to find the answer, unchanged.
+
+**`POST /api/v1/import/prometheus` answers 200 with counts when the body
+carries lines it could not read.** A sender doing a literal status check
+now sees a non-204 response for such a body — the logs plane's
+partial-success shape. A fully readable body keeps the 204 contract; a
+sender that ignores the body is no worse off than before.
+
+**New commands and routes.** Additive only:
+
+- `retention:<n>[s|m|h|d]` on `timeless_metrics` and `timeless_traces` —
+  mirrors the logs command; persists to `_meta` and applies to the live
+  engine at once.
+- `delete-scope:<start>:<stop>:<metric>:<filter-json>` on `timeless_metrics`,
+  and `POST /api/v1/admin/delete` on the metrics server (maintenance scope,
+  admin key). Chunk-granular: a chunk straddling an edge is deleted whole.
+- `after_series_id=<id>` on both series-discovery routes — a keyset cursor,
+  not a page-num; a caller pages by series id and rows at or below the
+  cursor are never materialized.
+- A sample whose value is `StaleNaN` over text import is the stale marker,
+  honored by the PromQL route. The native dashboard routes do not honor it.
+
+The stale marker, the instant work charge, and the last-write-wins dedupe
+are not new features — they move previously-buggy behavior onto the
+documented contract, so a 0.9.x deployment gains them without an
+intentional change to its written-to data.
+
 ## Metrics storage contract change in 0.9.0
 
 Three things change for a metrics table, and one of them is done to the

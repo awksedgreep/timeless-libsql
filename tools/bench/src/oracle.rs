@@ -489,6 +489,22 @@ fn insert_one(
 
 /// One randomized query pair, compared. Every query family exercises a
 /// different pushdown plan (name-eq, ts-range, level/term, trace-index).
+
+/// The plain-side metrics SELECT with the engine's last-write-wins
+/// semantics applied: a timestamp can carry several rows, and the vtab
+/// keeps the later one. ROW_NUMBER with rowid DESC picks the last-inserted
+/// row per (name, ts, labels), matching the engine's dedup.
+fn plain_metrics_sql(cond: &str) -> String {
+    let w = if cond.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {cond}")
+    };
+    format!(
+        "SELECT name, ts, value, labels FROM (SELECT name, ts, value, labels, ROW_NUMBER() OVER (PARTITION BY name, ts, labels ORDER BY rowid DESC) AS rn FROM plain_metrics{w}) WHERE rn = 1"
+    )
+}
+
 fn run_query(conn: &Connection, rng: &mut Rng, seed: u64, op: usize) {
     match rng.below(8) {
         0 => {
@@ -500,7 +516,7 @@ fn run_query(conn: &Connection, rng: &mut Rng, seed: u64, op: usize) {
                 op,
                 "metrics name",
                 "SELECT name, ts, value, labels FROM metrics WHERE name = ?1",
-                "SELECT name, ts, value, labels FROM plain_metrics WHERE name = ?1",
+                &plain_metrics_sql("name = ?1"),
                 &[&name],
             );
         }
@@ -512,7 +528,7 @@ fn run_query(conn: &Connection, rng: &mut Rng, seed: u64, op: usize) {
             check(
                 conn, seed, op, "metrics name+range",
                 "SELECT name, ts, value, labels FROM metrics WHERE name = ?1 AND ts >= ?2 AND ts <= ?3",
-                "SELECT name, ts, value, labels FROM plain_metrics WHERE name = ?1 AND ts >= ?2 AND ts <= ?3",
+                &plain_metrics_sql("name = ?1 AND ts >= ?2 AND ts <= ?3"),
                 &[&name, &lo, &hi],
             );
         }
@@ -524,7 +540,7 @@ fn run_query(conn: &Connection, rng: &mut Rng, seed: u64, op: usize) {
                 op,
                 "metrics full",
                 "SELECT name, ts, value, labels FROM metrics",
-                "SELECT name, ts, value, labels FROM plain_metrics",
+                &plain_metrics_sql(""),
                 &[],
             );
         }
@@ -600,7 +616,7 @@ fn run_all_full_checks(conn: &Connection, seed: u64, op: usize) {
         op,
         "metrics full-check",
         "SELECT name, ts, value, labels FROM metrics",
-        "SELECT name, ts, value, labels FROM plain_metrics",
+        &plain_metrics_sql(""),
         &[],
     );
     check(

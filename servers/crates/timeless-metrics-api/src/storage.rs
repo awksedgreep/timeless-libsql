@@ -778,10 +778,7 @@ impl Storage {
         .map(|_| ())
     }
 
-    pub async fn submit_prometheus(
-        &self,
-        body: Bytes,
-    ) -> Result<(usize, usize), String> {
+    pub async fn submit_prometheus(&self, body: Bytes) -> Result<(usize, usize), String> {
         let body_bytes = body.len();
         self.admit_ingest(
             // admit_ingest attaches the real reply channel; the dangling
@@ -2096,18 +2093,21 @@ fn insert_prometheus_body(
 /// The extension's cumulative count of rejected Prometheus lines for the
 /// table. Read before and after an insert so the caller can report this
 /// request's rejects without a new public surface.
-fn prometheus_ingest_errors(
-    conn: &Connection,
-    table: MetricsTable,
-) -> Result<u64, String> {
+fn prometheus_ingest_errors(conn: &Connection, table: MetricsTable) -> Result<u64, String> {
     let mut stmt = conn
         .prepare("SELECT value FROM timeless_stats(?1) WHERE key = 'prometheus_ingest_errors'")
         .map_err(|error| format!("prepare ingest errors stat: {error}"))?;
     let mut rows = stmt
         .query([table.name()])
         .map_err(|error| format!("read ingest errors stat: {error}"))?;
-    match rows.next().map_err(|error| format!("read ingest errors stat: {error}"))? {
-        Some(row) => match row.get_ref(0).map_err(|error| format!("read ingest errors stat: {error}"))? {
+    match rows
+        .next()
+        .map_err(|error| format!("read ingest errors stat: {error}"))?
+    {
+        Some(row) => match row
+            .get_ref(0)
+            .map_err(|error| format!("read ingest errors stat: {error}"))?
+        {
             rusqlite::types::ValueRef::Integer(value) => Ok(value.max(0) as u64),
             rusqlite::types::ValueRef::Real(value) => Ok(value.max(0.0) as u64),
             _ => Ok(0),

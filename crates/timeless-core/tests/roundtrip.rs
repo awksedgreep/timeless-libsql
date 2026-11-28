@@ -110,7 +110,7 @@ fn batch_range_matches_single_reads_across_dense_and_sparse_series() {
                 overview
                     .iter()
                     .find(|row| row.series_id == id)
-                    .map_or(0, |row| row.disk_points as u64)
+                    .map_or(0, |row| row.disk_points)
             })
             .sum::<u64>();
         engine.flush_all().unwrap();
