@@ -96,13 +96,22 @@ fn batch_range_matches_single_reads_across_dense_and_sparse_series() {
 
         // With an all-time range, each candidate point counts exactly once
         // per requested ID, including repeated IDs and buffered-only series.
+        // The work estimate counts what is stored (every chunk point, before
+        // the last-write-wins dedupe the answer applies — a conservative cap,
+        // not a deduplicated one).
         engine.flush_all().unwrap();
         let expected = engine
             .query_range_batch_by_id(selected, i64::MIN, i64::MAX)
             .unwrap();
-        let work = expected
+        let overview = engine.series_overview();
+        let work = selected
             .iter()
-            .map(|(_, points)| points.len() as u64)
+            .map(|&id| {
+                overview
+                    .iter()
+                    .find(|row| row.series_id == id)
+                    .map_or(0, |row| row.disk_points as u64)
+            })
             .sum::<u64>();
         engine.flush_all().unwrap();
         assert_eq!(
@@ -425,19 +434,19 @@ fn latest_matches_stable_range_order_across_chunks_buffer_and_reopen() {
         engine.flush_all().unwrap();
 
         // This later-created chunk sorts before the first one in the chunk
-        // index because its min timestamp is smaller. Its duplicate at ts=30
-        // therefore wins the stable range-query tie.
+        // index because its min timestamp is smaller. The last write for
+        // ts=30 is still the fourth write, so the read keeps it over
+        // either of the earlier chunks at the same timestamp.
         engine.write_point(sid, 30, 4.0);
         engine.write_point(sid, 5, 0.5);
         engine.flush_all().unwrap();
 
-        // Buffered duplicates follow persisted chunks and must not replace the
-        // first persisted point at the same maximum timestamp.
+        // The final buffered write at the same maximum timestamp wins.
         engine.write_point(sid, 30, 5.0);
         engine.flush_all().unwrap();
         assert_eq!(
             engine.query_latest_by_id(sid, 0, 30).unwrap(),
-            Some((30, 4.0))
+            Some((30, 5.0))
         );
         engine.flush_all().unwrap();
         assert_eq!(engine.query_latest_by_id(sid, 11, 29).unwrap(), None);

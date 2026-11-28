@@ -14,6 +14,64 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
 
 ## [Unreleased]
 
+### Added
+
+- `delete-scope:<start>:<stop>:<metric>:<filter-json>` — a hidden-column
+  command that deletes every raw and rollup chunk of the series matching a
+  label scope, from a window, and then removes any series left with no
+  data. The window is widened to whole chunks: a chunk straddling either
+  edge is deleted whole. The metric segment is optional and empty for a
+  global scope; `last_insert_rowid()` reports the number of chunks deleted
+  (raw + rollup). Pairs with `POST /api/v1/admin/delete` on the metrics
+  server — `metrics:maintenance`, same as `flush` and `backup`. The logs
+  and traces planes do not take this command: their records either age out
+  via retention or are truncated outright.
+- `after_series_id=<id>` on both series-discovery routes
+  (`/api/v1/series` and `/prometheus/api/v1/series`): a keyset cursor that
+  returns only series with ids strictly greater than `id` in the route's
+  canonical order. Rows at or below the cursor are never materialized, so a
+  page keeps memory proportional to the page. Invalid, negative, or
+  out-of-range cursors are a query-validation error / an empty page.
+- `retention:<n>[s|m|h|d]` on `timeless_metrics` and `timeless_traces`,
+  mirroring the logs command: the same value grammar as the CREATE arg,
+  persisted to `_meta`, applied to the live engine at once, and enforced at
+  the next flush/optimize boundary.
+- A stale marker over text import: a sample whose value is `StaleNaN` is
+  the stale marker — a real stored sample with the marker's bit pattern,
+  not an ordinary NaN. The PromQL route honors it: a series whose newest
+  sample within the lookback is the marker is not in the instant vector,
+  and a range shows no points for the marker and nothing after it until the
+  next sample arrives. Aggregates and rate/increase windows exclude it too.
+  Native dashboard routes (`/api/v1/query`, `/api/v1/export`) and native
+  series/label discovery do not.
+
+### Changed
+
+- `POST /api/v1/import/prometheus` answers `200` with
+  `{"points":N,"errors":M}` when the body carries lines it could not read
+  (the logs plane's partial-success shape); a body fully read keeps the
+  `204` contract. The scrape report's `samples_scraped` now reports the
+  stored point count instead of an estimated line count.
+- An instant selector and the instant-sum fast path now charge one point
+  per series against `max_work_points`, not every point in the lookback
+  window. Storage-point accounting (`max_storage_points`) is unchanged and
+  still bounds what is decoded to find the answer, so an instant selector
+  no longer refuses on a window whose points are all decoded to answer one
+  point per series.
+- A duplicate timestamp across chunks is kept once, with the last write
+  winning — in range, batch, prefix, latest, window, aggregate and
+  compaction paths alike, and in the chunks themselves. The series
+  catalog counts raw rows as stored, so `/api/v1/series`' point figures
+  can still exceed the number of points a query returns.
+- Out-of-order writes (a chunk whose coverage starts before an existing
+  chunk's start — backfill re-ingesting an overlapping export) are kept
+  once per timestamp, in a stable engine order, with later writes winning.
+
+### Removed
+
+- The scrape-side sample-line counter (`count_samples`, `trim_ascii`) is
+  gone; the scrape path reports the stored point count instead.
+
 ## [0.9.0] — 2026-10-11
 
 A new compatibility line: the metrics engine's storage contract changes.

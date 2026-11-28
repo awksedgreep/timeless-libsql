@@ -245,7 +245,7 @@ fn metrics_read(shared: &SharedEngine<Engine>, db: *mut ffi::sqlite3, _table: &s
 /// F8: one compiled non-equality matcher. Equality keys never appear
 /// here — they push down into the registry's label index instead.
 #[derive(Debug)]
-enum LabelMatcher {
+pub(crate) enum LabelMatcher {
     Neq(String),
     Re(std::sync::Arc<regex::Regex>),
     Nre(std::sync::Arc<regex::Regex>),
@@ -263,7 +263,7 @@ impl LabelMatcher {
     }
 }
 
-fn matchers_pass(labels: &Labels, matchers: &[(String, LabelMatcher)]) -> bool {
+pub(crate) fn matchers_pass(labels: &Labels, matchers: &[(String, LabelMatcher)]) -> bool {
     matchers.iter().all(|(k, m)| m.matches(labels, k))
 }
 
@@ -304,7 +304,10 @@ fn compile_anchored(module: &str, key: &str, pat: &str) -> Result<std::sync::Arc
 /// candidate list). Duplicate keys keep JSON-object semantics for
 /// equality (last wins, via Labels insert) while non-eq matchers all
 /// apply (AND).
-fn compile_filter(module: &str, txt: &str) -> Result<(Labels, Vec<(String, LabelMatcher)>)> {
+pub(crate) fn compile_filter(
+    module: &str,
+    txt: &str,
+) -> Result<(Labels, Vec<(String, LabelMatcher)>)> {
     let mut eq = Labels::new();
     let mut rest: Vec<(String, LabelMatcher)> = Vec::new();
     for (key, spec) in
@@ -1117,7 +1120,7 @@ fn metric_candidates(
 }
 
 /// Frame TVFs attach catalog data by ID and therefore need no label clones.
-fn metric_candidate_ids(
+pub(crate) fn metric_candidate_ids(
     engine: &Engine,
     metric: &str,
     eq: &Labels,

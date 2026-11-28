@@ -795,6 +795,23 @@ impl MetricsTab {
             // F3: produce settled buckets for every declared tier. A
             // no-op (0 chunks) without a rollups= ladder.
             self.shared.engine.rollup().map_err(module_err)?;
+        } else if let Some(value) = cmd.strip_prefix("retention:") {
+            // Change the retention window on a live store — same value
+            // grammar as the CREATE arg (<n>[s|m|h|d]). Persisted for future
+            // connects and applied to this engine immediately; enforcement
+            // happens at the next flush/compaction boundary.
+            let native =
+                table_args::parse_retention(value.trim(), NATIVE_PER_SECOND).map_err(module_err)?;
+            let host = unsafe { Connection::from_handle(self.db) }?;
+            shadow_meta::save_meta_text(
+                &host,
+                &self.database_name,
+                &self.table_name,
+                "retention",
+                &native.to_string(),
+            )
+            .map_err(module_err)?;
+            self.shared.engine.set_retention(Some(native));
         } else if let Some(value) = cmd.strip_prefix("flush_interval:") {
             let seconds = validate_flush_interval(value).map_err(module_err)?;
             let host = unsafe { Connection::from_handle(self.db) }?;
@@ -888,6 +905,61 @@ impl MetricsTab {
             }
             return i64::try_from(deleted)
                 .map_err(|_| module_err("clear-rollups count exceeds i64::MAX".into()));
+        } else if let Some(spec) = cmd.strip_prefix("delete-scope:") {
+            // Delete what matches a label scope from a window. The spec is
+            // `<start>:<stop>:<metric>:<filter-json>` — the filter JSON is the
+            // same shape the series catalog filter takes, so an embedder can
+            // compute one spec once and reuse it for reads and deletes. An
+            // empty metric is a global scope. Chunks are the deletion unit:
+            // a chunk straddling an edge is deleted whole, so the window is
+            // widened to whole chunks.
+            let mut parts = spec.splitn(4, ':');
+            let start = parts
+                .next()
+                .ok_or_else(|| module_err(format!("delete-scope: expected 'delete-scope:<start>:<stop>:<metric>:<filter-json>', got {cmd:?}")))?
+                .trim()
+                .parse::<i64>()
+                .map_err(|_| module_err(format!("delete-scope: bad start timestamp in {cmd:?}")))?;
+            let stop = parts
+                .next()
+                .ok_or_else(|| module_err(format!("delete-scope: expected 'delete-scope:<start>:<stop>:<metric>:<filter-json>', got {cmd:?}")))?
+                .trim()
+                .parse::<i64>()
+                .map_err(|_| module_err(format!("delete-scope: bad stop timestamp in {cmd:?}")))?;
+            let metric = parts.next().unwrap_or_default().trim().to_string();
+            let filter_json = parts.next().unwrap_or_default();
+            let (eq, matchers) = crate::query_tvf::compile_filter("delete-scope", filter_json)?;
+            let matching: Vec<i64> = if metric.is_empty() {
+                // Global scope: walk every series and apply both filters.
+                let mut ids: Vec<i64> = Vec::new();
+                self.shared
+                    .engine
+                    .visit_series(None, &mut |id, info| {
+                        if eq.iter().all(|(k, v)| info.labels.get(k) == Some(v))
+                            && crate::query_tvf::matchers_pass(&info.labels, &matchers)
+                        {
+                            ids.push(id);
+                        }
+                        Ok(std::ops::ControlFlow::Continue(()))
+                    })
+                    .map_err(module_err)?;
+                ids
+            } else {
+                // Metric-scoped selection: the label index narrows the
+                // candidates; the returned ids already pass the filter.
+                crate::query_tvf::metric_candidate_ids(
+                    &self.shared.engine,
+                    &metric,
+                    &eq,
+                    &matchers,
+                )?
+            };
+            let outcome = self
+                .shared
+                .engine
+                .delete_by_scope(&matching, start, stop)
+                .map_err(module_err)?;
+            return Ok((outcome.raw_chunks + outcome.rollup_chunks) as i64);
         } else if let Some(ts_str) = cmd.strip_prefix("prune:") {
             // Retention: drop whole chunks whose max_ts < the cutoff.
             // Block-granular deletes — one DELETE row removes a whole
@@ -926,6 +998,8 @@ impl MetricsTab {
                  'rollups:none|<ladder>', \
                  'clear-rollups', 'clear-rollups-step:<chunks>', \
                  'prune:<unix_ts>', 'prune-after:<unix_ts>', \
+                 'delete-scope:<start>:<stop>:<filter-json>', \
+                 'retention:<n[s|m|h|d]>', \
                  'index_cache:unbounded|<size>', 'flush_interval:off|<time>'"
             )));
         }
@@ -2767,6 +2841,194 @@ mod disk_series_tests {
                 "SELECT value FROM timeless_label_values('m', NULL, 'host')"
             ),
             ["b"]
+        );
+    }
+
+    /// The retention command changes the window on a live store, persists
+    /// it for future connects, and enforces it at the next flush.
+    #[test]
+    fn retention_command_changes_the_window_and_persists_it() {
+        let dir = std::env::temp_dir().join(format!(
+            "timeless_ext_retention_command_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("m.db");
+        {
+            let db = Connection::open(&path).unwrap();
+            crate::register_telemetry(&db).unwrap();
+            db.execute_batch("CREATE VIRTUAL TABLE m USING timeless_metrics(retention='10000s');")
+                .unwrap();
+            write(&db, "cpu", r#"{"host":"a"}"#, 1_000);
+            db.execute("INSERT INTO m(m) VALUES ('flush')", []).unwrap();
+            assert_eq!(stat(&db, "m", "retention"), 10_000);
+
+            // Same grammar as the CREATE arg: an effect at the next flush.
+            db.execute("INSERT INTO m(m) VALUES ('retention:1s')", [])
+                .unwrap();
+            assert_eq!(stat(&db, "m", "retention"), 1);
+
+            // Advance far enough that the 1-second window prunes the chunk.
+            write(&db, "cpu", r#"{"host":"a"}"#, 5_000);
+            db.execute("INSERT INTO m(m) VALUES ('flush')", []).unwrap();
+            assert_eq!(stat(&db, "m", "series"), 1);
+            let points: i64 = db
+                .query_row("SELECT count(*) FROM m WHERE name = 'cpu'", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(points, 1, "the old point is pruned");
+        }
+
+        // The window persisted: a fresh connection sees the 1-second window
+        // and enforces it, not the 10,000-second window from the CREATE.
+        {
+            let db = Connection::open(&path).unwrap();
+            crate::register_telemetry(&db).unwrap();
+            assert_eq!(stat(&db, "m", "retention"), 1);
+            write(&db, "cpu", r#"{"host":"b"}"#, 5_001);
+            db.execute("INSERT INTO m(m) VALUES ('flush')", []).unwrap();
+            db.execute("INSERT INTO m(m) VALUES ('flush')", []).unwrap();
+            let points: i64 = db
+                .query_row("SELECT count(*) FROM m WHERE name = 'cpu'", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(points, 2, "both fresh series are within the window");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A bad retention command is an error, not a silent no-op.
+    #[test]
+    fn retention_command_rejects_a_bad_value() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::register_telemetry(&db).unwrap();
+        db.execute_batch("CREATE VIRTUAL TABLE m USING timeless_metrics;")
+            .unwrap();
+        let error = db
+            .execute("INSERT INTO m(m) VALUES ('retention:not-a-duration')", [])
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("retention"), "unexpected error: {message}");
+    }
+
+    /// A scoped delete removes exactly the matched series' data in the
+    /// window, and nothing else.
+    #[test]
+    fn delete_scope_command_removes_the_matched_series_window() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::register_telemetry(&db).unwrap();
+        db.execute_batch("CREATE VIRTUAL TABLE m USING timeless_metrics;")
+            .unwrap();
+
+        // One matched series and one unrelated one, each with two points
+        // in a single transaction: one chunk per series.
+        db.execute_batch(
+            "BEGIN;
+             INSERT INTO m(name, ts, value, labels) VALUES ('cpu', 1000, 1.0, '{\"host\":\"ohm\"}');
+             INSERT INTO m(name, ts, value, labels) VALUES ('cpu', 2000, 1.0, '{\"host\":\"ohm\"}');
+             INSERT INTO m(name, ts, value, labels) VALUES ('cpu', 1000, 1.0, '{\"host\":\"wall\"}');
+             INSERT INTO m(m) VALUES ('flush');
+             COMMIT;",
+        )
+        .unwrap();
+
+        // Delete the matched series' data in [1500, 1999] — a window inside
+        // its single chunk. Whole chunks are deleted: the chunk goes with it.
+        db.execute(
+            "INSERT INTO m(m) VALUES ('delete-scope:1500:1999::{\"host\":\"ohm\"}')",
+            [],
+        )
+        .unwrap();
+        let chunks_deleted = db.last_insert_rowid();
+        assert_eq!(chunks_deleted, 1);
+
+        // The unrelated series is untouched; the matched series has no
+        // data left and leaves the catalog with its last chunk.
+        let remaining: i64 = db
+            .query_row("SELECT count(*) FROM m", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(remaining, 1);
+        let names: Vec<String> = db
+            .prepare("SELECT name FROM m_series ORDER BY name")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(names, ["cpu"]);
+
+        let wall_points: i64 = db
+            .query_row(
+                "SELECT count(*) FROM m WHERE labels = '{\"host\":\"wall\"}'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(wall_points, 1);
+    }
+
+    /// The exact-metric form of a scoped delete deletes only that metric's
+    /// matching series.
+    #[test]
+    fn delete_scope_command_honors_the_metric_scope() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::register_telemetry(&db).unwrap();
+        db.execute_batch("CREATE VIRTUAL TABLE m USING timeless_metrics;")
+            .unwrap();
+
+        db.execute_batch(
+            "BEGIN;
+             INSERT INTO m(name, ts, value, labels) VALUES ('cpu', 1000, 1.0, '{\"host\":\"ohm\"}');
+             INSERT INTO m(name, ts, value, labels) VALUES ('cpu', 2000, 1.0, '{\"host\":\"ohm\"}');
+             INSERT INTO m(name, ts, value, labels) VALUES ('mem', 1000, 1.0, '{\"host\":\"ohm\"}');
+             INSERT INTO m(m) VALUES ('flush');
+             COMMIT;",
+        )
+        .unwrap();
+
+        db.execute(
+            "INSERT INTO m(m) VALUES ('delete-scope:1500:1999:cpu:{\"host\":\"ohm\"}')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(db.last_insert_rowid(), 1);
+
+        // The cpu series is gone; the mem series is untouched.
+        let remaining: i64 = db
+            .query_row("SELECT count(*) FROM m", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(remaining, 1);
+        let names: Vec<String> = db
+            .prepare("SELECT name FROM m_series ORDER BY name")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(names, vec!["mem".to_string()]);
+    }
+
+    /// A bad delete-scope command is an error, not a silent no-op.
+    #[test]
+    fn delete_scope_command_rejects_a_bad_spec() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::register_telemetry(&db).unwrap();
+        db.execute_batch("CREATE VIRTUAL TABLE m USING timeless_metrics;")
+            .unwrap();
+        let error = db
+            .execute(
+                "INSERT INTO m(m) VALUES ('delete-scope:not-a-window:1999:{}')",
+                [],
+            )
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("delete-scope"),
+            "unexpected error: {message}"
         );
     }
 

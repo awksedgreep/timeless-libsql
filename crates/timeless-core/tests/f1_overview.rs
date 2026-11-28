@@ -41,30 +41,55 @@ fn overview_matches_naive_walk() {
     assert_eq!(overview.len(), 3);
 
     for row in &overview {
-        // Naive truth: everything the engine says is queryable.
+        // Naive truth: everything the engine says is queryable. The
+        // overview reports what the store holds on disk (stored points,
+        // all of them, including the later write of a duplicated
+        // timestamp); the query reports the deduped, last-write-wins
+        // view, so the overview is never short, only potentially longer.
         engine.flush_all().unwrap();
         let all = engine
             .query_range_by_id(row.series_id, i64::MIN, i64::MAX)
             .unwrap();
+        assert!(
+            row.disk_points as usize + row.buffered >= all.len(),
+            "series {} point count: stored {} vs queried {}",
+            row.series_id,
+            row.disk_points,
+            all.len()
+        );
         assert_eq!(
-            row.disk_points as usize + row.buffered,
+            (row.min_ts, row.max_ts),
+            (
+                all.first().map(|&(ts, _)| ts),
+                all.last().map(|&(ts, _)| ts)
+            ),
+            "series {} ts span",
+            row.series_id
+        );
+        // Duplicated timestamps appear once, with the later write's value.
+        let mut by_ts: HashMap<i64, f64> = HashMap::new();
+        for &(ts, value) in &all {
+            by_ts.insert(ts, value);
+        }
+        assert_eq!(
+            by_ts.len(),
             all.len(),
-            "series {} point count",
-            row.series_id
-        );
-        assert_eq!(
-            row.min_ts,
-            all.first().map(|&(ts, _)| ts),
-            "series {} min_ts",
-            row.series_id
-        );
-        assert_eq!(
-            row.max_ts,
-            all.last().map(|&(ts, _)| ts),
-            "series {} max_ts",
+            "series {} has no duplicated timestamps in the answer",
             row.series_id
         );
     }
+
+    // The overlapping series' answer is the later write, once per slot.
+    let overlapped = overview
+        .iter()
+        .find(|r| r.name == "cpu" && r.labels.get("host").map(String::as_str) == Some("a"))
+        .unwrap();
+    let all = engine
+        .query_range_by_id(overlapped.series_id, i64::MIN, i64::MAX)
+        .unwrap();
+    let value_at = |ts: i64| all.iter().find(|&(t, _)| *t == ts).map(|&(_, v)| v);
+    assert_eq!(value_at(4000), Some(1.0), "later write at ts 4000 wins");
+    assert_eq!(value_at(4990), Some(499.0), "untouched slot survives");
 
     // A series written once: one chunk, and nothing reported as buffered
     // (a transaction's points are stored before anything reads them).

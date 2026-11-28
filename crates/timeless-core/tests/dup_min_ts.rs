@@ -41,11 +41,14 @@ fn duplicate_min_ts_chunks_do_not_shadow() {
     e.flush_all().unwrap(); // chunk B: min_ts=100
 
     assert_eq!(e.info().chunk_count, 2);
+    // Both chunks are queryable, and the identical timestamp is kept once:
+    // the last write wins.
     let points = e.query_range_by_id(sid, 0, 1000).unwrap();
     assert_eq!(
         points.iter().map(|&(ts, _)| ts).collect::<Vec<_>>(),
-        vec![100, 100, 200]
+        vec![100, 200]
     );
+    assert_eq!(points[0].1, 2.0, "the later write wins");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -71,10 +74,10 @@ fn duplicate_min_ts_chunks_survive_restart_recovery() {
     let restarted = engine(&dir);
     assert_eq!(restarted.info().chunk_count, 2);
     let points = restarted.query_range_by_id(sid, 0, 1000).unwrap();
-    assert_eq!(points.len(), 3);
     assert_eq!(
         points.iter().map(|&(ts, _)| ts).collect::<Vec<_>>(),
-        vec![100, 100, 200]
+        vec![100, 200]
     );
+    assert_eq!(points[0].1, 2.0, "the later write wins");
     let _ = std::fs::remove_dir_all(&dir);
 }

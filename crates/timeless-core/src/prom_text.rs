@@ -9,8 +9,14 @@
 
 /// Parse a Prometheus sample value. Non-finite IEEE values are valid
 /// Prometheus samples and the Rust/libSQL data plane preserves their bits.
+/// The stale marker — `StaleNaN` in the value position — is a marker, not
+/// a number: it means the series ended at this sample, and it survives
+/// with its bits intact.
 fn parse_prom_value(bytes: &[u8]) -> Option<f64> {
     let s = std::str::from_utf8(bytes).ok()?;
+    if s == "StaleNaN" {
+        return Some(f64::from_bits(0x7ff0_0000_0000_0002));
+    }
     s.parse().ok()
 }
 

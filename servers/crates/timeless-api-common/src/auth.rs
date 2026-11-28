@@ -398,7 +398,11 @@ fn admin_key_from_env() -> Option<Arc<str>> {
 fn is_admin_path(path: &str) -> bool {
     matches!(
         path,
-        "/api/v1/scrape/targets" | "/api/v1/backup" | "/api/v1/flush" | "/api/v1/optimize"
+        "/api/v1/scrape/targets"
+            | "/api/v1/backup"
+            | "/api/v1/flush"
+            | "/api/v1/optimize"
+            | "/api/v1/admin/delete"
     )
 }
 
@@ -560,7 +564,10 @@ fn required_scope(signal: &str, method: &Method, path: &str) -> String {
         "stats"
     } else if matches!(
         path,
-        "/api/v1/flush" | "/api/v1/optimize" | "/api/v1/backup"
+        "/api/v1/flush"
+            | "/api/v1/optimize"
+            | "/api/v1/backup"
+            | "/api/v1/admin/delete"
     ) {
         "maintenance"
     } else if *method == Method::GET
@@ -1093,6 +1100,7 @@ mod tests {
             ("metrics", Method::GET, "/select/metrics/stats", "stats"),
             ("metrics", Method::POST, "/api/v1/flush", "maintenance"),
             ("metrics", Method::POST, "/api/v1/backup", "maintenance"),
+            ("metrics", Method::POST, "/api/v1/admin/delete", "maintenance"),
             ("metrics", Method::POST, "/api/v1/import", "write"),
             (
                 "metrics",

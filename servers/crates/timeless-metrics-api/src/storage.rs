@@ -440,8 +440,16 @@ struct Admission {
 
 #[derive(Clone, Copy)]
 struct IngestOutcome {
+    /// Points the body was stored as (0 for a fully unreadable body).
     points: usize,
+    /// Rejected lines this request reports to the caller.
     import_errors: usize,
+    /// Rejected lines this request accounts as profile errors. The prometheus
+    /// route reports its rejected lines through the extension's cumulative
+    /// counter (which /health combines), so only the reserved-protocol-version
+    /// marker accounts here; the named route accounts its server-parsed errors
+    /// at admission time.
+    profile_errors: usize,
 }
 
 enum WriteCommand {
@@ -449,12 +457,12 @@ enum WriteCommand {
         blob: Vec<u8>,
         points: usize,
         body_bytes: usize,
-        reply: oneshot::Sender<Result<(), String>>,
+        reply: oneshot::Sender<Result<(usize, usize), String>>,
     },
     IngestPrometheus {
         body: Bytes,
         body_bytes: usize,
-        reply: oneshot::Sender<Result<(), String>>,
+        reply: oneshot::Sender<Result<(usize, usize), String>>,
     },
     Barrier(oneshot::Sender<Result<(), String>>),
     Flush {
@@ -476,6 +484,13 @@ enum WriteCommand {
     Prune {
         cutoff_seconds: i64,
         reply: oneshot::Sender<Result<(), String>>,
+    },
+    DeleteByScope {
+        start: i64,
+        stop: i64,
+        metric: String,
+        filter: String,
+        reply: oneshot::Sender<Result<usize, String>>,
     },
     Backup {
         destination: PathBuf,
@@ -730,6 +745,7 @@ impl Storage {
             },
         )
         .await
+        .map(|_| ())
     }
 
     pub async fn submit_victoria_batch(
@@ -759,9 +775,13 @@ impl Storage {
             },
         )
         .await
+        .map(|_| ())
     }
 
-    pub async fn submit_prometheus(&self, body: Bytes) -> Result<(), String> {
+    pub async fn submit_prometheus(
+        &self,
+        body: Bytes,
+    ) -> Result<(usize, usize), String> {
         let body_bytes = body.len();
         self.admit_ingest(
             // admit_ingest attaches the real reply channel; the dangling
@@ -787,7 +807,7 @@ impl Storage {
         &self,
         mut command: WriteCommand,
         admission: Admission,
-    ) -> Result<(), String> {
+    ) -> Result<(usize, usize), String> {
         let admission_started = Instant::now();
         let _ordered = self.0.admission.lock().await;
         // M5: bound queued PAYLOAD bytes, not just batch count. The gate
@@ -877,6 +897,33 @@ impl Storage {
         reply_rx
             .await
             .map_err(|_| "SQLite writer stopped before barrier".to_string())?
+    }
+
+    /// Delete the raw and rollup chunks of the series matching a scope.
+    /// Returns the number of chunks deleted (raw + rollup) — the deletion
+    /// is chunk-granular, so the window is widened to whole chunks.
+    pub async fn delete_by_scope(
+        &self,
+        start: i64,
+        stop: i64,
+        metric: &str,
+        filter: &str,
+    ) -> Result<usize, String> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.0
+            .writer
+            .send(WriteCommand::DeleteByScope {
+                start,
+                stop,
+                metric: metric.to_string(),
+                filter: filter.to_string(),
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| "SQLite writer is not running".to_string())?;
+        reply_rx
+            .await
+            .map_err(|_| "SQLite writer stopped before delete completed".to_string())?
     }
 
     pub async fn flush(&self) -> Result<FlushReport, String> {
@@ -1324,12 +1371,16 @@ fn writer_main(
                         .map(|()| IngestOutcome {
                             points,
                             import_errors: 0,
+                            profile_errors: 0,
                         });
                 let insert_ns = elapsed_ns(started);
                 record_queue_completion(&profile, Some(points), body_bytes, insert_ns, &result);
                 // The admitting caller hears the failure directly AND the
                 // error stays latched for flush/backup gating below.
-                let _ = reply.send(result.as_ref().map(|_| ()).map_err(Clone::clone));
+                let _ = reply.send(match &result {
+                    Ok(outcome) => Ok((outcome.points, 0)),
+                    Err(error) => Err(error.clone()),
+                });
                 if let Err(error) = result {
                     unreported_error = Some(error);
                 }
@@ -1345,8 +1396,15 @@ fn writer_main(
                     insert_prometheus_body(&conn, table, body.as_ref())
                 });
                 let insert_ns = elapsed_ns(started);
+                // /health combines the extension's cumulative rejected-line
+                // counter with the profile-side count; the prometheus route
+                // reports via the extension, so only the reserved-marker is
+                // kept here (same as the named route).
                 record_queue_completion(&profile, None, body_bytes, insert_ns, &result);
-                let _ = reply.send(result.as_ref().map(|_| ()).map_err(Clone::clone));
+                let _ = reply.send(match &result {
+                    Ok(outcome) => Ok((outcome.points, outcome.import_errors)),
+                    Err(error) => Err(error.clone()),
+                });
                 if let Err(error) = result {
                     unreported_error = Some(error);
                 }
@@ -1443,6 +1501,20 @@ fn writer_main(
                     api.wal_high_water_bytes = api.wal_high_water_bytes.max(wal_bytes);
                 }
                 let _ = reply.send((result, step_ns));
+            }
+            WriteCommand::DeleteByScope {
+                start,
+                stop,
+                metric,
+                filter,
+                reply,
+            } => {
+                let cmd = format!("delete-scope:{start}:{stop}:{metric}:{filter}");
+                let result = retry_busy_write(&profile, || {
+                    run_command_read_rowid(&conn, table, &cmd, "delete by scope")
+                })
+                .map(|rowid| rowid as usize);
+                let _ = reply.send(result);
             }
             WriteCommand::Prune {
                 cutoff_seconds,
@@ -1964,6 +2036,7 @@ fn insert_prometheus_body(
         return Ok(IngestOutcome {
             points: 0,
             import_errors: 0,
+            profile_errors: 0,
         });
     }
     // The hidden-column public protocol reserves these bytes for batch
@@ -1973,15 +2046,26 @@ fn insert_prometheus_body(
         return Ok(IngestOutcome {
             points: 0,
             import_errors: 1,
+            profile_errors: 1,
         });
     }
 
+    // The extension owns Prometheus parsing and exposes its cumulative
+    // rejected-line count through timeless_stats. Reading that counter
+    // around the insert is observability work on the ingest caller's path,
+    // but it is the only channel the caller has for this request's counts:
+    // the extension returns the point count through last_insert_rowid() and
+    // nothing else. The counter is monotonic across the writer, so the
+    // difference around the request is exactly this request's rejects.
+    let errors_before = prometheus_ingest_errors(conn, table)?;
     let execution = conn
         .execute(
             &format!("INSERT INTO {0}({0}) VALUES (?1)", table.name()),
             params![body],
         )
         .map_err(|error| format!("insert Prometheus exposition: {error}"));
+    let errors_after = prometheus_ingest_errors(conn, table)?;
+    let import_errors = errors_after.saturating_sub(errors_before) as usize;
 
     match execution {
         Ok(_) => {
@@ -1991,11 +2075,8 @@ fn insert_prometheus_body(
             })?;
             Ok(IngestOutcome {
                 points,
-                // The extension owns Prometheus parsing and exposes its
-                // cumulative rejected-line count through timeless_stats.
-                // Reading that TVF around every write is observability work
-                // on the hot path, so StorageStats combines it later.
-                import_errors: 0,
+                import_errors,
+                profile_errors: 0,
             })
         }
         Err(error) if error.contains("prometheus body: 0 samples ingested") => {
@@ -2004,10 +2085,34 @@ fn insert_prometheus_body(
             // not converted into a synchronous HTTP/storage failure.
             Ok(IngestOutcome {
                 points: 0,
-                import_errors: 0,
+                import_errors,
+                profile_errors: 0,
             })
         }
         Err(error) => Err(error),
+    }
+}
+
+/// The extension's cumulative count of rejected Prometheus lines for the
+/// table. Read before and after an insert so the caller can report this
+/// request's rejects without a new public surface.
+fn prometheus_ingest_errors(
+    conn: &Connection,
+    table: MetricsTable,
+) -> Result<u64, String> {
+    let mut stmt = conn
+        .prepare("SELECT value FROM timeless_stats(?1) WHERE key = 'prometheus_ingest_errors'")
+        .map_err(|error| format!("prepare ingest errors stat: {error}"))?;
+    let mut rows = stmt
+        .query([table.name()])
+        .map_err(|error| format!("read ingest errors stat: {error}"))?;
+    match rows.next().map_err(|error| format!("read ingest errors stat: {error}"))? {
+        Some(row) => match row.get_ref(0).map_err(|error| format!("read ingest errors stat: {error}"))? {
+            rusqlite::types::ValueRef::Integer(value) => Ok(value.max(0) as u64),
+            rusqlite::types::ValueRef::Real(value) => Ok(value.max(0.0) as u64),
+            _ => Ok(0),
+        },
+        None => Ok(0),
     }
 }
 
@@ -2023,6 +2128,26 @@ fn run_command(
     )
     .map(|_| ())
     .map_err(|error| format!("{context}: {error}"))
+}
+
+/// The same INSERT, but reads the command's synthetic rowid — for commands
+/// that report a count through it.
+fn run_command_read_rowid(
+    conn: &Connection,
+    table: MetricsTable,
+    command: &str,
+    context: &str,
+) -> Result<i64, String> {
+    conn.execute(
+        &format!("INSERT INTO {0}({0}) VALUES (?1)", table.name()),
+        [command],
+    )
+    .map_err(|error| format!("{context}: {error}"))?;
+    let rowid = conn.last_insert_rowid();
+    if rowid < 0 {
+        return Err(format!("{context}: negative rowid {rowid}"));
+    }
+    Ok(rowid)
 }
 
 fn run_compact_step(
@@ -2453,7 +2578,7 @@ fn record_queue_completion(
                 .saturating_add(body_bytes as u64);
             profile.import_errors = profile
                 .import_errors
-                .saturating_add(outcome.import_errors as u64);
+                .saturating_add(outcome.profile_errors as u64);
         }
     }
 }

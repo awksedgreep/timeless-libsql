@@ -2867,23 +2867,47 @@ impl Engine {
             ));
         }
 
-        let needs_sort = timestamps.windows(2).any(|w| w[0] > w[1]);
-        let sorted_points = if needs_sort {
+        // The common case is already in engine order and pays no allocation;
+        // an out-of-order or duplicated payload borrows its own vecs.
+        let needs_sort_or_dedupe = timestamps.windows(2).any(|w| w[0] >= w[1]);
+        let owned = if needs_sort_or_dedupe {
             let mut points: Vec<(i64, f64)> = timestamps
                 .iter()
                 .copied()
                 .zip(values.iter().copied())
                 .collect();
-            points.sort_unstable_by_key(|&(ts, _)| ts);
+            Self::sort_and_dedupe_last_write(&mut points);
+            if points.is_empty() {
+                return Err(format!(
+                    "encode partition: series {} holds no points",
+                    key.series_id
+                ));
+            }
             Some(points.into_iter().unzip::<_, _, Vec<i64>, Vec<f64>>())
         } else {
             None
         };
-        let (ts_slice, val_slice) = match &sorted_points {
+        let (ts_slice, val_slice): (&[i64], &[f64]) = match &owned {
             Some((ts, vals)) => (&ts[..], &vals[..]),
             None => (timestamps, values),
         };
+        self.encode_sorted_slices(key, ts_slice, val_slice, encoding, level)
+    }
 
+    fn encode_sorted_slices(
+        &self,
+        key: &PartitionKey,
+        ts_slice: &[i64],
+        val_slice: &[f64],
+        encoding: u8,
+        level: usize,
+    ) -> EngineResult<EncodedChunk> {
+        if ts_slice.is_empty() {
+            return Err(format!(
+                "encode partition: series {} holds no points",
+                key.series_id
+            ));
+        }
         let (ts_compressed, val_compressed) = if encoding == ENC_RAW {
             let mut ts_raw = Vec::with_capacity(ts_slice.len() * 8);
             for ts in ts_slice {
@@ -2912,7 +2936,6 @@ impl Engine {
                 })?;
             (ts_compressed, val_compressed)
         };
-
         let min_ts = ts_slice[0];
         let max_ts = ts_slice[ts_slice.len() - 1];
         let max_ts_index = ts_slice.partition_point(|ts| *ts < max_ts);
@@ -2924,7 +2947,6 @@ impl Engine {
             )
         })?;
         let (min_val, max_val, sum_val) = Self::fold_min_max_sum(val_slice);
-
         Ok(EncodedChunk {
             series_id: key.series_id,
             min_ts,
@@ -3199,7 +3221,7 @@ impl Engine {
             if points.is_empty() {
                 continue;
             }
-            points.sort_unstable_by_key(|&(ts, _)| ts);
+            Self::sort_and_dedupe_last_write(&mut points);
 
             let mut new_count = 0;
             let mut output_bytes = 0u64;
@@ -3743,6 +3765,28 @@ impl Engine {
         }
     }
 
+    /// Sort a series' points into engine order and drop every timestamp
+    /// except the one the last write kept. Stable, so write order between
+    /// equal timestamps is preserved and the later write survives. Used for
+    /// the merge paths and the encode path so every consumer sees the same
+    /// stable, deduplicated stream.
+    pub(crate) fn sort_and_dedupe_last_write(points: &mut Vec<(i64, f64)>) {
+        if points.len() < 2 {
+            return;
+        }
+        points.sort_by_key(|&(ts, _)| ts);
+        let mut out = 1usize;
+        for index in 1..points.len() {
+            if points[index].0 == points[out - 1].0 {
+                points[out - 1] = points[index];
+                continue;
+            }
+            points[out] = points[index];
+            out += 1;
+        }
+        points.truncate(out);
+    }
+
     // ── Queries ──────────────────────────────────────────────────────
 
     /// Query by metric name + label filter. Returns data for all matching series.
@@ -3914,7 +3958,7 @@ impl Engine {
                 points.extend(Self::decode_chunk_data(&meta, &bytes, t_start, t_end)?);
             }
 
-            points.sort_unstable_by_key(|&(timestamp, _)| timestamp);
+            Self::sort_and_dedupe_last_write(&mut points);
             returned_points = returned_points.saturating_add(points.len() as u64);
             result.push((series_id, points));
         }
@@ -3996,7 +4040,7 @@ impl Engine {
             results.extend(Self::decode_chunk_data(meta, bytes, t_start, t_end)?);
         }
 
-        results.sort_by_key(|&(ts, _)| ts);
+        Self::sort_and_dedupe_last_write(&mut results);
         Ok(results)
     }
 
@@ -4005,10 +4049,10 @@ impl Engine {
     ///
     /// This is the callback-safe primitive used by SQLite extensions. Candidate
     /// chunks are visited by descending possible timestamp and the walk stops
-    /// once an older chunk cannot change the result. Duplicate timestamps retain
-    /// `query_range_by_id` semantics: the first point in its stable engine order
-    /// wins (chunk-index order, then in-chunk order, then buffered insertion
-    /// order).
+    /// once an older chunk cannot change the result. Duplicate timestamps keep
+    /// the last write: `query_range_by_id`'s stable engine order
+    /// (chunk-index order, then in-chunk order, then buffered insertion order)
+    /// with later writes winning.
     pub fn query_latest_by_id(
         &self,
         series_id: i64,
@@ -4146,7 +4190,7 @@ impl Engine {
                         for (timestamp, value) in points {
                             if decoded_best
                                 .as_ref()
-                                .is_none_or(|(best_timestamp, _)| timestamp > *best_timestamp)
+                                .is_none_or(|(best_timestamp, _)| timestamp >= *best_timestamp)
                             {
                                 decoded_best = Some((timestamp, value));
                             }
@@ -4162,7 +4206,7 @@ impl Engine {
                     None => true,
                     Some((best_timestamp, _, best_rank)) => {
                         timestamp > best_timestamp
-                            || (timestamp == best_timestamp && rank < best_rank)
+                            || (timestamp == best_timestamp && rank > best_rank)
                     }
                 };
                 if replace {
@@ -4227,11 +4271,12 @@ impl Engine {
                     let points = self.read_chunk_data(&meta, t_start, t_end)?;
                     let mut decoded_best: Option<(i64, f64)> = None;
                     for (ts, value) in points {
-                        // Do not replace on equality: the first point within a
-                        // chunk is also first after the stable range sort.
+                        // Equal timestamps keep the later point: the stable
+                        // range sort keeps write order, and the last write
+                        // wins.
                         if decoded_best
                             .as_ref()
-                            .is_none_or(|(best_ts, _)| ts > *best_ts)
+                            .is_none_or(|(best_ts, _)| ts >= *best_ts)
                         {
                             decoded_best = Some((ts, value));
                         }
@@ -4246,7 +4291,7 @@ impl Engine {
             let replace = match best {
                 None => true,
                 Some((best_ts, _, best_rank)) => {
-                    ts > best_ts || (ts == best_ts && rank < best_rank)
+                    ts > best_ts || (ts == best_ts && rank > best_rank)
                 }
             };
             if replace {
@@ -4315,10 +4360,17 @@ impl Engine {
         let work: Vec<Vec<(ChunkMeta, Option<usize>)>> = matching
             .into_iter()
             .map(|chunks| {
+                // Metadata counts are exact only when no two chunks can
+                // share a timestamp; overlapping chunks must be decoded
+                // and the points deduped (last write wins).
+                let overlapping = chunks
+                    .windows(2)
+                    .any(|pair| pair[1].min_ts <= pair[0].max_ts);
                 chunks
                     .into_iter()
                     .map(|meta| {
-                        let covered = meta.min_ts >= t_start
+                        let covered = !overlapping
+                            && meta.min_ts >= t_start
                             && meta.max_ts <= t_end
                             && !meta.min_val.is_nan()
                             && !meta.max_val.is_nan();
@@ -4345,37 +4397,69 @@ impl Engine {
 
         let mut result = Vec::with_capacity(series_ids.len());
         for (&series_id, chunks) in series_ids.iter().zip(work) {
+            let overlapping = chunks
+                .windows(2)
+                .any(|pair| pair[1].0.min_ts <= pair[0].0.max_ts);
             let mut total_count: u64 = 0;
             let mut total_sum: f64 = 0.0;
             let mut global_min: Option<f64> = None;
             let mut global_max: Option<f64> = None;
 
-            for (meta, decode_index) in chunks {
-                if let Some(index) = decode_index {
-                    let points = Self::decode_chunk_data(&meta, &payloads[index], t_start, t_end)?;
-                    for (_, value) in points {
-                        total_count += 1;
-                        total_sum += value;
-                        global_min = Some(match global_min {
-                            Some(current) => current.min(value),
-                            None => value,
-                        });
-                        global_max = Some(match global_max {
-                            Some(current) => current.max(value),
-                            None => value,
-                        });
-                    }
-                } else {
-                    total_count += meta.point_count as u64;
-                    total_sum += meta.sum_val;
+            if overlapping {
+                // Decode and dedupe every chunk, so the summary counts each
+                // timestamp once — the last write for it survives.
+                let mut points: Vec<(i64, f64)> = Vec::new();
+                for (meta, decode_index) in &chunks {
+                    let index = decode_index.expect("overlapping series decode every chunk");
+                    points.extend(Self::decode_chunk_data(
+                        meta,
+                        &payloads[index],
+                        t_start,
+                        t_end,
+                    )?);
+                }
+                Self::sort_and_dedupe_last_write(&mut points);
+                for (_, value) in points {
+                    total_count += 1;
+                    total_sum += value;
                     global_min = Some(match global_min {
-                        Some(current) => current.min(meta.min_val),
-                        None => meta.min_val,
+                        Some(current) => current.min(value),
+                        None => value,
                     });
                     global_max = Some(match global_max {
-                        Some(current) => current.max(meta.max_val),
-                        None => meta.max_val,
+                        Some(current) => current.max(value),
+                        None => value,
                     });
+                }
+            } else {
+                for (meta, decode_index) in chunks {
+                    if let Some(index) = decode_index {
+                        let points =
+                            Self::decode_chunk_data(&meta, &payloads[index], t_start, t_end)?;
+                        for (_, value) in points {
+                            total_count += 1;
+                            total_sum += value;
+                            global_min = Some(match global_min {
+                                Some(current) => current.min(value),
+                                None => value,
+                            });
+                            global_max = Some(match global_max {
+                                Some(current) => current.max(value),
+                                None => value,
+                            });
+                        }
+                    } else {
+                        total_count += meta.point_count as u64;
+                        total_sum += meta.sum_val;
+                        global_min = Some(match global_min {
+                            Some(current) => current.min(meta.min_val),
+                            None => meta.min_val,
+                        });
+                        global_max = Some(match global_max {
+                            Some(current) => current.max(meta.max_val),
+                            None => meta.max_val,
+                        });
+                    }
                 }
             }
 
@@ -4404,40 +4488,66 @@ impl Engine {
         let mut global_max: Option<f64> = None;
 
         let chunks: Vec<ChunkMeta> = self.chunk_metas(pk.series_id, t_start, t_end)?;
+        // Overlapping chunks can share a timestamp; their metadata cannot be
+        // summed without counting the duplicate twice. Decode, dedupe, then
+        // aggregate — the last write for each timestamp survives.
+        let overlapping = chunks
+            .windows(2)
+            .any(|pair| pair[1].min_ts <= pair[0].max_ts);
 
-        for meta in &chunks {
-            if meta.min_ts >= t_start
-                && meta.max_ts <= t_end
-                && !meta.min_val.is_nan()
-                && !meta.max_val.is_nan()
-            {
-                total_count += meta.point_count as u64;
-                total_sum += meta.sum_val;
+        if overlapping {
+            let mut points: Vec<(i64, f64)> = Vec::new();
+            for meta in &chunks {
+                points.extend(self.read_chunk_data(meta, t_start, t_end)?);
+            }
+            Self::sort_and_dedupe_last_write(&mut points);
+            for (_, val) in points {
+                total_count += 1;
+                total_sum += val;
                 global_min = Some(match global_min {
-                    Some(m) => m.min(meta.min_val),
-                    None => meta.min_val,
+                    Some(m) => m.min(val),
+                    None => val,
                 });
                 global_max = Some(match global_max {
-                    Some(m) => m.max(meta.max_val),
-                    None => meta.max_val,
+                    Some(m) => m.max(val),
+                    None => val,
                 });
-            } else {
-                // Boundary chunks must be decoded for bounds. Full chunks
-                // with NaN min/max are decoded as well: current writers store
-                // numeric extrema when any exist, but older chunks could have
-                // inherited a leading NaN in their metadata.
-                let points = self.read_chunk_data(meta, t_start, t_end)?;
-                for &(_, val) in &points {
-                    total_count += 1;
-                    total_sum += val;
+            }
+        } else {
+            for meta in &chunks {
+                if meta.min_ts >= t_start
+                    && meta.max_ts <= t_end
+                    && !meta.min_val.is_nan()
+                    && !meta.max_val.is_nan()
+                {
+                    total_count += meta.point_count as u64;
+                    total_sum += meta.sum_val;
                     global_min = Some(match global_min {
-                        Some(m) => m.min(val),
-                        None => val,
+                        Some(m) => m.min(meta.min_val),
+                        None => meta.min_val,
                     });
                     global_max = Some(match global_max {
-                        Some(m) => m.max(val),
-                        None => val,
+                        Some(m) => m.max(meta.max_val),
+                        None => meta.max_val,
                     });
+                } else {
+                    // Boundary chunks must be decoded for bounds. Full chunks
+                    // with NaN min/max are decoded as well: current writers store
+                    // numeric extrema when any exist, but older chunks could have
+                    // inherited a leading NaN in their metadata.
+                    let points = self.read_chunk_data(meta, t_start, t_end)?;
+                    for &(_, val) in &points {
+                        total_count += 1;
+                        total_sum += val;
+                        global_min = Some(match global_min {
+                            Some(m) => m.min(val),
+                            None => val,
+                        });
+                        global_max = Some(match global_max {
+                            Some(m) => m.max(val),
+                            None => val,
+                        });
+                    }
                 }
             }
         }
@@ -4900,7 +5010,7 @@ impl Engine {
                 samples.extend(Self::decode_chunk_data(&meta, &bytes, range_start, stop)?);
             }
 
-            samples.sort_by_key(|&(timestamp, _)| timestamp);
+            Self::sort_and_dedupe_last_write(&mut samples);
             let points = Self::window_op_walk(&samples, start, stop, step, window, op);
             returned_points = returned_points.saturating_add(points.len() as u64);
             result.push((sid, points));
@@ -6260,6 +6370,80 @@ impl Engine {
         (locs.len(), locs.len(), errors)
     }
 
+    /// Delete what matches a scope from a window: the raw and rollup chunks
+    /// of the matched series whose coverage overlaps `[start, stop]` — a
+    /// chunk straddling either edge is deleted whole, so the window is
+    /// widened to whole chunks — and every series left with nothing to
+    /// show. The rows go in the caller's transaction, whose rollback puts
+    /// them back. Counts report what was deleted, never what the window
+    /// held, so a caller can widen its expectations to the chunk boundary.
+    pub fn delete_by_scope(
+        &self,
+        series_ids: &[i64],
+        start: i64,
+        stop: i64,
+    ) -> EngineResult<DeleteScopeOutcome> {
+        let mut outcome = DeleteScopeOutcome::default();
+        if series_ids.is_empty() || start > stop {
+            return Ok(outcome);
+        }
+        {
+            let _transition = self.transition_write();
+
+            let raw_metas = self.chunk_metas_batch(series_ids, start, stop)?;
+            let raw_locs: Vec<ChunkLoc> = raw_metas
+                .into_iter()
+                .flatten()
+                .map(|meta| meta.loc.clone())
+                .collect();
+            if !raw_locs.is_empty() {
+                let errors = self.store.delete_chunks(&raw_locs);
+                if !errors.is_empty() {
+                    return Err(format!(
+                        "scoped raw chunk delete failed: {}",
+                        errors.join("; ")
+                    ));
+                }
+                outcome.raw_chunks = raw_locs.len();
+                // A series may have lost its last raw chunk: its rollup pieces
+                // are then put together whatever their sizes.
+                self.rollup_merge_due.store(true, Ordering::Relaxed);
+            }
+
+            for resolution in self.rollup_resolutions() {
+                let metas = self
+                    .store
+                    .rollup_metas_for(resolution, series_ids, start, stop)
+                    .map_err(|error| format!("scoped rollup lookup failed: {error}"))?;
+                if metas.is_empty() {
+                    continue;
+                }
+                let locs: Vec<ChunkLoc> =
+                    metas.iter().map(|chunk| chunk.meta.loc.clone()).collect();
+                let single_bucket = metas
+                    .iter()
+                    .filter(|chunk| chunk.meta.point_count == 1)
+                    .count();
+                let errors = self.store.delete_chunks(&locs);
+                if !errors.is_empty() {
+                    return Err(format!(
+                        "scoped rollup chunk delete failed: {}",
+                        errors.join("; ")
+                    ));
+                }
+                outcome.rollup_chunks += locs.len();
+                self.rollups_moved((0, 0), (locs.len(), single_bucket));
+                self.rollup_unsettle();
+            }
+        }
+
+        self.chunks_changed();
+        // The catalog cleanup takes its own transition — a scoped delete
+        // holds it only for the chunk work, never across a call that does.
+        outcome.series_removed = self.remove_series_without_data()?;
+        Ok(outcome)
+    }
+
     /// Operator repair for chunks stored under a mistaken timestamp unit (a
     /// collector emitting milliseconds into a seconds store lands samples
     /// tens of thousands of years out). Such chunks never match a query and,
@@ -6600,6 +6784,18 @@ impl Engine {
                 .load(Ordering::Relaxed),
         }
     }
+}
+
+/// What a scoped delete removed. The window is widened to whole chunks,
+/// so counts report what was deleted, not what the requested window held.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DeleteScopeOutcome {
+    /// Raw chunks whose coverage overlaps the window were deleted.
+    pub raw_chunks: usize,
+    /// Rollup chunks whose coverage overlaps the window were deleted.
+    pub rollup_chunks: usize,
+    /// Series left with no chunk, no rollup chunk, and no buffered point.
+    pub series_removed: usize,
 }
 
 /// One catalog row from Engine::series_overview.

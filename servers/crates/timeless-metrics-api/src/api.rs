@@ -37,6 +37,7 @@ pub fn router_with_limits(storage: Storage, limits: PromQueryLimits) -> Router {
         .route("/select/metrics/stats", get(stats))
         .route("/api/v1/flush", post(flush))
         .route("/api/v1/backup", post(backup))
+        .route("/api/v1/admin/delete", post(admin_delete))
         .route("/api/v1/import", post(import_victoria))
         .route("/api/v1/import/prometheus", post(import_prometheus))
         .route(
@@ -377,7 +378,16 @@ async fn import_victoria(State(storage): State<Storage>, body: Bytes) -> Respons
 
 async fn import_prometheus(State(storage): State<Storage>, body: Bytes) -> Response {
     match storage.submit_prometheus(body).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        // A body that was fully read keeps the established 204 contract.
+        Ok((_, 0)) => StatusCode::NO_CONTENT.into_response(),
+        // A body with rejected lines says how many, the way the logs plane
+        // answers its partial success: a sender that only checks the status
+        // still sees not-204.
+        Ok((points, errors)) => (
+            StatusCode::OK,
+            Json(json!({"points": points, "errors": errors})),
+        )
+            .into_response(),
         Err(error) => compatibility_server_error(error),
     }
 }
@@ -767,6 +777,52 @@ async fn backup(
             native_error(StatusCode::CONFLICT, "conflict", "backup_in_progress")
         }
         Err(error) => server_error("backup_execution", error),
+    }
+}
+
+/// Delete the raw and rollup chunks of the series matching a label scope,
+/// from a window. Chunks are the deletion unit, so the window is widened to
+/// whole chunks — the answer reports the deletion as chunks deleted, not
+/// points held in the window.
+async fn admin_delete(
+    State(storage): State<Storage>,
+    RawQuery(query): RawQuery,
+    body: Bytes,
+) -> Response {
+    let params = params(query, &body);
+    let selectors = match query::parse_selectors(&params) {
+        Ok(selectors) => selectors,
+        Err(error) => return client_error(error),
+    };
+    if selectors.len() != 1 {
+        return client_error(
+            "delete scope accepts exactly one match[] selector (e.g. {node=\"ohm\"})".to_string(),
+        );
+    }
+    let metric = match &selectors[0].metric {
+        query::MetricSelection::Exact(name) => name.clone(),
+        query::MetricSelection::All => String::new(),
+        _ => {
+            return client_error(
+                "delete scope supports an exact metric (e.g. m{label=\"v\"}) or no metric (e.g. {label=\"v\"})".to_string(),
+            )
+        }
+    };
+    let start = query::parse_time(params.get("start"), 0);
+    let stop = query::parse_time(params.get("end"), query::now_seconds());
+    if start > stop {
+        return client_error("end must not be before start".to_string());
+    }
+    match storage
+        .delete_by_scope(start, stop, &metric, selectors[0].filter.pushdown_json())
+        .await
+    {
+        Ok(chunks_deleted) => (
+            StatusCode::OK,
+            Json(json!({"status": "ok", "chunks_deleted": chunks_deleted})),
+        )
+            .into_response(),
+        Err(error) => server_error("delete_execution", error),
     }
 }
 

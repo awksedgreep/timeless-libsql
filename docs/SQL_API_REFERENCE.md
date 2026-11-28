@@ -278,6 +278,10 @@ previously resolved `series_id`. Use the hidden command column for:
   `compaction_planned_groups`.
 - `flush_interval:off|<n>[s|m|h]` records a new `flush_interval` and
   applies it at once.
+- `retention:<n>[s|m|h|d]` records a new retention window for the whole
+  table and applies it to the live engine at once. Enforcement happens at
+  the next flush/compaction boundary — the same boundary the CREATE-time
+  window uses. A bare integer is seconds.
 - `index_cache:<size>|unbounded` records a new `index_cache` budget. It
   takes effect the next time the table is opened by a process, not under
   the engine that is running. No data is rewritten.
@@ -292,6 +296,15 @@ previously resolved `series_id`. Use the hidden command column for:
 - `prune:<unix-seconds>` removes whole raw chunks older than the explicit
   cutoff. Declared rollup retention is applied by maintenance; use the
   bounded `clear-rollups` command for an explicit full-tier removal.
+- `delete-scope:<start>:<stop>:<metric>:<filter-json>` deletes every raw and
+  rollup chunk of the series matching the filter whose coverage overlaps
+  `[start, stop]` — chunks are the deletion unit, so a chunk straddling an
+  edge is deleted whole and the window is widened to whole chunks. The
+  metric segment is optional: empty means the whole catalog. The filter JSON
+  is the same shape `timeless_series` takes for a pushdown filter. Series
+  left with no chunk, no rollup chunk, and no buffered point are removed
+  from the catalog in the same transaction. `last_insert_rowid()` reports
+  the number of chunks deleted (raw + rollup).
 - Retention also removes every series it has left nothing of: no raw chunk,
   no rollup chunk, and no buffered point. The catalog row and its label
   postings go in the same transaction and come back on rollback. A series with
@@ -414,8 +427,11 @@ Creation arguments:
 
 Writes are append-only. `attribute_filter` is query-only and an attempt to
 insert it fails explicitly. Commands are `flush`, `optimize`,
-`optimize:<positive max source spans>`, and `prune:<epoch-nanoseconds>`. The
-authoritative ingest buffer is 8,192 spans.
+`optimize:<positive max source spans>`, `prune:<epoch-nanoseconds>`,
+`retention:<n>[s|m|h|d]` (records a new retention window for the whole table
+and applies it to the live engine at once; enforcement happens at the next
+flush/optimize boundary — the same boundary the CREATE-time window uses).
+The authoritative ingest buffer is 8,192 spans.
 Flush and optimize persist exact duration extrema per block. Inclusive
 `duration_ns` lower/upper predicates use those extrema to reject a block only
 when it cannot contain a match; exact filtering still occurs per span. Older

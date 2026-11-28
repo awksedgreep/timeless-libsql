@@ -141,7 +141,7 @@ enum MatcherOp {
 }
 
 #[derive(Clone, Debug)]
-struct Matcher {
+pub(crate) struct Matcher {
     key: String,
     op: MatcherOp,
     value: String,
@@ -218,6 +218,15 @@ pub(crate) struct FilterPlan {
 }
 
 impl FilterPlan {
+    /// The pushdown JSON: the same filter the catalog and raw readers
+    /// push into the extension — safe to reuse for a delete of the same
+    /// scope.
+    pub(crate) fn pushdown_json(&self) -> &str {
+        &self.pushdown_json
+    }
+}
+
+impl FilterPlan {
     fn new(matchers: Vec<Matcher>) -> Self {
         let mut pushed = HashSet::new();
         let mut object = Map::new();
@@ -286,13 +295,13 @@ impl Aggregate {
 
 #[derive(Clone, Debug)]
 pub(crate) struct Selector {
-    metric: MetricSelection,
-    filter: FilterPlan,
+    pub(crate) metric: MetricSelection,
+    pub(crate) filter: FilterPlan,
     timing: SelectorTiming,
 }
 
 #[derive(Clone, Debug)]
-enum MetricSelection {
+pub(crate) enum MetricSelection {
     Exact(String),
     Regex(Regex),
     Matchers(Vec<Matcher>),
@@ -1542,7 +1551,7 @@ pub(crate) fn range_request(params: &Params) -> Result<ReadRequest, String> {
     ] {
         if params.get(unsupported).is_some() {
             return Err(format!(
-                "{unsupported} is outside the Session 3 native range slice"
+                "{unsupported} is not supported by the native range route; for a bounded per-label-value aggregate pass that label as a plain parameter (e.g. cm_mac=aa) with the same aggregate, or use the PromQL route's by-grouping (e.g. sum by (cm_mac) (metric[1h]))"
             ));
         }
     }
@@ -3314,7 +3323,7 @@ pub(crate) fn series_request(
     params: &Params,
     prometheus_alias: bool,
 ) -> Result<ReadRequest, String> {
-    params.ensure_only(&["metric", "match[]", "match", "start", "end"])?;
+    params.ensure_only(&["metric", "match[]", "match", "start", "end", "after_series_id"])?;
     let window = if params.get("start").is_some() || params.get("end").is_some() {
         let start = parse_prom_time(params.get("start"), i64::MIN)?;
         let stop = parse_prom_time(params.get("end"), i64::MAX)?;
@@ -3346,10 +3355,25 @@ pub(crate) fn series_request(
     if !prometheus_alias && selectors.is_empty() && metric.is_none() {
         return Err("missing required parameter: metric or match[]".into());
     }
+    // Keyset pagination: strictly-greater series ids, so a client can page
+    // deterministically without materializing anything ahead of its cursor.
+    let after_series_id = match params.get("after_series_id") {
+        None => None,
+        Some(value) => {
+            let value: i64 = value.parse().map_err(|_| {
+                format!("after_series_id: invalid id {value:?}")
+            })?;
+            if value < 0 {
+                return Err("after_series_id must not be negative".into());
+            }
+            Some(value)
+        }
+    };
     Ok(ReadRequest::native(NativeRequest::Series {
         metric,
         selectors,
         window,
+        after_series_id,
     }))
 }
 
@@ -3360,7 +3384,7 @@ fn required_metric(params: &Params) -> Result<String, String> {
         .ok_or_else(|| "missing required parameter: metric".into())
 }
 
-fn parse_selectors(params: &Params) -> Result<Vec<Selector>, String> {
+pub(crate) fn parse_selectors(params: &Params) -> Result<Vec<Selector>, String> {
     params
         .all(&["match[]", "match"])
         .iter()
@@ -3575,7 +3599,7 @@ fn decode_single_quoted(input: &str) -> Result<String, String> {
     Ok(output)
 }
 
-fn parse_time(value: Option<&str>, default: i64) -> i64 {
+pub(crate) fn parse_time(value: Option<&str>, default: i64) -> i64 {
     let Some(value) = value else {
         return default;
     };
@@ -3694,7 +3718,7 @@ fn parse_integer(value: Option<&str>) -> Option<i64> {
     value[..sign + digits].parse().ok()
 }
 
-fn now_seconds() -> i64 {
+pub(crate) fn now_seconds() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| i64::try_from(duration.as_secs()).unwrap_or(i64::MAX))
@@ -5285,11 +5309,10 @@ fn execute_instant_sum_selector(
         )?
     };
     let mut remaining_work = limits.max_work_points;
-    consume_prometheus_work(
-        &mut remaining_work,
-        raw.series.iter().map(RawSeries::len).sum(),
-        limits,
-    )?;
+    // One point a series: this is an instant read, and the answer is the
+    // last sample of each series within the lookback (#90). What is
+    // decoded to find it is bounded by max_storage_points above.
+    consume_prometheus_work(&mut remaining_work, raw.series.len(), limits)?;
     profile.api_promql_sum_raw_ns = profile_elapsed(started);
     let started = Instant::now();
     let by_id: HashMap<_, _> = raw
@@ -5345,7 +5368,10 @@ fn execute_instant_sum_selector(
         profile.api_promql_sum_selection_ns = profile
             .api_promql_sum_selection_ns
             .saturating_add(profile_elapsed(started));
+        // A series whose newest sample is the stale marker is not in the
+        // answer: the marker says the series ended at that sample.
         let Some(value) = selected else { continue };
+        if is_prometheus_stale_nan(value) { continue };
         admit_prometheus_point(points, limits)?;
         points += 1;
         enforce_intermediate_work(points, limits)?;
@@ -8885,7 +8911,15 @@ fn execute_prometheus_selector_value(
             storage_seconds_floor(read_stop),
             Some(limits.max_storage_points),
         )?;
-        let work_points = raw.series.iter().map(RawSeries::len).sum();
+        // An instant selector keeps the last sample of each series within the
+        // lookback: one point a series. The storage bound above still covers
+        // what is decoded to find it, and `max_work_points` no longer
+        // couples the answer to the size of the window (#90).
+        let work_points = if instant {
+            raw.series.len()
+        } else {
+            raw.series.iter().map(RawSeries::len).sum()
+        };
         consume_prometheus_work(&mut remaining_work, work_points, limits)?;
         frame_bytes = frame_bytes.saturating_add(raw.frame_bytes);
         let by_id: HashMap<_, _> = raw
@@ -8929,18 +8963,25 @@ fn execute_prometheus_selector_value(
                 }
                 if hi > lo {
                     let selected = hi - 1;
-                    admit_prometheus_point(points.saturating_add(item_points), limits)?;
-                    if !instant {
-                        comma(&mut body, item_points as usize);
+                    let value = series.value(raw.frame.as_deref(), selected)?;
+                    // The stale marker says the series ended at this sample.
+                    // It produces no point: instant vectors skip the series,
+                    // range vectors show nothing after it until the next
+                    // sample arrives (#83).
+                    if !is_prometheus_stale_nan(value) {
+                        admit_prometheus_point(points.saturating_add(item_points), limits)?;
+                        if !instant {
+                            comma(&mut body, item_points as usize);
+                        }
+                        let value = if source_timestamp {
+                            series.timestamp(raw.frame.as_deref(), selected)? as f64
+                        } else {
+                            value
+                        };
+                        write_prometheus_sample(&mut body, t, value)?;
+                        item_points += 1;
+                        enforce_prometheus_output(&body, points.saturating_add(item_points), limits)?;
                     }
-                    let value = if source_timestamp {
-                        series.timestamp(raw.frame.as_deref(), selected)? as f64
-                    } else {
-                        series.value(raw.frame.as_deref(), selected)?
-                    };
-                    write_prometheus_sample(&mut body, t, value)?;
-                    item_points += 1;
-                    enforce_prometheus_output(&body, points.saturating_add(item_points), limits)?;
                 }
                 if t >= stop {
                     break;
@@ -9182,20 +9223,32 @@ fn execute_prometheus_range_raw(
                     lo += 1;
                 }
                 if hi > lo {
-                    let value = if matches!(op, PromRangeOp::Present) {
+                    // The stale marker is not a sample: it says the series
+                    // ended at that point and must not feed any window
+                    // computation. A window whose only samples are markers
+                    // contributes no point at this step (#83).
+                    let mut window: Vec<(i64, f64)> = Vec::with_capacity(hi - lo);
+                    for index in lo..hi {
+                        check_cancelled(cancelled)?;
+                        let value = series.value(raw.frame.as_deref(), index)?;
+                        if !is_prometheus_stale_nan(value) {
+                            window.push((
+                                seconds_to_millis(series.timestamp(raw.frame.as_deref(), index)?),
+                                value,
+                            ));
+                        }
+                    }
+                    let value = if window.is_empty() {
+                        None
+                    } else if matches!(op, PromRangeOp::Present) {
                         Some(1.0)
                     } else if matches!(op, PromRangeOp::Quantile) {
                         let quantile = parameters.get(&t).copied().ok_or_else(|| {
                             "quantile_over_time is missing its scalar parameter".to_string()
                         })?;
-                        let mut values = Vec::with_capacity(hi - lo);
-                        for index in lo..hi {
-                            check_cancelled(cancelled)?;
-                            values.push(series.value(raw.frame.as_deref(), index)?);
-                        }
-                        let value = prometheus_quantile(quantile, &mut values);
+                        let mut values = window.iter().map(|(_, value)| *value).collect::<Vec<f64>>();
                         check_cancelled(cancelled)?;
-                        Some(value)
+                        Some(prometheus_quantile(quantile, &mut values))
                     } else if matches!(
                         op,
                         PromRangeOp::Rate
@@ -9204,26 +9257,18 @@ fn execute_prometheus_range_raw(
                             | PromRangeOp::Deriv
                             | PromRangeOp::PredictLinear
                     ) {
-                        let mut values = Vec::with_capacity(hi - lo);
-                        for index in lo..hi {
-                            check_cancelled(cancelled)?;
-                            values.push((
-                                seconds_to_millis(series.timestamp(raw.frame.as_deref(), index)?),
-                                series.value(raw.frame.as_deref(), index)?,
-                            ));
-                        }
                         let value = if matches!(op, PromRangeOp::Deriv) {
-                            prometheus_linear_regression(&values, values[0].0, cancelled)?
+                            prometheus_linear_regression(&window, window[0].0, cancelled)?
                                 .map(|(slope, _)| slope)
                         } else if matches!(op, PromRangeOp::PredictLinear) {
                             let horizon = parameters.get(&t).copied().ok_or_else(|| {
                                 "predict_linear is missing its scalar horizon".to_string()
                             })?;
-                            prometheus_linear_regression(&values, t, cancelled)?
+                            prometheus_linear_regression(&window, t, cancelled)?
                                 .map(|(slope, intercept)| slope * horizon + intercept)
                         } else {
                             prometheus_extrapolated_rate(
-                                &values,
+                                &window,
                                 lower,
                                 selection_time,
                                 !matches!(op, PromRangeOp::Delta),
@@ -9234,22 +9279,12 @@ fn execute_prometheus_range_raw(
                         check_cancelled(cancelled)?;
                         value
                     } else if matches!(op, PromRangeOp::IRate | PromRangeOp::IDelta) {
-                        if hi - lo < 2 {
+                        if window.len() < 2 {
                             None
                         } else {
                             let values = [
-                                (
-                                    seconds_to_millis(
-                                        series.timestamp(raw.frame.as_deref(), hi - 2)?,
-                                    ),
-                                    series.value(raw.frame.as_deref(), hi - 2)?,
-                                ),
-                                (
-                                    seconds_to_millis(
-                                        series.timestamp(raw.frame.as_deref(), hi - 1)?,
-                                    ),
-                                    series.value(raw.frame.as_deref(), hi - 1)?,
-                                ),
+                                window[window.len() - 2],
+                                window[window.len() - 1],
                             ];
                             prometheus_instant_delta(
                                 &values,
@@ -9259,10 +9294,10 @@ fn execute_prometheus_range_raw(
                         }
                     } else if matches!(op, PromRangeOp::Changes) {
                         let mut changes = 0_u64;
-                        let mut previous = series.value(raw.frame.as_deref(), lo)?;
-                        for index in lo + 1..hi {
+                        let mut previous = window[0].1;
+                        for (_, current) in window.iter().skip(1) {
                             check_cancelled(cancelled)?;
-                            let current = series.value(raw.frame.as_deref(), index)?;
+                            let current = *current;
                             if current != previous && !(current.is_nan() && previous.is_nan()) {
                                 changes += 1;
                             }
@@ -9271,10 +9306,10 @@ fn execute_prometheus_range_raw(
                         Some(changes as f64)
                     } else if matches!(op, PromRangeOp::Resets) {
                         let mut resets = 0_u64;
-                        let mut previous = series.value(raw.frame.as_deref(), lo)?;
-                        for index in lo + 1..hi {
+                        let mut previous = window[0].1;
+                        for (_, current) in window.iter().skip(1) {
                             check_cancelled(cancelled)?;
-                            let current = series.value(raw.frame.as_deref(), index)?;
+                            let current = *current;
                             if current < previous {
                                 resets += 1;
                             }
@@ -9282,20 +9317,20 @@ fn execute_prometheus_range_raw(
                         }
                         Some(resets as f64)
                     } else if matches!(op, PromRangeOp::First) {
-                        Some(series.value(raw.frame.as_deref(), lo)?)
+                        Some(window[0].1)
                     } else if matches!(op, PromRangeOp::Last) {
-                        Some(series.value(raw.frame.as_deref(), hi - 1)?)
+                        Some(window[window.len() - 1].1)
                     } else {
                         let aggregate = op
                             .aggregate_op()
                             .expect("non-positional range reduction has an aggregate state");
                         let mut reduction = PromAggregateState::new(
                             aggregate,
-                            series.value(raw.frame.as_deref(), lo)?,
+                            window[0].1,
                         );
-                        for index in lo + 1..hi {
+                        for (_, value) in window.iter().skip(1) {
                             check_cancelled(cancelled)?;
-                            reduction.add(aggregate, series.value(raw.frame.as_deref(), index)?);
+                            reduction.add(aggregate, *value);
                         }
                         Some(reduction.finish(aggregate))
                     };
@@ -9467,6 +9502,17 @@ fn seconds_to_millis(timestamp: i64) -> i64 {
 
 fn write_prometheus_suffix(output: &mut Vec<u8>) {
     output.extend_from_slice(b"]}}");
+}
+
+/// The Prometheus stale marker: a NaN with the sign/exponent/mantissa
+/// patterns of this specific bit pattern. The text import writes it as
+/// `StaleNaN` in the value position; it means the series ended at this
+/// sample. It is never a usable answer — it is always filtered out of
+/// vectors and ranges. Ordinary NaN samples remain ordinary.
+const PROMETHEUS_STALE_NAN_BITS: u64 = 0x7ff0_0000_0000_0002;
+
+fn is_prometheus_stale_nan(value: f64) -> bool {
+    value.to_bits() == PROMETHEUS_STALE_NAN_BITS
 }
 
 fn format_prometheus_value(value: f64) -> String {

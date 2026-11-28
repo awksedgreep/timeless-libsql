@@ -70,6 +70,7 @@ The "Required scope" column applies **only when auth is enabled**
 | `metrics` | `GET` | `/select/metrics/stats` | `metrics:stats` | Complete serialized `StorageStats`. |
 | `metrics` | `POST` | `/api/v1/flush` | `metrics:maintenance` | Ordered writer completion, extension flush, and durability barrier. |
 | `metrics` | `POST` | `/api/v1/backup` | `metrics:maintenance` | Flush, compact/roll up, checkpoint, and verified SQLite backup. |
+| `metrics` | `POST` | `/api/v1/admin/delete` | `metrics:maintenance` | Delete the raw + rollup chunks of the series matching one label scope from a window. |
 | `metrics` | `POST` | `/api/v1/import` | `metrics:write` | VictoriaMetrics JSON-line import. |
 | `metrics` | `POST` | `/api/v1/import/prometheus` | `metrics:write` | Prometheus text exposition import through the public extension parser. |
 | `metrics` | `GET, PUT` | `/api/v1/scrape/targets` | `metrics:read` for GET; `metrics:write` for PUT | Read or atomically replace the process-local scrape target set. |
@@ -131,6 +132,37 @@ at least one raw sample in that window. A missing endpoint is unbounded;
 omitting both preserves the existing catalog response. Invalid timestamps and
 reversed windows return a query-validation error. Storage has whole-second
 timestamps, so fractional bounds include only stored seconds inside the range.
+Both routes also accept `after_series_id=<id>`: a keyset cursor that returns
+only series with ids strictly greater than `id`, in the route's canonical
+order. Rows at or below the cursor are never materialized, so a page keeps
+memory proportional to the page — the pagination surface for a store too
+large to hold in one request. Invalid or negative cursors are a
+query-validation error; an out-of-range cursor returns an empty page.
+
+### Deleting a window's worth of series
+
+`POST /api/v1/admin/delete` removes the raw and rollup chunks of every series
+matching a label scope, from a window. It is a maintenance operation (auth:
+`metrics:maintenance`, the same scope as `flush`/`backup`), not a query.
+
+```text
+POST /api/v1/admin/delete?match[]={node="app@ohm"}&start=1700000000&end=1700001000
+```
+
+One `match[]` selector is required (`{node="ohm"}` — global scope — or
+`m{node="ohm"}` — one exact metric). `start`/`end` are epoch seconds; missing
+ends are unbounded (`0` and now). The delete is chunk-granular: a chunk
+straddling either edge is deleted whole, so the effective window is widened
+to whole chunks. Matching is by label, applied to the catalog's series —
+the command does not rewrite a series it cannot identify. The response is
+`{"status":"ok","chunks_deleted":N}` where N is the raw + rollup chunks
+deleted; N is chunk count, not points held in the window, so callers must
+not read it as a point count. The window `start`/`end` are seconds and the
+catalog is whole-second. This is deliberately a metrics-plane operation:
+the logs and traces planes have no scoped delete — their records either
+age out via retention or are truncated outright — and adding a scoped
+delete there means a new block/span deletion primitive, not a reuse of
+this route.
 
 Catalog extrema prove activity without payload decoding whenever an endpoint
 sample lies inside the window. Historical windows strictly between the first
@@ -275,7 +307,17 @@ parameter. Unknown Prometheus/MetricsQL parameters fail explicitly.
   whole-second `step` (default 60), and
   `aggregate=avg|min|max|sum|count|last|first|rate`. Label values beginning
   with `=~` are regular expressions. Unsupported dashboard composition
-  parameters fail rather than being ignored.
+  parameters (`group_by`, `cross_aggregate`, `transform`, `threshold_gt`,
+  `threshold_lt`, `limit`) fail rather than being ignored.
+  Grouped aggregates are not part of the native range slice. For a bounded
+  per-label-value aggregate (e.g. one service group at a time), pass the
+  label as a plain parameter (e.g. `cm_mac=aa`) with the same `aggregate`;
+  for a bounded grouped result (e.g. rank service groups over a 24-hour
+  window), use the PromQL route instead: `sum by (cm_mac)(rate(metric[window]))`
+  for a grouped rate over a window, or the same grouping under
+  `/metricsql/api/v1/query_range`. Bounds apply to both routes:
+  `max_storage_points` caps decoded points, `max_work_points` caps points
+  held, and `max_result_points` caps the answer.
 - PromQL instant accepts `query`, optional `time`, and optional
   `lookback_delta`. Range accepts `query`, `start`, `end`, `step`, and optional
   `lookback_delta`.
@@ -296,6 +338,19 @@ partially malformed request are admitted and parse failures are counted.
 `POST /api/v1/import/prometheus` accepts Prometheus text exposition and gives
 the complete body directly to the extension's public parser. A successful
 204 means bounded writer-queue admission, not an implicit extension flush.
+Rejected lines answer `200` with `{"points":N,"errors":M}` instead;
+`0` errors keeps the 204.
+
+A sample whose value is `StaleNaN` over text import is the stale marker:
+the series ended at that sample. The marker is a real stored sample with
+its own bit pattern (`0x7ff0000000000002`) — an ordinary `NaN` is a value,
+not a marker. The PromQL route honors the marker: the series is not in an
+instant vector whose newest sample within the lookback is the marker,
+range vectors show no points for the marker itself and nothing after it
+until the next sample arrives, and aggregates and rate/increase windows
+exclude it. Routes not honoring the marker are the native dashboard
+routes (`/api/v1/query`, `/api/v1/export`) and the native series/label
+discovery aliases.
 
 Scrape target replacement accepts:
 
@@ -413,7 +468,7 @@ integers and an invalid value stops startup with status 2.
 | `TIMELESS_AUTH_POLICY_FILE` | all | none | Readable policy-v1 JSON path; required when `TIMELESS_AUTH_MODE=required`. |
 | `TIMELESS_TENANT` | all | `default` | Exact tenant required in both policy and token. |
 | `TIMELESS_BACKUP_DIR` | all | `backups/` beside the database file | Directory backups are confined to; destinations that canonicalize outside it are rejected. Relative destinations resolve inside it. |
-| `TIMELESS_ADMIN_KEY` | all | unset | When set, `/api/v1/scrape/targets`, `/api/v1/backup`, `/api/v1/flush`, and `/api/v1/optimize` additionally require it (header `x-timeless-admin-key`), independent of `TIMELESS_AUTH_MODE`. Unset means open. Header-only by design: a query-string key leaks into access/proxy logs and browser history. Keys must be visible ASCII (an HTTP header-value constraint). |
+| `TIMELESS_ADMIN_KEY` | all | unset | When set, `/api/v1/scrape/targets`, `/api/v1/backup`, `/api/v1/flush`, `/api/v1/optimize`, and `/api/v1/admin/delete` additionally require it (header `x-timeless-admin-key`), independent of `TIMELESS_AUTH_MODE`. Unset means open. Header-only by design: a query-string key leaks into access/proxy logs and browser history. Keys must be visible ASCII (an HTTP header-value constraint). |
 | `TIMELESS_METRICS_READER_CONNECTIONS` | metrics | `2` | Independent bounded SQLite readers. |
 | `TIMELESS_METRICS_COMMAND_QUEUE_BATCHES` | metrics | `256` | Writer-command queue capacity in admitted request batches. |
 | `TIMELESS_METRICS_QUEUE_BYTES` | metrics | `134217728` | Queued-payload admission gate in bytes; admissions wait while in-flight ingest bytes exceed it (a batch larger than the gate is admitted alone). |

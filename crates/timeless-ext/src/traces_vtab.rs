@@ -782,6 +782,23 @@ impl TracesTab {
                 .engine
                 .optimize_budgeted(max_entries)
                 .map_err(module_err)?;
+        } else if let Some(value) = cmd.strip_prefix("retention:") {
+            // Change the retention window on a live store — same value
+            // grammar as the CREATE arg (<n>[s|m|h|d]). Persisted for future
+            // connects and applied to this engine immediately; enforcement
+            // happens at the next flush/optimize boundary.
+            let native =
+                table_args::parse_retention(value.trim(), NATIVE_PER_SECOND).map_err(module_err)?;
+            let host = unsafe { Connection::from_handle(self.db) }?;
+            shadow_meta::save_meta_text(
+                &host,
+                &self.database_name,
+                &self.table_name,
+                "retention",
+                &native.to_string(),
+            )
+            .map_err(module_err)?;
+            self.shared.engine.set_retention(Some(native));
         } else if let Some(value) = cmd.strip_prefix("auto_optimize:") {
             // Turn the FLUSH-PATH compaction pass off (or retune it) and
             // persist the choice. A host that already schedules
@@ -802,7 +819,8 @@ impl TracesTab {
         } else {
             return Err(module_err(format!(
                 "unknown command {cmd:?}; supported: 'schema', 'flush', 'optimize', \
-                 'optimize:<max_spans>', 'prune:<ts>', 'auto_optimize:<off|n>'"
+                 'optimize:<max_spans>', 'prune:<ts>', 'auto_optimize:<off|n>', \
+                 'retention:<n[s|m|h|d]>'"
             )));
         }
         Ok(0)
@@ -1920,6 +1938,98 @@ mod tests {
         .into_iter()
         .map(|name| (name.to_string(), "view".to_string(), 1))
         .collect()
+    }
+
+    /// The retention command changes the window on a live store and persists
+    /// it for future connects.
+    #[test]
+    fn retention_command_changes_and_persists_the_window() {
+        let dir = std::env::temp_dir().join(format!(
+            "timeless_ext_traces_retention_command_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.db");
+        {
+            let db = Connection::open(&path).unwrap();
+            crate::register_telemetry(&db).unwrap();
+            db.execute_batch(
+                "CREATE VIRTUAL TABLE traces USING timeless_traces(retention='10000s');",
+            )
+            .unwrap();
+            // Ns timestamps: ts = T (old) and T + 10s (new), 1s window.
+            db.execute(
+                "INSERT INTO traces (trace_id, span_id, name, service, kind, status, start_ts, duration_ns) \
+                 VALUES ('4bf92f3577b34da6a3ce929d0e0e4737', '00f067aa0ba902b7', \
+                 'GET /checkout', 'checkout', 'server', 'ok', 1000000000, 8500000);",
+                [],
+            )
+            .unwrap();
+            db.execute("INSERT INTO traces(traces) VALUES ('flush')", [])
+                .unwrap();
+
+            // Change the window on the live store; it is enforced at the
+            // next flush boundary.
+            db.execute("INSERT INTO traces(traces) VALUES ('retention:1s')", [])
+                .unwrap();
+            let retention: i64 = db
+                .query_row(
+                    "SELECT value FROM timeless_stats('traces') WHERE key = 'retention'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(retention, 1_000_000_000);
+
+            // Advance past the window: the 1s window prunes the old span.
+            db.execute(
+                "INSERT INTO traces (trace_id, span_id, name, service, kind, status, start_ts, duration_ns) \
+                 VALUES ('4bf92f3577b34da6a3ce929d0e0e4738', '00f067aa0ba902b8', \
+                 'GET /checkout', 'checkout', 'server', 'ok', 11000000000, 8500000);",
+                [],
+            )
+            .unwrap();
+            db.execute("INSERT INTO traces(traces) VALUES ('flush')", [])
+                .unwrap();
+            let count: i64 = db
+                .query_row("SELECT count(*) FROM traces", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(count, 1, "the old span is pruned");
+        }
+
+        // The window persisted: a fresh connection sees the 1-second window.
+        {
+            let db = Connection::open(&path).unwrap();
+            crate::register_telemetry(&db).unwrap();
+            let retention: i64 = db
+                .query_row(
+                    "SELECT value FROM timeless_stats('traces') WHERE key = 'retention'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(retention, 1_000_000_000);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A bad retention command is an error, not a silent no-op.
+    #[test]
+    fn retention_command_rejects_a_bad_value() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::register_telemetry(&db).unwrap();
+        db.execute_batch("CREATE VIRTUAL TABLE traces USING timeless_traces;")
+            .unwrap();
+        let error = db
+            .execute(
+                "INSERT INTO traces(traces) VALUES ('retention:not-a-duration')",
+                [],
+            )
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("retention"), "unexpected error: {message}");
     }
 
     #[test]

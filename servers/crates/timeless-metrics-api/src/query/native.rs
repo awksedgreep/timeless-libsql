@@ -34,6 +34,7 @@ pub(crate) enum NativeRequest {
         metric: Option<String>,
         selectors: Vec<Selector>,
         window: Option<(i64, i64)>,
+        after_series_id: Option<i64>,
     },
 }
 
@@ -208,6 +209,7 @@ impl Context<'_> {
         &self,
         metric: Option<&str>,
         filter: Option<&FilterPlan>,
+        after_series_id: Option<i64>,
     ) -> Result<Vec<SeriesMeta>, String> {
         if !self.features.catalog_work_limit {
             return Err(
@@ -258,12 +260,18 @@ impl Context<'_> {
                     self.limits.max_catalog_bytes
                 ));
             }
+            let id: i64 = row
+                .get(0)
+                .map_err(|error| format!("read catalog id: {error}"))?;
+            // Narrow before collecting: keyset pagination must not materialize
+            // the rows it skips, so peak memory stays O(page) (#78).
+            if after_series_id.is_some_and(|after| id <= after) {
+                continue;
+            }
             let decoded = decode_labels(labels)?;
             if filter.is_none_or(|filter| filter.matches(&decoded)) {
                 catalog.push(SeriesMeta {
-                    id: row
-                        .get(0)
-                        .map_err(|error| format!("read catalog id: {error}"))?,
+                    id,
                     metric: metric.to_owned(),
                     labels_json: labels.to_owned(),
                     labels: decoded,
@@ -280,9 +288,10 @@ impl Context<'_> {
         &self,
         metric: Option<&str>,
         selectors: &[Selector],
+        after_series_id: Option<i64>,
     ) -> Result<Vec<SeriesMeta>, String> {
         if selectors.is_empty() {
-            return self.catalog(metric, None);
+            return self.catalog(metric, None, after_series_id);
         }
         let (metric, filter) = if let [selector] = selectors {
             match &selector.metric {
@@ -294,7 +303,7 @@ impl Context<'_> {
         };
         // Multiple selectors inspect one shared catalog, so repeated selectors
         // cannot multiply the per-request work allowance.
-        let catalog = self.catalog(metric, filter)?;
+        let catalog = self.catalog(metric, filter, after_series_id)?;
         let mut selected = Vec::new();
         let mut evaluations = 0_usize;
         for meta in catalog {
@@ -597,8 +606,9 @@ pub(super) fn execute(
             metric,
             selectors,
             window,
+            after_series_id,
         } => {
-            let mut catalog = context.selected(metric.as_deref(), &selectors)?;
+            let mut catalog = context.selected(metric.as_deref(), &selectors, after_series_id)?;
             if let Some((start, stop)) = window {
                 catalog = context.series_in_window(catalog, start, stop)?;
             }
@@ -630,7 +640,7 @@ fn latest(
     filter: &FilterPlan,
     stop: i64,
 ) -> Result<ReadOutput, String> {
-    let catalog = context.catalog(Some(metric), Some(filter))?;
+    let catalog = context.catalog(Some(metric), Some(filter), None)?;
     if !context.features.latest_frame || !context.features.latest_frame_work_limit {
         return Err(
             "incompatible extension: bounded timeless_latest_frame capability is required".into(),
@@ -695,11 +705,11 @@ fn export(
         vec![(
             metric.to_owned(),
             filter,
-            context.catalog(Some(metric), Some(filter))?,
+            context.catalog(Some(metric), Some(filter), None)?,
         )]
     } else {
         let mut by_metric: BTreeMap<String, Vec<SeriesMeta>> = BTreeMap::new();
-        for meta in context.selected(None, selectors)? {
+        for meta in context.selected(None, selectors, None)? {
             if metric.is_some_and(|metric| metric != meta.metric) || !filter.matches(&meta.labels) {
                 continue;
             }
@@ -780,7 +790,7 @@ fn range(
     step: i64,
     aggregate: Aggregate,
 ) -> Result<ReadOutput, String> {
-    let catalog = context.catalog(Some(metric), Some(filter))?;
+    let catalog = context.catalog(Some(metric), Some(filter), None)?;
     let span = i128::from(stop) - i128::from(start) + 1;
     let use_window = context.features.window_batches
         && context.features.window_batch_work_limit

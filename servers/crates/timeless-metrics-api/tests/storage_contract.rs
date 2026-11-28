@@ -119,6 +119,83 @@ async fn series_discovery_windows_are_exact_bounded_and_reopenable() {
 
 #[tokio::test]
 #[ignore = "requires a built timeless_ext shared library"]
+async fn series_discovery_pages_deterministically_via_after_series_id() {
+    let extension = extension_path();
+    assert!(extension.is_file(), "missing {}", extension.display());
+    let directory = TempDir::new().unwrap();
+    let database = directory.path().join("after_series_id.db");
+    let connection = open_with_extension(&database, &extension);
+    connection
+        .execute_batch(
+            "CREATE VIRTUAL TABLE metrics USING timeless_metrics;
+             INSERT INTO metrics(name,ts,value,labels) VALUES
+               ('m',100,1,'{\"host\":\"a\"}'),
+               ('m',101,2,'{\"host\":\"b\"}'),
+               ('m',102,3,'{\"host\":\"c\"}'),
+               ('m',103,4,'{\"host\":\"d\"}');
+             INSERT INTO metrics(metrics) VALUES('flush');",
+        )
+        .unwrap();
+    drop(connection);
+
+    let storage = Storage::start(
+        database.clone(),
+        extension.clone(),
+        1,
+        8,
+        DEFAULT_RAW_RETENTION,
+    )
+    .unwrap();
+    let app = router(storage.clone());
+
+    // The full catalog is a deterministic order: label names sorted by the
+    // route's canonical ordering.
+    let full = get_json(&app, "/api/v1/series?metric=m").await;
+    let hosts: Vec<String> = full.1["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["labels"]["host"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(hosts, vec!["a", "b", "c", "d"]);
+
+    // Page by series id — the keyset cursor that needs no materialization
+    // of the skipped rows (#78).
+    let page = get_json(&app, "/api/v1/series?metric=m&after_series_id=2").await;
+    let hosts: Vec<String> = page.1["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["labels"]["host"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(hosts, vec!["c", "d"]);
+
+    // The same filter applies to the PromQL series alias.
+    let alias = get_json(&app, "/prometheus/api/v1/series?match%5B%5D=m&after_series_id=1").await;
+    let hosts: Vec<String> = alias.1["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["host"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(hosts, vec!["b", "c", "d"]);
+
+    // A nonsense cursor is a 400, not an empty page.
+    let bad = get_json(&app, "/api/v1/series?metric=m&after_series_id=nope").await;
+    assert_eq!(bad.0, StatusCode::BAD_REQUEST);
+    let negative = get_json(&app, "/api/v1/series?metric=m&after_series_id=-1").await;
+    assert_eq!(negative.0, StatusCode::BAD_REQUEST);
+
+    // An out-of-range cursor returns an empty page, not an error.
+    let empty = get_json(&app, "/api/v1/series?metric=m&after_series_id=999").await;
+    assert_eq!(empty.0, StatusCode::OK);
+    assert_eq!(empty.1["data"].as_array().unwrap().len(), 0);
+
+    storage.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires a built timeless_ext shared library"]
 async fn default_retention_preserves_declared_windows_and_historical_backfills() {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -935,18 +1012,28 @@ async fn session_two_preserves_native_ingest_and_partial_success_contracts() {
         base_ms + 2_000,
     );
     assert_no_content(post_body(&app, "/api/v1/import", victoria.as_bytes()).await);
-    assert_no_content(post_body(&app, "/api/v1/import/prometheus", prometheus.as_bytes()).await);
+    let (status, body) = post_body(&app, "/api/v1/import/prometheus", prometheus.as_bytes()).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["points"], 3);
+    assert_eq!(body["errors"], 1, "one malformed line in the body");
     assert_no_content(post_body(&app, "/api/v1/import", br#"{"metric":"#).await);
-    assert_no_content(
-        post_body(
-            &app,
-            "/api/v1/import/prometheus",
-            b"garbage one\ngarbage two\n",
-        )
-        .await,
-    );
+    let (status, body) = post_body(
+        &app,
+        "/api/v1/import/prometheus",
+        b"garbage one\ngarbage two\n",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["points"], 0);
+    assert_eq!(body["errors"], 2);
     let reserved_prometheus = b"\x01not an HTTP batch protocol";
-    assert_no_content(post_body(&app, "/api/v1/import/prometheus", reserved_prometheus).await);
+    let (status, body) = post_body(&app, "/api/v1/import/prometheus", reserved_prometheus).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["points"], 0);
+    assert_eq!(body["errors"], 1);
 
     let oversized = vec![b'x'; 10 * 1024 * 1024 + 1];
     let too_large = post_body(&app, "/api/v1/import", &oversized).await;
@@ -1033,6 +1120,465 @@ async fn session_two_preserves_native_ingest_and_partial_success_contracts() {
     );
     drop(reopened_app);
     reopened.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires a built timeless_ext shared library"]
+async fn a_body_sent_twice_is_kept_once() {
+    let extension = extension_path();
+    assert!(extension.is_file(), "missing {}", extension.display());
+    let directory = TempDir::new().unwrap();
+    let database = directory.path().join("resent_body.db");
+    let base = 1_700_000_000_i64;
+    let storage = Storage::start(
+        database.clone(),
+        extension.clone(),
+        1,
+        8,
+        DEFAULT_RAW_RETENTION,
+    )
+    .unwrap();
+    let app = router(storage.clone());
+
+    // The same sample, sent twice — a client re-sending its body because the
+    // reply was lost. The second send must not double the count.
+    let body = format!("twice_metric{{host=\"h\"}} 5 {}\n", base * 1_000);
+    for _ in 0..2 {
+        let (status, _) = post_body(&app, "/api/v1/import/prometheus", body.as_bytes()).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+    assert_eq!(post_json(&app, "/api/v1/flush").await.0, StatusCode::OK);
+
+    let counted = prom_query(&app, "count_over_time(twice_metric[1m])", base).await;
+    assert_eq!(counted.0, StatusCode::OK, "{}", counted.1);
+    assert_eq!(
+        counted.1["data"]["result"],
+        serde_json::json!([{"metric": {"host": "h"}, "value": [base, "1"]}])
+    );
+    let read = prom_query(&app, "twice_metric", base).await;
+    assert_eq!(read.0, StatusCode::OK, "{}", read.1);
+    assert_eq!(
+        read.1["data"]["result"],
+        serde_json::json!([{"metric": {"__name__": "twice_metric", "host": "h"}, "value": [base, "5"]}])
+    );
+
+    // The plain range answers the same single point at its timestamp.
+    let range = prom_query_range(&app, "twice_metric", base, base, 1).await;
+    assert_eq!(range.0, StatusCode::OK, "{}", range.1);
+    assert_eq!(
+        range.1["data"]["result"][0]["values"],
+        serde_json::json!([[base, "5"]])
+    );
+
+    drop(app);
+    storage.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires a built timeless_ext shared library"]
+async fn grouped_aggregates_go_through_match_and_promql_by_grouping() {
+    let extension = extension_path();
+    assert!(extension.is_file(), "missing {}", extension.display());
+    let directory = TempDir::new().unwrap();
+    let database = directory.path().join("grouped_aggregates.db");
+    let base = 1_700_300_000_i64;
+    let storage = Storage::start(
+        database.clone(),
+        extension.clone(),
+        2,
+        16,
+        DEFAULT_RAW_RETENTION,
+    )
+    .unwrap();
+    let app = router(storage.clone());
+
+    // Two cm_mac groups, each with a couple of interface series.
+    let mut fixture = String::new();
+    for (mac, series) in [("aa", 0..3), ("bb", 0..2)] {
+        for index in series {
+            for offset in 0..5 {
+                fixture.push_str(&format!(
+                    "majordomo_wifi_radio_errors_sent{{cm_mac=\"{mac}\",iface=\"{index}\"}} 1 {}\n",
+                    (base + offset) * 1_000
+                ));
+            }
+        }
+    }
+    assert_no_content(
+        post_body(&app, "/api/v1/import/prometheus", fixture.as_bytes()).await,
+    );
+    assert_eq!(post_json(&app, "/api/v1/flush").await.0, StatusCode::OK);
+
+    // The native range route rejects group_by with a message naming both
+    // supported equivalents.
+    let (status, body) = get_json(
+        &app,
+        &format!(
+            "/api/v1/query_range?metric=majordomo_wifi_radio_errors_sent&from={}&to={}&step=60&group_by=cm_mac",
+            base,
+            base + 30
+        ),
+    )
+    .await;
+    assert!(
+        status == StatusCode::UNPROCESSABLE_ENTITY || status == StatusCode::BAD_REQUEST,
+        "{status} {:?}",
+        body
+    );
+    let message = body["message"].as_str().unwrap().to_string();
+    assert!(
+        message.contains("group_by") || message.contains("match[]"),
+        "{message}"
+    );
+
+    // Equivalent 1: bounded per-label-value filtered aggregate.
+    let per_mac = get_json(
+        &app,
+        &format!(
+            "/api/v1/query_range?metric=majordomo_wifi_radio_errors_sent&from={}&to={}&step=60&aggregate=sum&cm_mac=aa",
+            base,
+            base + 30
+        ),
+    )
+    .await;
+    assert_eq!(per_mac.0, StatusCode::OK, "{}", per_mac.1);
+    assert_eq!(per_mac.1["metric"], "majordomo_wifi_radio_errors_sent");
+    let series = per_mac.1["series"].as_array().unwrap();
+    assert_eq!(series.len(), 3, "three aa interfaces");
+
+    // Equivalent 2: PromQL grouped instant query over the same window.
+    let grouped = get_json(
+        &app,
+        &format!(
+            "/prometheus/api/v1/query?query=sum%20by%20%28cm_mac%29%28majordomo_wifi_radio_errors_sent%29&time={}",
+            base + 30
+        ),
+    )
+    .await;
+    assert_eq!(grouped.0, StatusCode::OK, "{}", grouped.1);
+    let mut groups: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for item in grouped.1["data"]["result"].as_array().unwrap() {
+        let mac = item["metric"]["cm_mac"].as_str().unwrap().to_string();
+        let value = item["value"][1].as_str().unwrap().to_string();
+        groups.insert(mac, value);
+    }
+    assert_eq!(groups.get("aa").map(String::as_str), Some("3"));
+    assert_eq!(groups.get("bb").map(String::as_str), Some("2"));
+
+    drop(app);
+    storage.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires a built timeless_ext shared library"]
+async fn the_stale_marker_is_written_over_text_import_and_honored_by_promql() {
+    let extension = extension_path();
+    assert!(extension.is_file(), "missing {}", extension.display());
+    let directory = TempDir::new().unwrap();
+    let database = directory.path().join("stale_marker.db");
+    let base = 1_700_900_000_i64;
+    let storage = Storage::start(
+        database.clone(),
+        extension.clone(),
+        2,
+        16,
+        DEFAULT_RAW_RETENTION,
+    )
+    .unwrap();
+    let app = router(storage.clone());
+
+    // Two series: one ends with the marker, the other has a fresh sample.
+    let fixture = format!(
+        concat!(
+            "stale_test{{host=\"a\"}} 1 {}\n",
+            "stale_test{{host=\"a\"}} StaleNaN {}\n",
+            "stale_test{{host=\"b\"}} 7 {}\n",
+            "stale_test{{host=\"c\"}} 9 {}\n",
+            "stale_test{{host=\"c\"}} StaleNaN {}\n",
+            "stale_test{{host=\"c\"}} 3 {}\n"
+        ),
+        (base - 10) * 1_000,
+        (base - 5) * 1_000,
+        (base - 1) * 1_000,
+        (base - 20) * 1_000,
+        (base - 3) * 1_000,
+        (base - 2) * 1_000,
+    );
+    let (status, body) = post_body(&app, "/api/v1/import/prometheus", fixture.as_bytes()).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(post_json(&app, "/api/v1/flush").await.0, StatusCode::OK);
+
+    // Instant: the series with the marker as its newest sample is not in
+    // the vector; the marker of host "c" is superseded by a later sample.
+    let instant = prom_query(&app, "stale_test", base).await;
+    assert_eq!(instant.0, StatusCode::OK, "{}", instant.1);
+    let by_host: std::collections::HashMap<String, String> = instant.1["data"]["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| {
+            (
+                item["metric"]["host"].as_str().unwrap().to_string(),
+                item["value"][1].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(by_host.get("a").map(String::as_str), None);
+    assert_eq!(by_host.get("b").map(String::as_str), Some("7"));
+    assert_eq!(by_host.get("c").map(String::as_str), Some("3"));
+
+    // count() excludes the stale series, exactly as the issue's repro did.
+    let count = prom_query(&app, "count(stale_test)", base).await;
+    assert_eq!(count.0, StatusCode::OK, "{}", count.1);
+    assert_eq!(
+        count.1["data"]["result"][0]["value"],
+        serde_json::json!([base, "2"])
+    );
+
+    // Range: no points after the marker until the next sample arrives, and
+    // the pre-marker point is unaffected.
+    let range = prom_query_range(&app, "stale_test{host=\"a\"}", base - 12, base, 2).await;
+    assert_eq!(range.0, StatusCode::OK, "{}", range.1);
+    let values = range.1["data"]["result"][0]["values"].as_array().unwrap();
+    // The pre-marker sample (at base-10) answers for grid points up to
+    // the marker at base-5; the marker produces no point.
+    assert_eq!(
+        values,
+        &vec![
+            serde_json::json!([base - 10, "1"]),
+            serde_json::json!([base - 8, "1"]),
+            serde_json::json!([base - 6, "1"]),
+        ],
+        "no point after the marker"
+    );
+
+    // The marker round-trips through a restart.
+    drop(app);
+    storage.shutdown().await.unwrap();
+    let storage = Storage::start(
+        database.clone(),
+        extension.clone(),
+        1,
+        8,
+        DEFAULT_RAW_RETENTION,
+    )
+    .unwrap();
+    let app = router(storage.clone());
+    let restarted = prom_query(&app, "stale_test", base).await;
+    assert_eq!(restarted.0, StatusCode::OK, "{}", restarted.1);
+    assert_eq!(restarted.1["data"]["result"].as_array().unwrap().len(), 2);
+
+    drop(app);
+    storage.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires a built timeless_ext shared library"]
+async fn admin_delete_removes_the_scope_window_only() {
+    let extension = extension_path();
+    assert!(extension.is_file(), "missing {}", extension.display());
+    let directory = TempDir::new().unwrap();
+    let database = directory.path().join("admin_delete.db");
+    let base = 1_700_400_000_i64;
+    let storage = Storage::start(
+        database.clone(),
+        extension.clone(),
+        2,
+        16,
+        DEFAULT_RAW_RETENTION,
+    )
+    .unwrap();
+    let app = router(storage.clone());
+
+    // One matched series (node=ohm), one unrelated series (node=wall).
+    let fixture = format!(
+        concat!(
+            "recorded_metric{{node=\"ohm\",iface=\"0\"}} 1 {}\n",
+            "recorded_metric{{node=\"ohm\",iface=\"0\"}} 1 {}\n",
+            "recorded_metric{{node=\"wall\",iface=\"1\"}} 1 {}\n"
+        ),
+        (base - 10) * 1_000,
+        (base + 10) * 1_000,
+        (base - 5) * 1_000,
+    );
+    assert_no_content(
+        post_body(&app, "/api/v1/import/prometheus", fixture.as_bytes()).await,
+    );
+    assert_eq!(post_json(&app, "/api/v1/flush").await.0, StatusCode::OK);
+
+
+    // The scope: series with node="ohm" between base-1 and base+20.
+    let delete = post_query(
+        &app,
+        &format!(
+            "/api/v1/admin/delete?match%5B%5D={{node%3D%22ohm%22}}&start={}&end={}",
+            base - 1,
+            base + 20
+        ),
+    )
+    .await;
+    assert_eq!(delete.0, StatusCode::OK, "{}", delete.1);
+    assert_eq!(delete.1["status"], "ok");
+    assert_eq!(delete.1["chunks_deleted"], 1);
+
+    // The matched series is gone; an unrelated one survives.
+    let series = get_json(&app, "/api/v1/series?metric=recorded_metric").await;
+    assert_eq!(series.0, StatusCode::OK, "{}", series.1);
+    let labels: Vec<_> = series.1["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["labels"]["node"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(labels, vec!["wall"]);
+    let remaining = get_json(
+        &app,
+        &format!("/prometheus/api/v1/query?query=recorded_metric&time={}", base),
+    )
+    .await;
+    assert_eq!(remaining.0, StatusCode::OK, "{}", remaining.1);
+    assert_eq!(
+        remaining.1["data"]["result"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(
+        remaining.1["data"]["result"][0]["metric"]["node"],
+        serde_json::json!("wall")
+    );
+
+    // Re-running the delete reports nothing to remove.
+    let again = post_query(
+        &app,
+        &format!(
+            "/api/v1/admin/delete?match%5B%5D={{node%3D%22ohm%22}}&start={}&end={}",
+            base - 1,
+            base + 20
+        ),
+    )
+    .await;
+    assert_eq!(again.0, StatusCode::OK, "{}", again.1);
+    assert_eq!(again.1["chunks_deleted"], 0);
+
+    // A second selector is rejected: the scope is one match[].
+    let bad = post_query(
+        &app,
+        &format!(
+            "/api/v1/admin/delete?match%5B%5D={{node%3D%22ohm%22}}&match%5B%5D={{node%3D%22wall%22}}&start={}&end={}",
+            base - 1,
+            base + 20
+        ),
+    )
+    .await;
+    assert_eq!(bad.0, StatusCode::BAD_REQUEST);
+
+    storage.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires a built timeless_ext shared library"]
+async fn an_instant_selector_is_charged_one_point_a_series() {
+    let extension = extension_path();
+    assert!(extension.is_file(), "missing {}", extension.display());
+    let directory = TempDir::new().unwrap();
+    let database = directory.path().join("instant_selector.db");
+    let base = 1_700_200_000_i64;
+    let storage = Storage::start(
+        database.clone(),
+        extension.clone(),
+        2,
+        16,
+        DEFAULT_RAW_RETENTION,
+    )
+    .unwrap();
+    let app = router(storage.clone());
+
+    // 60 series, 10 points a series — 600 stored points in the lookback.
+    let mut fixture = String::new();
+    for series in 0..60 {
+        for offset in 0..10 {
+            fixture.push_str(&format!(
+                "instant_metric{{series=\"{series}\"}} 1 {}\n",
+                (base - 30 + offset * 3) * 1_000
+            ));
+        }
+    }
+    let (status, body) = post_body(&app, "/api/v1/import/prometheus", fixture.as_bytes()).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(post_json(&app, "/api/v1/flush").await.0, StatusCode::OK);
+
+    // A query that would refuse on window size must answer: the charge is
+    // one point a series, not every point in the lookback (#90).
+    let limited = router_with_limits(
+        storage.clone(),
+        PromQueryLimits {
+            max_work_points: 100,
+            ..PromQueryLimits::default()
+        },
+    );
+    let bare = get_json(
+        &limited,
+        &format!(
+            "/prometheus/api/v1/query?query=instant_metric&time={}",
+            base
+        ),
+    )
+    .await;
+    assert_eq!(bare.0, StatusCode::OK, "{}", bare.1);
+    assert_eq!(bare.1["data"]["resultType"], "vector");
+    assert_eq!(bare.1["data"]["result"].as_array().unwrap().len(), 60);
+
+    let count = get_json(
+        &limited,
+        &format!(
+            "/prometheus/api/v1/query?query=count%28instant_metric%29&time={}",
+            base
+        ),
+    )
+    .await;
+    assert_eq!(count.0, StatusCode::OK, "{}", count.1);
+    assert_eq!(
+        count.1["data"]["result"][0]["value"],
+        serde_json::json!([base, "60"])
+    );
+
+    // An aggregate over the same selector answers the same way.
+    let sum = get_json(
+        &limited,
+        &format!(
+            "/prometheus/api/v1/query?query=sum%28instant_metric%29&time={}",
+            base
+        ),
+    )
+    .await;
+    assert_eq!(sum.0, StatusCode::OK, "{}", sum.1);
+
+    // And a small limit still refuses: the work charge is 60 points, not
+    // 600 — work-point accounting must still bound a selector.
+    let tight = router_with_limits(
+        storage.clone(),
+        PromQueryLimits {
+            max_work_points: 50,
+            ..PromQueryLimits::default()
+        },
+    );
+    let rejected = get_json(
+        &tight,
+        &format!(
+            "/prometheus/api/v1/query?query=instant_metric&time={}",
+            base
+        ),
+    )
+    .await;
+    assert_eq!(rejected.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(rejected.1["error"]
+        .as_str()
+        .unwrap()
+        .contains("work point limit"));
+
+    drop(tight);
+    drop(limited);
+    drop(app);
+    storage.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -11601,6 +12147,19 @@ async fn get_json(app: &axum::Router, path: &str) -> (StatusCode, Value) {
     (status, serde_json::from_slice(&body).unwrap())
 }
 
+async fn post_query(app: &axum::Router, path: &str) -> (StatusCode, Value) {
+    let response = app
+        .clone()
+        .oneshot(Request::post(path).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = to_bytes(response.into_body(), 4 * 1024 * 1024)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&body).unwrap())
+}
+
 async fn post_json(app: &axum::Router, path: &str) -> (StatusCode, Value) {
     let response = app
         .clone()
@@ -16370,7 +16929,8 @@ async fn storage_points_are_bounded_apart_from_the_points_a_query_keeps() {
     let last = base + points_per_series - 1;
 
     // By default the query is answered: it decodes 120,000 points, under
-    // the storage bound, and keeps 6,020, under the work bound.
+    // the storage bound, and keeps one point per series (+ the topk
+    // argument), under the work bound.
     let ranked = prom_query(&app, "topk(3, wide)", last).await;
     assert_eq!(ranked.0, StatusCode::OK, "{}", ranked.1);
     assert_eq!(ranked.1["data"]["result"].as_array().unwrap().len(), 3);
@@ -16396,23 +16956,22 @@ async fn storage_points_are_bounded_apart_from_the_points_a_query_keeps() {
     );
     assert!(message.contains("candidate points: 120000"), "{message}");
 
-    // The work bound is on what is kept: 6,020 points pass 6,020 and fail
-    // 6,019, whatever was decoded to find them.
+    // The work bound is on what the instant selector keeps: one point a
+    // series plus the topk argument, whatever was decoded to find it — 20
+    // series and one argument point pass 21 and fail 20.
     let kept_bound = router_with_limits(
         storage.clone(),
         PromQueryLimits {
-            max_work_points: 6_020,
+            max_work_points: 21,
             ..PromQueryLimits::default()
         },
     );
-    assert_eq!(
-        prom_query(&kept_bound, "topk(3, wide)", last).await.0,
-        StatusCode::OK
-    );
+    let answered = prom_query(&kept_bound, "topk(3, wide)", last).await;
+    assert_eq!(answered.0, StatusCode::OK, "{:?}", answered.1);
     let kept_bound = router_with_limits(
         storage.clone(),
         PromQueryLimits {
-            max_work_points: 6_019,
+            max_work_points: 20,
             ..PromQueryLimits::default()
         },
     );
@@ -16420,7 +16979,7 @@ async fn storage_points_are_bounded_apart_from_the_points_a_query_keeps() {
     assert_eq!(refused.0, StatusCode::UNPROCESSABLE_ENTITY, "{}", refused.1);
     let message = refused.1["error"].as_str().unwrap();
     assert!(
-        message.contains("work point limit 6019 exceeded (6020 points kept from storage)"),
+        message.contains("intermediate-work limit of 20 points"),
         "{message}"
     );
 
