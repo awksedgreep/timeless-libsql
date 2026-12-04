@@ -846,6 +846,13 @@ fn compatibility_server_error(error: String) -> Response {
 
 fn read_error(error: String) -> Response {
     if error.starts_with("query exceeded the maximum")
+        || error.starts_with("rollup resolution")
+        || error.starts_with("requested rollup resolution")
+        || error.starts_with("a late raw write overlaps stored rollups")
+        || error.starts_with("overlapping rollup buckets")
+        || error.starts_with("rollup coverage has too many raw gaps")
+        || error.starts_with("effective range resolution overflows")
+        || error.starts_with("aggregate=")
         || error.contains("work point limit")
         || error.contains("storage point limit")
         || error.contains("catalog byte limit")

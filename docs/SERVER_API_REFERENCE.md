@@ -318,6 +318,20 @@ parameter. Unknown Prometheus/MetricsQL parameters fail explicitly.
   `/metricsql/api/v1/query_range`. Bounds apply to both routes:
   `max_storage_points` caps decoded points, `max_work_points` caps points
   held, and `max_result_points` caps the answer.
+  `source=auto` (the default) selects a configured, populated rollup tier when
+  the window has at least 100 tier buckets and the effective grid fits about
+  1,000 points per series and the result limit. `source=raw` keeps the requested
+  step. `source=rollup&resolution=3600` requests a configured tier explicitly;
+  `resolution` is in seconds. A tier rounds the effective step up to a multiple
+  of its resolution. Tiered output uses epoch-aligned buckets and includes
+  `source`, `resolution`, `effective_step`, and `coverage` counts. It combines
+  stored buckets with raw samples in uncovered windows, including the live
+  tail; empty windows remain gaps and zero values remain values. `first` and
+  reset-aware `rate` use raw samples because stored rollups lack the data to
+  reproduce them exactly. A late raw write overlapping a stored bucket returns
+  a clear query error until rollup maintenance runs; `source=raw` is available
+  if raw samples are retained. Rollups are configured explicitly with
+  `TIMELESS_METRICS_ROLLUPS`; databases without rollups retain raw behavior.
 - PromQL instant accepts `query`, optional `time`, and optional
   `lookback_delta`. Range accepts `query`, `start`, `end`, `step`, and optional
   `lookback_delta`.

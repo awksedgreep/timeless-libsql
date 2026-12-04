@@ -15,7 +15,7 @@ use crate::storage::MetricsTable;
 
 mod metricsql;
 mod native;
-use native::NativeRequest;
+use native::{NativeRequest, RangeSource};
 
 const RESERVED_PARAMS: &[&str] = &[
     "metric",
@@ -111,10 +111,14 @@ impl Params {
         }
     }
 
-    fn label_matchers(&self, extended: bool) -> Result<Vec<Matcher>, String> {
+    fn label_matchers(
+        &self,
+        extended: bool,
+        extra_reserved: &[&str],
+    ) -> Result<Vec<Matcher>, String> {
         let mut labels = BTreeMap::new();
         for (key, value) in &self.pairs {
-            if RESERVED_PARAMS.contains(&key.as_str()) {
+            if RESERVED_PARAMS.contains(&key.as_str()) || extra_reserved.contains(&key.as_str()) {
                 continue;
             }
             labels.insert(key.clone(), value.clone());
@@ -1513,7 +1517,7 @@ pub(crate) fn latest_request(params: &Params) -> Result<ReadRequest, String> {
     let metric = required_metric(params)?;
     Ok(ReadRequest::native(NativeRequest::Latest {
         metric,
-        filter: FilterPlan::new(params.label_matchers(false)?),
+        filter: FilterPlan::new(params.label_matchers(false, &[])?),
         stop: now_seconds(),
     }))
 }
@@ -1532,7 +1536,7 @@ pub(crate) fn export_request(params: &Params) -> Result<ReadRequest, String> {
     let stop = parse_time(params.get("end"), parse_time(params.get("to"), now));
     Ok(ReadRequest::native(NativeRequest::Export {
         metric,
-        filter: FilterPlan::new(params.label_matchers(false)?),
+        filter: FilterPlan::new(params.label_matchers(false, &[])?),
         selectors,
         start,
         stop,
@@ -1568,11 +1572,12 @@ pub(crate) fn range_request(params: &Params) -> Result<ReadRequest, String> {
     }
     Ok(ReadRequest::native(NativeRequest::Range {
         metric,
-        filter: FilterPlan::new(params.label_matchers(true)?),
+        filter: FilterPlan::new(params.label_matchers(true, &["source", "resolution"])?),
         start,
         stop,
         step,
         aggregate: Aggregate::parse(params.get("aggregate"))?,
+        source: RangeSource::parse(params.get("source"), params.get("resolution"))?,
     }))
 }
 
@@ -3745,6 +3750,7 @@ pub(crate) struct QueryFeatures {
     latest_frame: bool,
     raw_frame: bool,
     window_batches: bool,
+    rollup_batches: bool,
     raw_frame_work_limit: bool,
     window_batch_work_limit: bool,
     latest_frame_work_limit: bool,
@@ -3762,7 +3768,7 @@ impl QueryFeatures {
             .prepare(
                 "SELECT name FROM pragma_module_list
                   WHERE name IN ('timeless_latest_frame', 'timeless_raw_frame',
-                                 'timeless_window_batches')",
+                                 'timeless_window_batches', 'timeless_rollup_batches')",
             )
             .map_err(|error| format!("discover query modules: {error}"))?;
         let modules = stmt
@@ -3782,6 +3788,7 @@ impl QueryFeatures {
             latest_frame: modules.contains("timeless_latest_frame"),
             raw_frame: modules.contains("timeless_raw_frame"),
             window_batches: modules.contains("timeless_window_batches"),
+            rollup_batches: modules.contains("timeless_rollup_batches"),
             raw_frame_work_limit: has_work_limit("timeless_raw_frame"),
             window_batch_work_limit: has_work_limit("timeless_window_batches"),
             latest_frame_work_limit: has_work_limit("timeless_latest_frame"),

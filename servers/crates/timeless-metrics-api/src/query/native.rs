@@ -1,5 +1,38 @@
 use super::*;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RangeSource {
+    Auto,
+    Raw,
+    Rollup(i64),
+}
+
+impl RangeSource {
+    pub(super) fn parse(source: Option<&str>, resolution: Option<&str>) -> Result<Self, String> {
+        let resolution = resolution
+            .map(|value| {
+                value
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|value| *value > 0)
+                    .ok_or_else(|| {
+                        "resolution must be a positive whole number of seconds".to_string()
+                    })
+            })
+            .transpose()?;
+        match (source.unwrap_or("auto"), resolution) {
+            ("auto", None) => Ok(Self::Auto),
+            ("raw", None) => Ok(Self::Raw),
+            ("rollup" | "auto", Some(resolution)) => Ok(Self::Rollup(resolution)),
+            ("rollup", None) => Err("source=rollup requires resolution in seconds".into()),
+            ("raw", Some(_)) => Err("source=raw cannot specify a rollup resolution".into()),
+            (other, _) => Err(format!(
+                "unsupported range source {other:?}; expected auto, raw, or rollup"
+            )),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum NativeRequest {
     Latest {
@@ -21,6 +54,7 @@ pub(crate) enum NativeRequest {
         stop: i64,
         step: i64,
         aggregate: Aggregate,
+        source: RangeSource,
     },
     Labels {
         selectors: Vec<Selector>,
@@ -50,11 +84,15 @@ impl NativeRequest {
 
     pub(super) fn validate(&self, limits: PromQueryLimits) -> Result<(), String> {
         if let Self::Range {
-            start, stop, step, ..
+            start,
+            stop,
+            step,
+            source,
+            ..
         } = self
         {
             let count = grid_points(*start, *stop, *step)?;
-            if count > limits.max_points_per_series as u128 {
+            if *source == RangeSource::Raw && count > limits.max_points_per_series as u128 {
                 return Err(format!(
                     "query exceeded the maximum of {} points per series; increase step",
                     limits.max_points_per_series
@@ -74,6 +112,269 @@ fn grid_points(start: i64, stop: i64, step: i64) -> Result<u128, String> {
     } else {
         ((i128::from(stop) - i128::from(start)) / i128::from(step) + 1) as u128
     })
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TierChoice {
+    resolution: i64,
+    effective_step: i64,
+    candidate_buckets: usize,
+}
+
+#[derive(Clone, Copy, Default)]
+struct BucketStats {
+    count: u64,
+    sum: f64,
+    min: f64,
+    max: f64,
+    last_ts: i64,
+    last: f64,
+}
+
+impl BucketStats {
+    fn add(&mut self, other: Self) {
+        if other.count == 0 {
+            return;
+        }
+        if self.count == 0 {
+            *self = other;
+            return;
+        }
+        self.count = self.count.saturating_add(other.count);
+        self.sum += other.sum;
+        self.min = self.min.min(other.min);
+        self.max = self.max.max(other.max);
+        if other.last_ts > self.last_ts {
+            self.last_ts = other.last_ts;
+            self.last = other.last;
+        }
+    }
+
+    fn sample(ts: i64, value: f64) -> Self {
+        Self {
+            count: 1,
+            sum: value,
+            min: value,
+            max: value,
+            last_ts: ts,
+            last: value,
+        }
+    }
+
+    fn value(self, aggregate: Aggregate) -> BucketValue {
+        match aggregate {
+            Aggregate::Count => BucketValue::Integer(self.count as i64),
+            Aggregate::Avg => BucketValue::Real(self.sum / self.count as f64),
+            Aggregate::Sum => BucketValue::Real(self.sum),
+            Aggregate::Min => BucketValue::Real(self.min),
+            Aggregate::Max => BucketValue::Real(self.max),
+            Aggregate::Last => BucketValue::Real(self.last),
+            Aggregate::First | Aggregate::Rate => unreachable!("raw-only aggregates"),
+        }
+    }
+}
+
+fn decode_rollup_batch(bytes: &[u8]) -> Result<Vec<(i64, BucketStats)>, String> {
+    if bytes.len() < 8 || &bytes[..4] != b"TRB1" {
+        return Err("invalid rollup batch header".into());
+    }
+    let count = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+    if bytes.len() != 8usize.saturating_add(count.saturating_mul(64)) {
+        return Err("invalid rollup batch length".into());
+    }
+    let i64_col = |column: usize, row: usize| -> i64 {
+        let offset = 8 + (column * count + row) * 8;
+        i64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
+    };
+    let u64_col = |column: usize, row: usize| -> u64 { i64_col(column, row) as u64 };
+    let f64_col = |column: usize, row: usize| -> f64 { f64::from_bits(u64_col(column, row)) };
+    Ok((0..count)
+        .map(|row| {
+            (
+                i64_col(0, row),
+                BucketStats {
+                    count: u64_col(1, row),
+                    sum: f64_col(3, row),
+                    min: f64_col(4, row),
+                    max: f64_col(5, row),
+                    last_ts: i64_col(6, row),
+                    last: f64_col(7, row),
+                },
+            )
+        })
+        .collect())
+}
+
+fn effective_step(step: i64, resolution: i64) -> Result<i64, String> {
+    let width = step.max(resolution);
+    let multiples = width / resolution + i64::from(width % resolution != 0);
+    multiples
+        .checked_mul(resolution)
+        .ok_or_else(|| "effective range resolution overflows".to_string())
+}
+
+fn configured_tiers(context: &Context<'_>) -> Result<Vec<i64>, String> {
+    if !context.features.rollup_batches {
+        return Ok(Vec::new());
+    }
+    let spec: Option<String> = context
+        .conn
+        .query_row(
+            "SELECT value FROM timeless_stats(?1) WHERE key='rollup_tiers'",
+            [context.features.table.name()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| format!("read configured rollup tiers: {error}"))?
+        .flatten();
+    spec.unwrap_or_default()
+        .split(',')
+        .filter(|part| !part.trim().is_empty())
+        .map(|part| {
+            part.split_once(':')
+                .and_then(|(resolution, _)| resolution.parse::<i64>().ok())
+                .filter(|resolution| *resolution > 0)
+                .ok_or_else(|| format!("invalid configured rollup tier {part:?}"))
+        })
+        .collect()
+}
+
+fn rollup_candidate_buckets(
+    context: &Context<'_>,
+    catalog: &[SeriesMeta],
+    resolution: i64,
+    start: i64,
+    stop: i64,
+) -> Result<usize, String> {
+    let ids: Vec<i64> = catalog.iter().map(|series| series.id).collect();
+    let ids = serde_json::to_string(&ids)
+        .map_err(|error| format!("encode rollup series selection: {error}"))?;
+    let total: i64 = context
+        .conn
+        .query_row(
+            &format!(
+                "SELECT COALESCE(SUM(point_count),0) FROM {}_chunks \
+                 WHERE resolution=?1 AND ts_min<=?2 AND ts_max>=?3 \
+                 AND series_id IN (SELECT value FROM json_each(?4))",
+                context.features.table.name()
+            ),
+            params![resolution, stop, start, ids],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("count rollup candidate buckets: {error}"))?;
+    usize::try_from(total).map_err(|_| "rollup candidate bucket count overflows".to_string())
+}
+
+fn rollup_has_newer_raw(
+    context: &Context<'_>,
+    catalog: &[SeriesMeta],
+    resolution: i64,
+    start: i64,
+    stop: i64,
+) -> Result<bool, String> {
+    let ids: Vec<i64> = catalog.iter().map(|series| series.id).collect();
+    let ids = serde_json::to_string(&ids)
+        .map_err(|error| format!("encode rollup series selection: {error}"))?;
+    context
+        .conn
+        .query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM {table}_chunks AS rollup \
+             JOIN {table}_chunks AS raw ON raw.series_id=rollup.series_id \
+             AND raw.resolution=0 AND raw.id>rollup.id \
+             AND raw.ts_min<=rollup.ts_max AND raw.ts_max>=rollup.ts_min \
+             WHERE rollup.resolution=?1 AND rollup.ts_min<=?2 AND rollup.ts_max>=?3 \
+             AND rollup.series_id IN (SELECT value FROM json_each(?4)))",
+                table = context.features.table.name()
+            ),
+            params![resolution, stop, start, ids],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("check rollup freshness: {error}"))
+}
+
+fn choose_tier(
+    context: &Context<'_>,
+    catalog: &[SeriesMeta],
+    start: i64,
+    stop: i64,
+    step: i64,
+    aggregate: Aggregate,
+    source: RangeSource,
+) -> Result<Option<TierChoice>, String> {
+    if source == RangeSource::Raw || catalog.is_empty() || stop < start {
+        return Ok(None);
+    }
+    if matches!(aggregate, Aggregate::First | Aggregate::Rate) {
+        return match source {
+            RangeSource::Rollup(_) => Err(format!(
+                "aggregate={}: persisted rollups cannot reproduce this aggregate exactly; use source=raw",
+                if aggregate == Aggregate::Rate { "rate" } else { "first" }
+            )),
+            _ => Ok(None),
+        };
+    }
+    let tiers = configured_tiers(context)?;
+    if let RangeSource::Rollup(resolution) = source {
+        if !tiers.contains(&resolution) {
+            return Err(format!(
+                "rollup resolution {resolution}s is not configured or the extension lacks rollup batches"
+            ));
+        }
+    }
+    let span = i128::from(stop) - i128::from(start) + 1;
+    let target = 1_000_usize
+        .min(context.limits.max_points_per_series)
+        .min(context.limits.max_result_points / catalog.len().max(1))
+        .max(1);
+    let mut choices = Vec::new();
+    for resolution in tiers {
+        if matches!(source, RangeSource::Rollup(wanted) if wanted != resolution) {
+            continue;
+        }
+        if source == RangeSource::Auto && resolution > step && span < i128::from(resolution) * 100 {
+            continue;
+        }
+        let effective_step = effective_step(step, resolution)?;
+        let upper_bound = grid_points(start, stop, effective_step)?;
+        if upper_bound > context.limits.max_points_per_series as u128
+            || upper_bound.saturating_mul(catalog.len() as u128)
+                > context.limits.max_result_points as u128
+            || (source == RangeSource::Auto && upper_bound > target as u128)
+        {
+            continue;
+        }
+        let candidate_buckets =
+            rollup_candidate_buckets(context, catalog, resolution, start, stop)?;
+        if candidate_buckets == 0 {
+            continue;
+        }
+        if candidate_buckets > context.limits.max_storage_points
+            || candidate_buckets > context.limits.max_work_points
+        {
+            continue;
+        }
+        choices.push(TierChoice {
+            resolution,
+            effective_step,
+            candidate_buckets,
+        });
+    }
+    choices.sort_by_key(|choice| (choice.effective_step, std::cmp::Reverse(choice.resolution)));
+    let choice = choices.into_iter().next();
+    if let Some(choice) = choice {
+        if rollup_has_newer_raw(context, catalog, choice.resolution, start, stop)? {
+            return Err("a late raw write overlaps stored rollups; run rollup maintenance or request source=raw".into());
+        }
+    }
+    if source == RangeSource::Auto {
+        Ok(choice)
+    } else {
+        choice.map(Some).ok_or_else(|| {
+            "requested rollup resolution has no eligible stored buckets within query limits"
+                .to_string()
+        })
+    }
 }
 
 struct Body {
@@ -545,7 +846,10 @@ pub(super) fn execute(
             stop,
             step,
             aggregate,
-        } => range(&context, &metric, &filter, start, stop, step, aggregate),
+            source,
+        } => range(
+            &context, &metric, &filter, start, stop, step, aggregate, source,
+        ),
         NativeRequest::Labels { selectors }
             if selectors.is_empty() && context.features.label_index =>
         {
@@ -789,8 +1093,19 @@ fn range(
     stop: i64,
     step: i64,
     aggregate: Aggregate,
+    source: RangeSource,
 ) -> Result<ReadOutput, String> {
     let catalog = context.catalog(Some(metric), Some(filter), None)?;
+    let tier = choose_tier(context, &catalog, start, stop, step, aggregate, source)?;
+    if let Some(tier) = tier {
+        return range_tiered(
+            context, metric, filter, &catalog, start, stop, aggregate, tier,
+        );
+    }
+    let count = grid_points(start, stop, step)?;
+    if count > context.limits.max_points_per_series as u128 {
+        return Err(format!("query exceeded the maximum of {} points per series; configure a suitable rollup tier or increase step", context.limits.max_points_per_series));
+    }
     let span = i128::from(stop) - i128::from(start) + 1;
     let use_window = context.features.window_batches
         && context.features.window_batch_work_limit
@@ -901,5 +1216,174 @@ fn range(
         }
     }
     body.text(b"]}")?;
+    context.output(body, emitted, points, points, frame_bytes)
+}
+
+fn range_tiered(
+    context: &Context<'_>,
+    metric: &str,
+    filter: &FilterPlan,
+    catalog: &[SeriesMeta],
+    start: i64,
+    stop: i64,
+    aggregate: Aggregate,
+    tier: TierChoice,
+) -> Result<ReadOutput, String> {
+    let mut statement = context.conn.prepare(&format!(
+        "SELECT series_id,buckets FROM timeless_rollup_batches('{}',?1,?2,?3,?4,?5) ORDER BY series_id",
+        context.features.table.name()
+    )).map_err(|error| format!("prepare rollup batches: {error}"))?;
+    let rows = statement
+        .query_map(
+            params![metric, filter.pushdown_json, tier.resolution, start, stop],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)),
+        )
+        .map_err(|error| format!("query rollup batches: {error}"))?;
+    let selected: HashSet<i64> = catalog.iter().map(|series| series.id).collect();
+    let mut by_id = HashMap::<i64, Vec<(i64, BucketStats)>>::new();
+    let mut frame_bytes = 0usize;
+    let mut decoded_count = 0usize;
+    for row in rows {
+        context.check()?;
+        let (id, bytes) = row.map_err(|error| format!("read rollup batch: {error}"))?;
+        if !selected.contains(&id) {
+            continue;
+        }
+        frame_bytes = frame_bytes.saturating_add(bytes.len());
+        let buckets = decode_rollup_batch(&bytes)?;
+        decoded_count = decoded_count.saturating_add(buckets.len());
+        if decoded_count > tier.candidate_buckets
+            || decoded_count > context.limits.max_storage_points
+            || decoded_count > context.limits.max_work_points
+        {
+            return Err("rollup batch exceeded the query work or storage limit".into());
+        }
+        by_id.insert(id, buckets);
+    }
+
+    let mut body = Body::new(context.limits.max_response_bytes);
+    body.text(br#"{"metric":"#)?;
+    body.json(metric)?;
+    body.text(br#","series":["#)?;
+    let mut emitted = 0usize;
+    let mut points = 0usize;
+    let mut raw_points = 0usize;
+    let mut rollup_buckets = 0usize;
+    for meta in catalog {
+        context.check()?;
+        let mut buckets = BTreeMap::<i64, BucketStats>::new();
+        let mut covered = Vec::<(i64, i64)>::new();
+        let mut stored = by_id.remove(&meta.id).unwrap_or_default();
+        stored.sort_unstable_by_key(|(ts, _)| *ts);
+        let mut last_covered_end = None;
+        for (ts, stats) in stored {
+            let end = ts.saturating_add(tier.resolution - 1);
+            if ts < start || end > stop || stats.count == 0 {
+                continue;
+            }
+            if last_covered_end.is_some_and(|prior| ts <= prior) {
+                return Err(
+                    "overlapping rollup buckets require maintenance before querying".into(),
+                );
+            }
+            last_covered_end = Some(end);
+            let output_ts = ts.div_euclid(tier.effective_step) * tier.effective_step;
+            buckets.entry(output_ts).or_default().add(stats);
+            covered.push((ts, end));
+            rollup_buckets += 1;
+        }
+        covered.sort_unstable();
+        let mut cursor = i128::from(start);
+        let mut missing = Vec::new();
+        for (begin, end) in covered {
+            if i128::from(begin) > cursor {
+                missing.push((cursor as i64, (i128::from(begin) - 1) as i64));
+            }
+            cursor = cursor.max(i128::from(end) + 1);
+        }
+        if cursor <= i128::from(stop) {
+            missing.push((cursor as i64, stop));
+        }
+        if missing.len() > context.limits.max_work_points {
+            return Err("rollup coverage has too many raw gaps for the query work limit".into());
+        }
+        let series_filter = FilterPlan {
+            matchers: Vec::new(),
+            pushdown_json: meta.labels_json.clone(),
+        };
+        for (begin, end) in missing {
+            context.check()?;
+            let remaining = context
+                .limits
+                .max_storage_points
+                .min(context.limits.max_work_points)
+                .saturating_sub(decoded_count.saturating_add(raw_points));
+            let raw = raw_query(
+                context.conn,
+                context.features,
+                metric,
+                &series_filter,
+                begin,
+                end,
+                Some(remaining),
+            )?;
+            frame_bytes = frame_bytes.saturating_add(raw.frame_bytes);
+            for series in &raw.series {
+                if series.id != meta.id {
+                    continue;
+                }
+                for index in 0..series.len() {
+                    let ts = series.timestamp(raw.frame.as_deref(), index)?;
+                    let value = series.value(raw.frame.as_deref(), index)?;
+                    let output_ts = ts.div_euclid(tier.effective_step) * tier.effective_step;
+                    buckets
+                        .entry(output_ts)
+                        .or_default()
+                        .add(BucketStats::sample(ts, value));
+                    raw_points += 1;
+                }
+            }
+        }
+        if buckets.is_empty() {
+            continue;
+        }
+        points += buckets.len();
+        context.result_points(points as u128)?;
+        body.comma(emitted)?;
+        body.text(br#"{"labels":"#)?;
+        body.text(meta.labels_json.as_bytes())?;
+        body.text(br#","data":["#)?;
+        for (index, (timestamp, stats)) in buckets.into_iter().enumerate() {
+            context.check()?;
+            body.comma(index)?;
+            body.text(b"[")?;
+            body.json(&timestamp)?;
+            body.text(b",")?;
+            match stats.value(aggregate) {
+                BucketValue::Integer(value) => body.json(&value)?,
+                BucketValue::Real(value) => body.json(&value)?,
+            }
+            body.text(b"]")?;
+        }
+        body.text(b"]}")?;
+        emitted += 1;
+    }
+    body.text(br#"],"source":"#)?;
+    body.json(if raw_points == 0 {
+        "rollup"
+    } else if rollup_buckets == 0 {
+        "raw"
+    } else {
+        "mixed"
+    })?;
+    body.text(br#","resolution":"#)?;
+    body.json(&tier.resolution)?;
+    body.text(br#","effective_step":"#)?;
+    body.json(&tier.effective_step)?;
+    body.text(br#","coverage":{"rollup_buckets":"#)?;
+    body.json(&rollup_buckets)?;
+    body.text(br#","raw_points":"#)?;
+    body.json(&raw_points)?;
+    body.text(b"}}")?;
     context.output(body, emitted, points, points, frame_bytes)
 }

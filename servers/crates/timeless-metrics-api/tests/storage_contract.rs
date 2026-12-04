@@ -12,6 +12,154 @@ use tower::ServiceExt;
 
 #[tokio::test]
 #[ignore = "requires a built timeless_ext shared library"]
+async fn native_range_automatically_uses_rollups_and_keeps_raw_tail() {
+    let extension = extension_path();
+    let directory = TempDir::new().unwrap();
+    let database = directory.path().join("range-rollups.db");
+    let conn = open_with_extension(&database, &extension);
+    conn.execute_batch(
+        "CREATE VIRTUAL TABLE metric_samples USING timeless_metrics(rollups='60s@0');",
+    )
+    .unwrap();
+    let base = 1_700_000_040_i64;
+    for index in 0..120_i64 {
+        conn.execute(
+            "INSERT INTO metric_samples(name,ts,value,labels) VALUES ('range_rollup',?1,?2,'{\"host\":\"a\"}')",
+            rusqlite::params![base + index * 60, index as f64],
+        ).unwrap();
+    }
+    conn.execute(
+        "INSERT INTO metric_samples(name,ts,value,labels) VALUES ('range_rollup',?1,0,'{\"host\":\"a\"}')",
+        [base + 10 * 60 + 30],
+    ).unwrap();
+    for index in [0_i64, 60] {
+        conn.execute(
+            "INSERT INTO metric_samples(name,ts,value,labels) VALUES ('range_rollup',?1,0,'{\"host\":\"b\"}')",
+            [base + index * 60],
+        ).unwrap();
+    }
+    conn.execute_batch(
+        "INSERT INTO metric_samples(metric_samples) VALUES ('flush');
+                        INSERT INTO metric_samples(metric_samples) VALUES ('compact');",
+    )
+    .unwrap();
+    let rollup_chunks: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM metric_samples_chunks WHERE resolution=60",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(rollup_chunks > 0);
+    drop(conn);
+
+    let storage = Storage::start(
+        database.clone(),
+        extension.clone(),
+        1,
+        8,
+        DEFAULT_RAW_RETENTION,
+    )
+    .unwrap();
+    let app = router(storage.clone());
+    let end = base + 119 * 60;
+    let path = format!(
+        "/api/v1/query_range?metric=range_rollup&host=a&start={base}&end={end}&step=1&aggregate=last"
+    );
+    let (status, body) = get_json(&app, &path).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["resolution"], 60);
+    assert_eq!(body["effective_step"], 60);
+    let data = body["series"][0]["data"].as_array().unwrap();
+    assert_eq!(data.first().unwrap(), &serde_json::json!([base, 0.0]));
+    assert_eq!(data.last().unwrap(), &serde_json::json!([end, 119.0]));
+    assert_eq!(data.len(), 120);
+    assert!(body["coverage"]["rollup_buckets"].as_u64().unwrap() > 0);
+    let (status, explicit) = get_json(&app, &format!("{path}&source=rollup&resolution=60")).await;
+    assert_eq!(status, StatusCode::OK, "{explicit}");
+    assert_eq!(explicit["series"], body["series"]);
+    let (status, unsupported) = get_json(
+        &app,
+        &format!(
+            "{}&source=rollup&resolution=60",
+            path.replace("aggregate=last", "aggregate=rate")
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{unsupported}");
+
+    let avg_path = format!(
+        "/api/v1/query_range?metric=range_rollup&host=a&start={base}&end={end}&step=1&aggregate=avg"
+    );
+    let (status, avg) = get_json(&app, &avg_path).await;
+    assert_eq!(status, StatusCode::OK, "{avg}");
+    assert_eq!(
+        avg["series"][0]["data"][10],
+        serde_json::json!([base + 600, 5.0])
+    );
+    let count_path = avg_path.replace("aggregate=avg", "aggregate=count");
+    let (status, count) = get_json(&app, &count_path).await;
+    assert_eq!(status, StatusCode::OK, "{count}");
+    assert_eq!(
+        count["series"][0]["data"][10],
+        serde_json::json!([base + 600, 2])
+    );
+
+    let sparse_path = path.replace("host=a", "host=b");
+    let (status, sparse) = get_json(&app, &sparse_path).await;
+    assert_eq!(status, StatusCode::OK, "{sparse}");
+    assert_eq!(
+        sparse["series"][0]["data"],
+        serde_json::json!([[base, 0.0], [base + 60 * 60, 0.0]])
+    );
+
+    let raw_path = format!(
+        "/api/v1/query_range?metric=range_rollup&host=a&start={base}&end={end}&step=60&aggregate=last&source=raw"
+    );
+    let (status, raw) = get_json(&app, &raw_path).await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert_eq!(raw["series"][0]["data"].as_array().unwrap().len(), 120);
+    let limited = router_with_limits(
+        storage.clone(),
+        PromQueryLimits {
+            max_points_per_series: 125,
+            max_result_points: 125,
+            ..PromQueryLimits::default()
+        },
+    );
+    let (status, bounded) = get_json(&limited, &path).await;
+    assert_eq!(status, StatusCode::OK, "{bounded}");
+    assert_eq!(bounded["series"][0]["data"].as_array().unwrap().len(), 120);
+    let (status, _) = get_json(&limited, &format!("{path}&source=raw")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    drop(app);
+    storage.shutdown().await.unwrap();
+    let conn = open_with_extension(&database, &extension);
+    let late_ts = base + 30 * 60 + 1;
+    conn.execute(
+        "INSERT INTO metric_samples(name,ts,value,labels) VALUES ('range_rollup',?1,999,'{\"host\":\"a\"}')",
+        [late_ts],
+    ).unwrap();
+    conn.execute_batch("INSERT INTO metric_samples(metric_samples) VALUES ('flush');")
+        .unwrap();
+    drop(conn);
+    let storage = Storage::start(database, extension, 1, 8, DEFAULT_RAW_RETENTION).unwrap();
+    let app = router(storage.clone());
+    let (status, late) = get_json(&app, &path).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{late}");
+    assert!(late.to_string().contains("late raw write"), "{late}");
+    let (status, raw) = get_json(&app, &raw_path).await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert!(raw["series"][0]["data"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!([base + 30 * 60, 999.0])));
+    storage.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires a built timeless_ext shared library"]
 async fn series_discovery_windows_are_exact_bounded_and_reopenable() {
     let extension = extension_path();
     let directory = TempDir::new().unwrap();
