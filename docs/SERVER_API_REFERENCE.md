@@ -304,7 +304,7 @@ parameter. Unknown Prometheus/MetricsQL parameters fail explicitly.
 - Native export requires `metric`; `start`/`from` and `end`/`to` are epoch
   seconds and default to the previous hour and now.
 - Native range requires `metric`; accepts the same bounds, a positive
-  whole-second `step` (default 60), and
+  whole-second `step`, and
   `aggregate=avg|min|max|sum|count|last|first|rate`. Label values beginning
   with `=~` are regular expressions. Unsupported dashboard composition
   parameters (`group_by`, `cross_aggregate`, `transform`, `threshold_gt`,
@@ -318,19 +318,28 @@ parameter. Unknown Prometheus/MetricsQL parameters fail explicitly.
   `/metricsql/api/v1/query_range`. Bounds apply to both routes:
   `max_storage_points` caps decoded points, `max_work_points` caps points
   held, and `max_result_points` caps the answer.
-  `source=auto` (the default) selects a configured, populated rollup tier when
-  the window has at least 100 tier buckets and the effective grid fits about
-  1,000 points per series and the result limit. `source=raw` keeps the requested
-  step. `source=rollup&resolution=3600` requests a configured tier explicitly;
-  `resolution` is in seconds. A tier rounds the effective step up to a multiple
-  of its resolution. Tiered output uses epoch-aligned buckets and includes
+  An explicit `step` is exact. With `source=auto` (the default), the route may
+  use a rollup tier only when it can preserve the requested step and bucket
+  alignment; otherwise it uses raw samples. If the result exceeds a query
+  limit, the route returns an error and sends no partial result. When `step` is
+  omitted, the route infers at least 60 seconds from the window and selected
+  series, targeting at most
+  about 1,000 points per series. It may select a configured, populated rollup
+  tier when the window has at least 100 tier buckets and the effective grid
+  fits the result limit. `source=raw` disables tier selection.
+  `source=rollup&resolution=3600` requests a configured tier explicitly;
+  `resolution` is in seconds. With an explicit step, the tier must divide that
+  step and the requested start must align with the tier, or the route returns
+  an error. Without an explicit step, the effective step may be rounded up to
+  a multiple of the tier. Tiered output includes
   `source`, `resolution`, `effective_step`, and `coverage` counts. It combines
   stored buckets with raw samples in uncovered windows, including the live
   tail; empty windows remain gaps and zero values remain values. `first` and
   reset-aware `rate` use raw samples because stored rollups lack the data to
   reproduce them exactly. A late raw write overlapping a stored bucket returns
   a clear query error until rollup maintenance runs; `source=raw` is available
-  if raw samples are retained. Rollups are configured explicitly with
+  if raw samples are retained. Inferred raw output also reports `source` and
+  `effective_step`. Rollups are configured explicitly with
   `TIMELESS_METRICS_ROLLUPS`; databases without rollups retain raw behavior.
 - PromQL instant accepts `query`, optional `time`, and optional
   `lookback_delta`. Range accepts `query`, `start`, `end`, `step`, and optional

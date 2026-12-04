@@ -53,6 +53,7 @@ pub(crate) enum NativeRequest {
         start: i64,
         stop: i64,
         step: i64,
+        step_explicit: bool,
         aggregate: Aggregate,
         source: RangeSource,
     },
@@ -87,12 +88,12 @@ impl NativeRequest {
             start,
             stop,
             step,
-            source,
+            step_explicit,
             ..
         } = self
         {
             let count = grid_points(*start, *stop, *step)?;
-            if *source == RangeSource::Raw && count > limits.max_points_per_series as u128 {
+            if *step_explicit && count > limits.max_points_per_series as u128 {
                 return Err(format!(
                     "query exceeded the maximum of {} points per series; increase step",
                     limits.max_points_per_series
@@ -112,6 +113,25 @@ fn grid_points(start: i64, stop: i64, step: i64) -> Result<u128, String> {
     } else {
         ((i128::from(stop) - i128::from(start)) / i128::from(step) + 1) as u128
     })
+}
+
+fn inferred_step(
+    start: i64,
+    stop: i64,
+    series: usize,
+    limits: PromQueryLimits,
+) -> Result<i64, String> {
+    if stop < start {
+        return Ok(60);
+    }
+    let target = 1_000_usize
+        .min(limits.max_points_per_series)
+        .min(limits.max_result_points / series.max(1))
+        .max(1) as i128;
+    let span = i128::from(stop) - i128::from(start) + 1;
+    i64::try_from((span + target - 1) / target)
+        .map(|step| step.max(60))
+        .map_err(|_| "query range is too wide to infer a whole-second step".to_string())
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -213,6 +233,13 @@ fn effective_step(step: i64, resolution: i64) -> Result<i64, String> {
         .ok_or_else(|| "effective range resolution overflows".to_string())
 }
 
+fn tier_output_timestamp(ts: i64, start: i64, step: i64, anchored: bool) -> Result<i64, String> {
+    let origin = if anchored { i128::from(start) } else { 0 };
+    let width = i128::from(step);
+    let offset = (i128::from(ts) - origin).div_euclid(width) * width;
+    i64::try_from(origin + offset).map_err(|_| "query range bucket timestamp overflows".to_string())
+}
+
 fn configured_tiers(context: &Context<'_>) -> Result<Vec<i64>, String> {
     if !context.features.rollup_batches {
         return Ok(Vec::new());
@@ -299,6 +326,7 @@ fn choose_tier(
     start: i64,
     stop: i64,
     step: i64,
+    step_explicit: bool,
     aggregate: Aggregate,
     source: RangeSource,
 ) -> Result<Option<TierChoice>, String> {
@@ -321,6 +349,11 @@ fn choose_tier(
                 "rollup resolution {resolution}s is not configured or the extension lacks rollup batches"
             ));
         }
+        if step_explicit
+            && (resolution > step || step % resolution != 0 || start.rem_euclid(resolution) != 0)
+        {
+            return Err("requested rollup resolution cannot preserve the explicit step and start; use source=raw or align the request to the tier".into());
+        }
     }
     let span = i128::from(stop) - i128::from(start) + 1;
     let target = 1_000_usize
@@ -332,6 +365,11 @@ fn choose_tier(
         if matches!(source, RangeSource::Rollup(wanted) if wanted != resolution) {
             continue;
         }
+        if step_explicit
+            && (resolution > step || step % resolution != 0 || start.rem_euclid(resolution) != 0)
+        {
+            continue;
+        }
         if source == RangeSource::Auto && resolution > step && span < i128::from(resolution) * 100 {
             continue;
         }
@@ -340,7 +378,7 @@ fn choose_tier(
         if upper_bound > context.limits.max_points_per_series as u128
             || upper_bound.saturating_mul(catalog.len() as u128)
                 > context.limits.max_result_points as u128
-            || (source == RangeSource::Auto && upper_bound > target as u128)
+            || (source == RangeSource::Auto && !step_explicit && upper_bound > target as u128)
         {
             continue;
         }
@@ -845,10 +883,19 @@ pub(super) fn execute(
             start,
             stop,
             step,
+            step_explicit,
             aggregate,
             source,
         } => range(
-            &context, &metric, &filter, start, stop, step, aggregate, source,
+            &context,
+            &metric,
+            &filter,
+            start,
+            stop,
+            step,
+            step_explicit,
+            aggregate,
+            source,
         ),
         NativeRequest::Labels { selectors }
             if selectors.is_empty() && context.features.label_index =>
@@ -1092,14 +1139,37 @@ fn range(
     start: i64,
     stop: i64,
     step: i64,
+    step_explicit: bool,
     aggregate: Aggregate,
     source: RangeSource,
 ) -> Result<ReadOutput, String> {
     let catalog = context.catalog(Some(metric), Some(filter), None)?;
-    let tier = choose_tier(context, &catalog, start, stop, step, aggregate, source)?;
+    let step = if step_explicit {
+        step
+    } else {
+        inferred_step(start, stop, catalog.len(), context.limits)?
+    };
+    let tier = choose_tier(
+        context,
+        &catalog,
+        start,
+        stop,
+        step,
+        step_explicit,
+        aggregate,
+        source,
+    )?;
     if let Some(tier) = tier {
         return range_tiered(
-            context, metric, filter, &catalog, start, stop, aggregate, tier,
+            context,
+            metric,
+            filter,
+            &catalog,
+            start,
+            stop,
+            aggregate,
+            tier,
+            step_explicit,
         );
     }
     let count = grid_points(start, stop, step)?;
@@ -1215,7 +1285,13 @@ fn range(
             emitted += 1;
         }
     }
-    body.text(b"]}")?;
+    if !step_explicit {
+        body.text(br#"],"source":"raw","effective_step":"#)?;
+        body.json(&step)?;
+        body.text(b"}")?;
+    } else {
+        body.text(b"]}")?;
+    }
     context.output(body, emitted, points, points, frame_bytes)
 }
 
@@ -1228,6 +1304,7 @@ fn range_tiered(
     stop: i64,
     aggregate: Aggregate,
     tier: TierChoice,
+    step_explicit: bool,
 ) -> Result<ReadOutput, String> {
     let mut statement = context.conn.prepare(&format!(
         "SELECT series_id,buckets FROM timeless_rollup_batches('{}',?1,?2,?3,?4,?5) ORDER BY series_id",
@@ -1287,7 +1364,7 @@ fn range_tiered(
                 );
             }
             last_covered_end = Some(end);
-            let output_ts = ts.div_euclid(tier.effective_step) * tier.effective_step;
+            let output_ts = tier_output_timestamp(ts, start, tier.effective_step, step_explicit)?;
             buckets.entry(output_ts).or_default().add(stats);
             covered.push((ts, end));
             rollup_buckets += 1;
@@ -1335,7 +1412,8 @@ fn range_tiered(
                 for index in 0..series.len() {
                     let ts = series.timestamp(raw.frame.as_deref(), index)?;
                     let value = series.value(raw.frame.as_deref(), index)?;
-                    let output_ts = ts.div_euclid(tier.effective_step) * tier.effective_step;
+                    let output_ts =
+                        tier_output_timestamp(ts, start, tier.effective_step, step_explicit)?;
                     buckets
                         .entry(output_ts)
                         .or_default()

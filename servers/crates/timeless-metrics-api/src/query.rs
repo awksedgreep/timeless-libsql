@@ -1566,7 +1566,12 @@ pub(crate) fn range_request(params: &Params) -> Result<ReadRequest, String> {
         parse_time(params.get("from"), now.saturating_sub(3_600)),
     );
     let stop = parse_time(params.get("end"), parse_time(params.get("to"), now));
-    let step = parse_integer(params.get("step")).unwrap_or(60);
+    let step = match params.get("step") {
+        Some(value) => value
+            .parse::<i64>()
+            .map_err(|_| "step must be a positive whole number of seconds".to_string())?,
+        None => 60,
+    };
     if step <= 0 {
         return Err("step must be positive".into());
     }
@@ -1576,6 +1581,7 @@ pub(crate) fn range_request(params: &Params) -> Result<ReadRequest, String> {
         start,
         stop,
         step,
+        step_explicit: params.get("step").is_some(),
         aggregate: Aggregate::parse(params.get("aggregate"))?,
         source: RangeSource::parse(params.get("source"), params.get("resolution"))?,
     }))

@@ -64,7 +64,7 @@ async fn native_range_automatically_uses_rollups_and_keeps_raw_tail() {
     let app = router(storage.clone());
     let end = base + 119 * 60;
     let path = format!(
-        "/api/v1/query_range?metric=range_rollup&host=a&start={base}&end={end}&step=1&aggregate=last"
+        "/api/v1/query_range?metric=range_rollup&host=a&start={base}&end={end}&aggregate=last"
     );
     let (status, body) = get_json(&app, &path).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -75,7 +75,8 @@ async fn native_range_automatically_uses_rollups_and_keeps_raw_tail() {
     assert_eq!(data.last().unwrap(), &serde_json::json!([end, 119.0]));
     assert_eq!(data.len(), 120);
     assert!(body["coverage"]["rollup_buckets"].as_u64().unwrap() > 0);
-    let (status, explicit) = get_json(&app, &format!("{path}&source=rollup&resolution=60")).await;
+    let (status, explicit) =
+        get_json(&app, &format!("{path}&step=60&source=rollup&resolution=60")).await;
     assert_eq!(status, StatusCode::OK, "{explicit}");
     assert_eq!(explicit["series"], body["series"]);
     let (status, unsupported) = get_json(
@@ -89,7 +90,7 @@ async fn native_range_automatically_uses_rollups_and_keeps_raw_tail() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{unsupported}");
 
     let avg_path = format!(
-        "/api/v1/query_range?metric=range_rollup&host=a&start={base}&end={end}&step=1&aggregate=avg"
+        "/api/v1/query_range?metric=range_rollup&host=a&start={base}&end={end}&aggregate=avg"
     );
     let (status, avg) = get_json(&app, &avg_path).await;
     assert_eq!(status, StatusCode::OK, "{avg}");
@@ -119,6 +120,26 @@ async fn native_range_automatically_uses_rollups_and_keeps_raw_tail() {
     let (status, raw) = get_json(&app, &raw_path).await;
     assert_eq!(status, StatusCode::OK, "{raw}");
     assert_eq!(raw["series"][0]["data"].as_array().unwrap().len(), 120);
+    let (status, aligned) = get_json(&app, &format!("{path}&step=60")).await;
+    assert_eq!(status, StatusCode::OK, "{aligned}");
+    assert_eq!(aligned["effective_step"], 60);
+    assert_eq!(aligned["series"], body["series"]);
+    let (status, exact) = get_json(&app, &format!("{path}&step=61")).await;
+    assert_eq!(status, StatusCode::OK, "{exact}");
+    assert!(exact.get("resolution").is_none());
+    assert_eq!(exact["series"][0]["data"][1][0], base + 61);
+    let (status, fine) = get_json(&app, &format!("{path}&step=1")).await;
+    assert_eq!(status, StatusCode::OK, "{fine}");
+    assert_eq!(fine["series"][0]["data"].as_array().unwrap().len(), 121);
+    let (status, invalid) = get_json(&app, &format!("{path}&step=garbage")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
+    let wide_raw = format!(
+        "/api/v1/query_range?metric=range_rollup&host=a&start={}&end={end}&source=raw",
+        base - 7 * 86_400
+    );
+    let (status, inferred) = get_json(&app, &wide_raw).await;
+    assert_eq!(status, StatusCode::OK, "{inferred}");
+    assert!(inferred["effective_step"].as_i64().unwrap() >= 600);
     let limited = router_with_limits(
         storage.clone(),
         PromQueryLimits {
@@ -130,8 +151,21 @@ async fn native_range_automatically_uses_rollups_and_keeps_raw_tail() {
     let (status, bounded) = get_json(&limited, &path).await;
     assert_eq!(status, StatusCode::OK, "{bounded}");
     assert_eq!(bounded["series"][0]["data"].as_array().unwrap().len(), 120);
-    let (status, _) = get_json(&limited, &format!("{path}&source=raw")).await;
+    let (status, _) = get_json(&limited, &format!("{path}&step=1")).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+    let result_limited = router_with_limits(
+        storage.clone(),
+        PromQueryLimits {
+            max_result_points: 10,
+            ..PromQueryLimits::default()
+        },
+    );
+    let (status, rejected) = get_json(&result_limited, &format!("{path}&step=60")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{rejected}");
+    assert!(
+        rejected.to_string().contains("result-point limit"),
+        "{rejected}"
+    );
 
     drop(app);
     storage.shutdown().await.unwrap();

@@ -846,6 +846,8 @@ fn compatibility_server_error(error: String) -> Response {
 
 fn read_error(error: String) -> Response {
     if error.starts_with("query exceeded the maximum")
+        || error.starts_with("query range is too wide")
+        || error.starts_with("query range bucket timestamp overflows")
         || error.starts_with("rollup resolution")
         || error.starts_with("requested rollup resolution")
         || error.starts_with("a late raw write overlaps stored rollups")
