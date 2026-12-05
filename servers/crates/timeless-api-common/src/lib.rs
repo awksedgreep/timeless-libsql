@@ -96,7 +96,7 @@ const PERIODIC_CHECKPOINT_BUSY: Duration = Duration::from_millis(50);
 
 /// One best-effort periodic checkpoint. A PASSIVE pass first copies every
 /// frame it can without waiting; the TRUNCATE that then resets the WAL file
-/// waits at most [`PERIODIC_CHECKPOINT_BUSY`] for readers, after which the
+/// waits at most 50 ms (`PERIODIC_CHECKPOINT_BUSY`) for readers, after which the
 /// connection's own busy timeout is restored. Unlike [`checkpoint_wal`] a
 /// busy or partial result is not retried here — the caller's next interval
 /// tries again — but it is surfaced as the error string so the maintenance
