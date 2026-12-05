@@ -2919,6 +2919,57 @@ mod schema_spike_tests {
 mod or_plan_tests {
     use super::*;
 
+    /// A write on the scanning connection between two rows of an unordered
+    /// scan neither fails the scan nor feeds it newer spans (#271).
+    #[test]
+    fn same_connection_writes_mid_scan_keep_the_scan_whole() {
+        let fresh = |name: &str| {
+            format!(
+                "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 299)
+                 INSERT INTO traces(trace_id, span_id, name, service, kind, status, start_ts, duration_ns)
+                   SELECT printf('%032x', 900000 + i), printf('%016x', 900000 + i), '{name}', 'svc',
+                          'server', 'ok', 5000000 + i, 1 FROM n;
+                 INSERT INTO traces(traces) VALUES ('flush');"
+            )
+        };
+        for writes in [
+            "INSERT INTO traces(traces) VALUES ('optimize')".to_owned(),
+            format!(
+                "INSERT INTO traces(traces) VALUES ('prune:999999'); {}",
+                fresh("new")
+            ),
+            format!(
+                "INSERT INTO traces(traces) VALUES ('prune-after:1500'); {}",
+                fresh("new")
+            ),
+        ] {
+            let db = Connection::open_in_memory().unwrap();
+            crate::register_telemetry(&db).unwrap();
+            db.execute_batch("CREATE VIRTUAL TABLE traces USING timeless_traces;")
+                .unwrap();
+            for flush in 0..3 {
+                db.execute_batch(&format!(
+                    "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 99)
+                     INSERT INTO traces(trace_id, span_id, name, service, kind, status, start_ts, duration_ns)
+                       SELECT printf('%032x', {base} + i), printf('%016x', {base} + i), 'old', 'svc',
+                              'server', 'ok', {base} + i, 1 FROM n;
+                     INSERT INTO traces(traces) VALUES ('flush');",
+                    base = 1000 + flush * 1000
+                ))
+                .unwrap();
+            }
+            let mut stmt = db.prepare("SELECT name FROM traces").unwrap();
+            let mut rows = stmt.query([]).unwrap();
+            let mut seen = vec![rows.next().unwrap().unwrap().get::<_, String>(0).unwrap()];
+            db.execute_batch(&writes).unwrap();
+            while let Some(row) = rows.next().unwrap() {
+                seen.push(row.get::<_, String>(0).unwrap());
+            }
+            assert_eq!(seen.len(), 300, "{writes}");
+            assert!(seen.iter().all(|name| name == "old"), "{writes}");
+        }
+    }
+
     /// An `OR` across two columns runs as a MULTI-INDEX OR, merged by rowid:
     /// every matching span comes back exactly once (#261).
     #[test]

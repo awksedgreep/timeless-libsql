@@ -23,6 +23,7 @@ use std::cmp::Ordering as CmpOrdering;
 use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Instant;
 
@@ -141,6 +142,8 @@ struct SpanQueryBlockSnapshot {
     sequence: usize,
 }
 
+type PendingSpanBlocks = Arc<Mutex<VecDeque<SpanQueryBlockSnapshot>>>;
+
 struct SpanQuerySnapshot {
     blocks: Vec<SpanQueryBlockSnapshot>,
     buffered: Vec<SpanEntry>,
@@ -201,7 +204,11 @@ pub struct SpanQueryStream {
     duration_min: i64,
     duration_max: i64,
     projection: SpanColumnMask,
-    blocks: VecDeque<SpanQueryBlockSnapshot>,
+    /// Blocks still to read. Shared with the engine, which reads the payload
+    /// of any block held here only by location before deleting or replacing
+    /// it, so a write on this connection between two rows of the scan
+    /// cannot make it fail or read a reused id (#271, as logs #234).
+    blocks: PendingSpanBlocks,
     buffered: std::vec::IntoIter<SpanEntry>,
     decoded: std::vec::IntoIter<SpanEntry>,
     started: Instant,
@@ -542,6 +549,8 @@ pub struct SpanBlockEngine {
     /// [`SpanBlockStore::generation`]); `None` forces a reload at the next
     /// planned write.
     index_generation: Mutex<Option<i64>>,
+    /// The pending blocks of every open stream (see `SpanQueryStream`).
+    open_streams: Mutex<Vec<std::sync::Weak<Mutex<VecDeque<SpanQueryBlockSnapshot>>>>>,
     /// True between txn_begin and txn_commit/txn_rollback; an atomic
     /// so the no-transaction fast path costs one load.
     txn_active: AtomicBool,
@@ -582,6 +591,7 @@ impl SpanBlockEngine {
             buffered_bytes: AtomicU64::new(0),
             index: Mutex::new(index),
             index_generation: Mutex::new(generation),
+            open_streams: Mutex::new(Vec::new()),
             txn_active: AtomicBool::new(false),
             txn: Mutex::new(TxnJournal::default()),
             retention_native: AtomicI64::new(0),
@@ -1627,6 +1637,7 @@ impl SpanBlockEngine {
         // restores their rows — and trace-index rows — under the same
         // rowids), intra-txn blocks cancel their own add, new blocks
         // journal their locs.
+        self.pin_stream_payloads(&removes)?;
         let mut j = self.txn_guard();
         let add_metas: Vec<BlockMeta> = adds.iter().map(|b| b.meta).collect();
         outcome.blocks_removed = removes.len();
@@ -1852,6 +1863,7 @@ impl SpanBlockEngine {
         if victims.is_empty() {
             return Ok(0);
         }
+        self.pin_stream_payloads(&victims)?;
         let errors = self.store.delete_blocks(&victims);
         if !errors.is_empty() {
             return Err(format!("prune errors: {}", errors.join("; ")));
@@ -1935,6 +1947,7 @@ impl SpanBlockEngine {
             add_partitions.push(victim.partition);
         }
         let removes: Vec<BlockLoc> = victims.iter().map(|e| e.loc).collect();
+        self.pin_stream_payloads(&removes)?;
         let add_metas: Vec<BlockMeta> = adds.iter().map(|b| b.meta).collect();
         self.store.replace_blocks_with_duration_bounds(
             &adds,
@@ -2283,7 +2296,7 @@ impl SpanBlockEngine {
             query: q.clone(),
             duration_min,
             duration_max,
-            blocks: snapshot.blocks.into(),
+            blocks: self.register_stream_blocks(snapshot.blocks),
             buffered: snapshot.buffered.into_iter(),
             decoded: Vec::new().into_iter(),
             started,
@@ -2311,7 +2324,12 @@ impl SpanBlockEngine {
                 stream.returned_spans = stream.returned_spans.saturating_add(1);
                 return Ok(Some(entry));
             }
-            if let Some(block) = stream.blocks.pop_front() {
+            let next_block = stream
+                .blocks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop_front();
+            if let Some(block) = next_block {
                 let (bytes, store_read) = self.query_block_bytes(block)?;
                 stream.payload_blocks_read = stream.payload_blocks_read.saturating_add(store_read);
                 if store_read != 0 {
@@ -2526,6 +2544,46 @@ impl SpanBlockEngine {
                 .map_err(|error| self.query_error(error)),
             None => Ok(candidates),
         }
+    }
+
+    /// Share a stream's pending blocks with the engine (see
+    /// [`Self::pin_stream_payloads`]). Blocks already holding their payload
+    /// need no protection, so neither does a stream of only those.
+    fn register_stream_blocks(&self, blocks: Vec<SpanQueryBlockSnapshot>) -> PendingSpanBlocks {
+        let by_location = blocks.iter().any(|block| block.payload.is_none());
+        let pending = Arc::new(Mutex::new(VecDeque::from(blocks)));
+        if by_location {
+            let mut open = self.open_streams.lock().unwrap_or_else(|e| e.into_inner());
+            open.retain(|stream| stream.strong_count() > 0);
+            open.push(Arc::downgrade(&pending));
+        }
+        pending
+    }
+
+    /// Before blocks are deleted or replaced, give every open stream that
+    /// still holds one of them only by location its payload. A stream reads
+    /// blocks lazily, one per step, and a write on the same connection
+    /// between steps is visible to that connection's reads: the block was
+    /// gone ("block row read failed"), or its id reused by a newer block
+    /// whose spans the scan then returned (#271).
+    fn pin_stream_payloads(&self, removed: &[BlockLoc]) -> Result<(), String> {
+        let streams: Vec<PendingSpanBlocks> = {
+            let mut open = self.open_streams.lock().unwrap_or_else(|e| e.into_inner());
+            open.retain(|stream| stream.strong_count() > 0);
+            open.iter().filter_map(std::sync::Weak::upgrade).collect()
+        };
+        for stream in streams {
+            let mut pending = stream.lock().unwrap_or_else(|e| e.into_inner());
+            for block in pending.iter_mut() {
+                if let (None, Some(location)) = (&block.payload, block.location) {
+                    if removed.iter().any(|removed| removed.id == location.id) {
+                        block.payload = Some(self.store.read_block(&location)?);
+                        block.location = None;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn query_block_bytes(&self, block: SpanQueryBlockSnapshot) -> Result<(Vec<u8>, u64), String> {

@@ -14,6 +14,15 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
 
 ## [Unreleased]
 
+### Fixed
+
+- Traces: a write on the scanning connection between two rows of an
+  unordered scan (`optimize`, `prune:`, `prune-after:`) failed the scan with
+  `block row N read failed`, or, once a block id was reused, fed it spans
+  written after it began. Before removing a block, the engine now reads its
+  payload into any open scan that still needs it, as logs does since #234
+  (#271).
+
 ## [0.11.9] — 2026-12-05
 
 ### Fixed
