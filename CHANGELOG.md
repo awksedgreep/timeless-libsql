@@ -59,6 +59,14 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   taken for traces, and `timeless_upgrade` then added traces shadow tables to
   it. Trace discovery and bucket TVFs also check the module before opening an
   engine (#278).
+- Float attributes could change by one ULP at ingest: serde_json's default
+  float parser is not correctly rounded, so filtering on the inserted value
+  found nothing. Every crate that parses telemetry JSON now enables
+  `float_roundtrip` (#281).
+- Traces server: a 32-byte trace or span id containing a multi-byte
+  character panicked the request handler; ids are now checked digit by digit
+  and answered with the OTLP 400 (a leading `+` in a byte pair is refused
+  too) (#282).
 
 ## [0.11.9] — 2026-12-05
 

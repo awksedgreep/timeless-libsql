@@ -75,6 +75,18 @@ pub(crate) fn derive_service(
 
 #[cfg(test)]
 mod tests {
+    /// Floats round-trip exactly: serde_json's default parser is not
+    /// correctly rounded, and the attribute filter compares exactly (#281).
+    #[test]
+    fn floats_keep_their_exact_value() {
+        let stored = object(Some(r#"{"x":1.0715660391465826e-75}"#), "attributes").unwrap();
+        let value: Value = serde_json::from_str(&stored).unwrap();
+        assert_eq!(
+            value["x"].as_f64().unwrap().to_bits(),
+            1.0715660391465826e-75_f64.to_bits()
+        );
+    }
+
     use super::*;
 
     #[test]

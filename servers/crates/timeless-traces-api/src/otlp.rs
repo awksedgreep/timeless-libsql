@@ -457,11 +457,17 @@ fn json_id<const N: usize>(value: Option<&Value>, name: &str) -> Result<[u8; N],
     if value.len() != N * 2 {
         return Err(format!("{name} must be a {}-character hex string", N * 2));
     }
+    // Digits are decoded from bytes: a 2-byte chunk can split a multi-byte
+    // character (#282), and from_str_radix would accept a leading `+`.
+    let digit = |byte: u8| {
+        (byte as char)
+            .to_digit(16)
+            .map(|digit| digit as u8)
+            .ok_or_else(|| format!("{name} must be a {}-character hex string", N * 2))
+    };
     let mut out = [0_u8; N];
     for (index, pair) in value.as_bytes().as_chunks::<2>().0.iter().enumerate() {
-        let pair = std::str::from_utf8(pair).unwrap();
-        out[index] = u8::from_str_radix(pair, 16)
-            .map_err(|_| format!("{name} must be a {}-character hex string", N * 2))?;
+        out[index] = (digit(pair[0])? << 4) | digit(pair[1])?;
     }
     Ok(out)
 }
@@ -1208,6 +1214,25 @@ pub(crate) mod proto {
 
 #[cfg(test)]
 mod tests {
+    /// Ids are hex digits, checked byte by byte: a multi-byte character
+    /// or a sign is a 400, not a panic (#282).
+    #[test]
+    fn non_hex_ids_are_errors() {
+        let id = |text: &str| json_id::<16>(Some(&Value::String(text.into())), "traceId");
+        assert_eq!(
+            id("0123456789abcdefABCDEF0123456789").unwrap()[..3],
+            [0x01, 0x23, 0x45]
+        );
+        for bad in [
+            format!("a\u{e9}{}", "0".repeat(29)),
+            format!("+f{}", "0".repeat(30)),
+            format!("0g{}", "0".repeat(30)),
+        ] {
+            assert_eq!(bad.len(), 32);
+            assert!(id(&bad).is_err(), "{bad}");
+        }
+    }
+
     use super::*;
 
     #[test]
