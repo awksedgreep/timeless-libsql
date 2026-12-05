@@ -2424,6 +2424,77 @@ mod schema_tests {
     /// Removed inside a transaction that is rolled back, the series is
     /// back: its row with SQLite's rollback, its registry entry with the
     /// engine's journal, and its data readable as before.
+    /// What `m` holds, as (name, ts, labels), in timestamp order.
+    fn stored_points(db: &Connection) -> Vec<(String, i64, String)> {
+        db.prepare("SELECT name, ts, labels FROM m ORDER BY ts")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// SQLite tells a virtual table only of the savepoints opened after it
+    /// joins a transaction. Rolling back to one opened before (#158) must
+    /// still take the points with it: they were once stored at commit under
+    /// the series id the rollback had freed, so the next new series
+    /// inherited them and the table could not be opened again.
+    #[test]
+    fn rolling_back_to_a_savepoint_older_than_the_table_drops_its_points() {
+        let path = std::env::temp_dir().join(format!(
+            "timeless-savepoints-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let open = || {
+            let db = Connection::open(&path).unwrap();
+            crate::register_telemetry(&db).unwrap();
+            db
+        };
+        let db = open();
+        db.execute_batch("CREATE VIRTUAL TABLE m USING timeless_metrics;")
+            .unwrap();
+        // A multi-row INSERT opens a statement savepoint as the table joins.
+        db.execute_batch(
+            "BEGIN; SAVEPOINT a;
+             INSERT INTO m(name, ts, value, labels)
+               VALUES ('cpu', 100, 1.0, '{\"h\":\"x\"}'), ('cpu', 110, 2.0, '{\"h\":\"x\"}');
+             ROLLBACK TO a; RELEASE a; COMMIT;",
+        )
+        .unwrap();
+        // Nested savepoints, rolled back to the outer one.
+        db.execute_batch(
+            "BEGIN; SAVEPOINT a; SAVEPOINT b;
+             INSERT INTO m(name, ts, value, labels) VALUES ('disk', 120, 3.0, '{}');
+             ROLLBACK TO a; RELEASE a; COMMIT;",
+        )
+        .unwrap();
+        // A released savepoint keeps what it wrote.
+        db.execute_batch(
+            "BEGIN; SAVEPOINT a;
+             INSERT INTO m(name, ts, value, labels)
+               VALUES ('net', 130, 4.0, '{}'), ('net', 140, 5.0, '{}');
+             RELEASE a; COMMIT;",
+        )
+        .unwrap();
+        db.execute_batch(
+            "INSERT INTO m(name, ts, value, labels) VALUES ('mem', 200, 5.0, '{\"h\":\"other\"}');
+             INSERT INTO m(m) VALUES ('flush');",
+        )
+        .unwrap();
+        let expected = vec![
+            ("net".to_string(), 130, "{}".to_string()),
+            ("net".to_string(), 140, "{}".to_string()),
+            ("mem".to_string(), 200, r#"{"h":"other"}"#.to_string()),
+        ];
+        assert_eq!(stored_points(&db), expected);
+        drop(db);
+        assert_eq!(stored_points(&open()), expected, "after reopening");
+    }
+
     #[test]
     fn rollback_restores_a_series_retention_removed() {
         let db = Connection::open_in_memory().unwrap();

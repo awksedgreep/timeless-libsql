@@ -1929,16 +1929,21 @@ impl Engine {
 
     /// Release `id` and every nested frame, merging their undo records
     /// into the parent so an outer rollback still restores its own start.
+    ///
+    /// SQLite tells a virtual table only of the savepoints opened after it
+    /// joins the transaction. An `id` the journal never saw is older than
+    /// the join, so every savepoint frame is nested inside it.
     pub fn txn_release(&self, id: i32) {
         let mut j = self.txn_lock();
-        let Some(pos) = j
-            .frames
-            .iter()
-            .position(|frame| frame.savepoint == Some(id))
-        else {
+        if !self.txn_active.load(Ordering::SeqCst) {
             return;
+        }
+        let pos = match Self::txn_savepoint_position(&j, id) {
+            Some(pos) => pos,
+            None if Self::txn_predates_join(&j, id) => 1,
+            None => return,
         };
-        if pos == 0 {
+        if pos == 0 || pos >= j.frames.len() {
             return;
         }
         let released = j.frames.split_off(pos);
@@ -1956,14 +1961,30 @@ impl Engine {
 
     /// Restore the state captured by `id`, discard nested frames, and
     /// leave `id` active so SQLite may roll back to it again.
+    ///
+    /// An `id` the journal never saw was opened before this table joined
+    /// the transaction (SQLite reports only savepoints opened after the
+    /// join), so everything journaled since the join is undone: the outer
+    /// frame too, which then starts again under a frame for `id`.
     pub fn txn_rollback_to(&self, id: i32) {
         let _transition = self.transition_write();
         let mut j = self.txn_lock();
-        let Some(pos) = j
-            .frames
-            .iter()
-            .position(|frame| frame.savepoint == Some(id))
-        else {
+        if !self.txn_active.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(pos) = Self::txn_savepoint_position(&j, id) else {
+            if !Self::txn_predates_join(&j, id) {
+                return;
+            }
+            while let Some(mut frame) = j.frames.pop() {
+                self.rollback_txn_frame(&mut frame);
+                Self::park_txn_frame(&mut j.spares, frame);
+            }
+            let outer = j.spares.pop().unwrap_or_default();
+            j.frames.push(Self::reset_txn_frame(outer, None));
+            let frame = j.spares.pop().unwrap_or_default();
+            j.frames.push(Self::reset_txn_frame(frame, Some(id)));
+            self.clear_buffers();
             return;
         };
         while j.frames.len() > pos {
@@ -1976,6 +1997,25 @@ impl Engine {
         // What is buffered was written after the savepoint (the host
         // flushes when it opens one), and goes with it.
         self.clear_buffers();
+    }
+
+    /// The frame of savepoint `id`, if the journal saw it open.
+    fn txn_savepoint_position(journal: &TxnJournal, id: i32) -> Option<usize> {
+        journal
+            .frames
+            .iter()
+            .position(|frame| frame.savepoint == Some(id))
+    }
+
+    /// Whether savepoint `id`, which the journal never saw, was opened
+    /// before this table joined the transaction. Savepoint ids are nesting
+    /// levels, so it is older than every savepoint the journal saw open.
+    fn txn_predates_join(journal: &TxnJournal, id: i32) -> bool {
+        journal
+            .frames
+            .iter()
+            .filter_map(|frame| frame.savepoint)
+            .all(|seen| seen > id)
     }
 
     fn park_txn_frame(spares: &mut Vec<TxnFrame>, frame: TxnFrame) {

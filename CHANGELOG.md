@@ -63,6 +63,14 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   even when the raw chunk holding the late sample straddled the cutoff and
   survived. A mark now stays while any surviving raw chunk of its series could
   hold it (#157).
+- `ROLLBACK TO` a savepoint opened before the metrics table joined the
+  transaction was ignored: SQLite reports only savepoints opened after the
+  join. The rolled-back points were then stored at commit under a series id
+  the rollback had freed, so the next new series inherited them and the
+  table could fail to open with "the series catalog does not identify every
+  persisted chunk". A multi-row INSERT inside a savepoint, or nested
+  savepoints rolled back to the outer one, was enough (#158). Tables already
+  affected need their orphaned chunks removed.
 
 ## [0.11.0] — 2026-12-04
 
