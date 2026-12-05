@@ -3038,4 +3038,53 @@ mod or_plan_tests {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }
     }
+
+    /// A span with an empty service carries no `service:` term, so after a
+    /// flush `service = ''`, operation discovery and buckets must not look
+    /// it up through the term index (#265).
+    #[test]
+    fn empty_service_spans_stay_findable_after_flush() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::register_telemetry(&db).unwrap();
+        db.execute_batch("CREATE VIRTUAL TABLE traces USING timeless_traces;")
+            .unwrap();
+        for (i, service, name) in [(1_i64, "", "opA"), (2, "svc", "opB")] {
+            db.execute(
+                "INSERT INTO traces (trace_id, span_id, name, service, kind, status, start_ts, duration_ns) \
+                 VALUES (?1, ?2, ?3, ?4, 'server', 'ok', ?5, 1)",
+                rusqlite::params![format!("{i:032x}"), format!("{i:016x}"), name, service, i * 1000],
+            )
+            .unwrap();
+        }
+        let check = |db: &Connection| {
+            let count = |sql: &str| -> i64 { db.query_row(sql, [], |row| row.get(0)).unwrap() };
+            assert_eq!(count("SELECT count(*) FROM traces WHERE service = ''"), 1);
+            assert_eq!(
+                count("SELECT count(*) FROM traces WHERE service = '' AND name = 'opA'"),
+                1
+            );
+            let ops: String = db
+                .query_row(
+                    "SELECT group_concat(value) FROM timeless_trace_operations('traces', '')",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(ops, "opA");
+            assert_eq!(
+                count(
+                    "SELECT sum(spans) FROM timeless_trace_buckets('traces', '', 0, 10000, 10000)"
+                ),
+                1
+            );
+            assert_eq!(
+                count("SELECT sum(spans) FROM timeless_trace_buckets('traces', NULL, 0, 10000, 10000)"),
+                2
+            );
+        };
+        check(&db);
+        db.execute_batch("INSERT INTO traces(traces) VALUES ('flush');")
+            .unwrap();
+        check(&db);
+    }
 }

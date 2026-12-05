@@ -29,6 +29,12 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   was `-0.0`, or the reverse. Matching treats the two as equal, but the
   block bloom keys on the JSON text and pruned the block. A zero filter now
   probes both spellings, so blocks already written stay correct (#264).
+- Traces: spans with an empty service matched `service = ''` only until
+  they were flushed. After that, the table, `timeless_trace_operations('t',
+  '')` and buckets found nothing, because such spans carry no `service:`
+  term. An empty service is now filtered per row instead of through the term
+  index. `timeless_trace_buckets` with `service_filter = ''` now selects
+  these spans; it used to mean every service, which NULL still does (#265).
 
 ## [0.11.8] — 2026-12-05
 

@@ -4474,7 +4474,9 @@ unsafe impl VTabCursor for TraceBucketsCursor<'_> {
         let (database, table) = split_spec(self.db, &spec);
         let service: Option<String> = match slots[1] {
             None => None,
-            Some(s) => args.get::<Option<String>>(s)?.filter(|v| !v.is_empty()),
+            // NULL means every service; '' selects spans with an empty
+            // service, as `service = ''` does on the table (#265).
+            Some(s) => args.get::<Option<String>>(s)?,
         };
         let (start, stop, step) = (int(2, "start")?, int(3, "stop")?, int(4, "step")?);
 

@@ -828,6 +828,8 @@ scan cannot expose a stale report.
 
 Bucket intervals are `[bucket_ts,bucket_ts+step)`, aligned to `start`.
 Percentiles in `timeless_trace_buckets` are exact nearest-rank durations.
+Its `service_filter` NULL (or omitted) covers every service; `''` selects
+spans whose service is empty, as `service = ''` does on the table.
 
 ## Packed query-result formats
 

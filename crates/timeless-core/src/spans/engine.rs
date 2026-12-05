@@ -2489,7 +2489,10 @@ impl SpanBlockEngine {
                 .collect()),
             None => {
                 let mut terms = Vec::new();
-                if let Some(service) = &q.service {
+                // A span with an empty service carries no `service:` term
+                // (see extract_terms), so an empty service is filtered per
+                // row instead of through the term index (#265).
+                if let Some(service) = q.service.as_ref().filter(|s| !s.is_empty()) {
                     terms.push(format!("service:{service}"));
                 }
                 if let Some(kind) = q.kind {
@@ -2682,6 +2685,9 @@ impl SpanBlockEngine {
         let prefix = operation_prefix(service);
         let (catalog, all_marked, buffered) = {
             let _transition = self.transition_read();
+            // Empty-service spans carry no service or operation terms
+            // (extract_terms): only the scan below can find them (#265).
+            let terms_cover_service = !service.is_empty();
             let service_term = format!("service:{service}");
             let candidates = self
                 .store
@@ -2705,7 +2711,11 @@ impl SpanBlockEngine {
                 .filter(|span| span.service == service)
                 .map(|span| span.name.clone())
                 .collect::<Vec<_>>();
-            (catalog, candidates.len() == marked.len(), buffered)
+            (
+                catalog,
+                terms_cover_service && candidates.len() == marked.len(),
+                buffered,
+            )
         };
         let mut payload_bytes_read = 0;
         let mut decoded_spans = 0;
