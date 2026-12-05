@@ -29,6 +29,9 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
 - Regex classes `\d`, `\w` and `\s` failed to compile ("Unicode-aware Perl
   class not found"), and the server answered a matcher using one with a
   422. They now work (#176).
+- `SELECT ... FROM m WHERE series_id = ? LIMIT n` failed with
+  "xBestIndex malfunction": the series id and the limit were given the same
+  argument slot (#177).
 
 ## [0.11.2] — 2026-12-05
 

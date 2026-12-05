@@ -1547,6 +1547,9 @@ unsafe impl<'vtab> VTab<'vtab> for MetricsTab {
             let mut usage = info.constraint_usage(i);
             usage.set_argv_index(slot);
             usage.set_omit(true);
+            // The LIMIT below takes the next slot; sharing this one was an
+            // xBestIndex malfunction (#177).
+            slot += 1;
             mask |= 8;
         }
         if bounded_safe && limit_c.is_some() {
@@ -2480,6 +2483,44 @@ mod schema_tests {
             )
             .unwrap();
         assert_eq!(latest, 2.0);
+    }
+
+    /// A series-id equality with a LIMIT (and OFFSET) plans and pages
+    /// (#177: the two shared an argv slot, an xBestIndex malfunction).
+    #[test]
+    fn series_id_with_limit_and_offset() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::register_telemetry(&db).unwrap();
+        db.execute_batch(
+            "CREATE VIRTUAL TABLE m USING timeless_metrics;
+             INSERT INTO m(name, ts, value, labels) VALUES
+               ('g', 1, 1, '{}'), ('g', 2, 2, '{}'), ('g', 3, 3, '{}');
+             INSERT INTO m(m) VALUES ('flush');",
+        )
+        .unwrap();
+        let sid: i64 = db
+            .query_row("SELECT series_id FROM m LIMIT 1", [], |row| row.get(0))
+            .unwrap();
+        let read = |sql: &str| -> Vec<i64> {
+            db.prepare(sql)
+                .unwrap()
+                .query_map([sid], |row| row.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        assert_eq!(
+            read("SELECT ts FROM m WHERE series_id = ?1 LIMIT 1"),
+            vec![1]
+        );
+        assert_eq!(
+            read("SELECT ts FROM m WHERE series_id = ?1 LIMIT 2 OFFSET 1"),
+            vec![2, 3]
+        );
+        assert_eq!(
+            read("SELECT ts FROM m WHERE series_id = ?1 AND ts >= 2 LIMIT 1"),
+            vec![2]
+        );
     }
 
     /// A work counter read by key takes the in-memory fast path; it must
