@@ -72,6 +72,11 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
 - `message_contains` missed a zero-padded number longer than 19 digits in an
   optimized (template) block, because its pruning compared such digit runs
   only against values of at most 19 digits (#232).
+- An `ORDER BY` the logs table could not consume with a bounded `LIMIT` (a
+  `LIKE` filter, ordering by another column, no `LIMIT`) collected every
+  matching row in memory before SQLite's sorter saw one: 156 MB peak for a
+  400k-row `LIKE … ORDER BY ts DESC LIMIT 1`. Those rows now stream through a
+  time-ordered merge of blocks in the same canonical order (12 MB) (#235).
 
 ## [0.11.6] — 2026-12-05
 

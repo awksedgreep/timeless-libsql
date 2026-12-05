@@ -345,7 +345,11 @@ execution path; older extensions remain SQL-compatible but materialize scans.
 The additive `timeless_log_query_stats.stream_materialization_counters`
 capability advertises `streamed` and `stream_peak_entries` in that TVF. The
 latter is the maximum decoded-block rows plus buffered snapshot rows retained
-by a stream; ordered materialized queries set `streamed=0` and report zero in
+by a stream. An `ORDER BY` the table cannot answer with a `LIMIT` it
+can bound (a `LIKE`, another sort column, no `LIMIT`) streams too, in
+timestamp order through a merge of time-ordered blocks, so its peak is the
+rows of overlapping blocks rather than the result. Bounded `ORDER BY ts LIMIT`
+plans keep at most `LIMIT + OFFSET` rows, set `streamed=0`, and report zero in
 that stream-only field. Cumulative `query_stream_count`,
 `query_stream_max_entries`, and `query_values_read` are available through
 `timeless_stats` and the logs server stats route. Reports remain connection

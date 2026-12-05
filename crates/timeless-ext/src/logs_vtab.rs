@@ -1776,6 +1776,28 @@ unsafe impl VTabCursor for LogsCursor<'_> {
             };
             // Preserve canonical timestamp ties for all ordered scans,
             // including LIKE/other predicates SQLite must recheck itself.
+            // Without a LIMIT to bound them, ordered rows stream through the
+            // engine's time-ordered merge instead of being collected first;
+            // SQLite's sorter (stable) keeps their order on ties (#235).
+            let unbounded_order = match bounded {
+                None if ordered => Some(LogQueryOrder::Asc),
+                Some((order, None)) => Some(order),
+                _ => None,
+            };
+            if let Some(order) = unbounded_order {
+                self.stream = Some(
+                    self.shared
+                        .engine
+                        .query_ordered_stream_after_snapshot(
+                            &query,
+                            order,
+                            max_work_entries,
+                            move || drop(read),
+                        )
+                        .map_err(module_err)?,
+                );
+                return self.advance_stream();
+            }
             if bounded.is_none() && !ordered {
                 self.stream = Some(
                     self.shared

@@ -3325,3 +3325,67 @@ fn message_search_finds_long_zero_padded_numbers_in_template_blocks() {
         assert_eq!(rows[0].message, "txn x0000000000000000000042y committed");
     }
 }
+
+/// The ordered stream returns exactly the materialized ordered rows, ties
+/// and buffered rows included, while holding only overlapping blocks (#235).
+#[test]
+fn ordered_stream_matches_the_materialized_order_with_bounded_memory() {
+    let engine = BlockEngine::new(Box::new(MemBlockStore::new()), config(&[])).unwrap();
+    let entry = |ts: i64, message: String| LogEntry {
+        ts,
+        level: 1,
+        severity: Some("info".into()),
+        message,
+        metadata: vec![("host".into(), "a".into())],
+        metadata_json: Some("{\"host\":\"a\"}".into()),
+    };
+    // Twenty time-ordered flushes of 100 rows, each sharing timestamps
+    // with its neighbours, plus overlapping late rows and a buffer.
+    for flush in 0..20i64 {
+        for i in 0..100i64 {
+            let ts = flush * 90 + i;
+            engine
+                .push(entry(ts, format!("row {} {}", (i * 7919) % 100, flush)))
+                .unwrap();
+        }
+        engine.flush().unwrap();
+    }
+    for i in 0..50i64 {
+        engine.push(entry(i * 30, format!("late {i}"))).unwrap();
+    }
+    engine.flush().unwrap();
+    for i in 0..30i64 {
+        engine.push(entry(i * 60, format!("buffered {i}"))).unwrap();
+    }
+    for (order, needle) in [
+        (LogQueryOrder::Asc, None),
+        (LogQueryOrder::Desc, None),
+        (LogQueryOrder::Asc, Some("row 1")),
+    ] {
+        let q = LogQuery {
+            message_contains: needle.map(str::to_owned),
+            ..full_range_query()
+        };
+        let (want, _) = engine
+            .query_ordered_with_work_limit_report_after_snapshot(&q, order, None, None, || {})
+            .unwrap();
+        let mut stream = engine
+            .query_ordered_stream_after_snapshot(&q, order, None, || {})
+            .unwrap();
+        let mut got = Vec::new();
+        while let Some(row) = engine.query_stream_next(&mut stream).unwrap() {
+            got.push(row);
+        }
+        let report = engine.finish_query_stream(&mut stream).unwrap();
+        assert_eq!(got.len(), want.len(), "{order:?} {needle:?}");
+        assert!(got == want, "{order:?} {needle:?}: order differs");
+        if needle.is_none() {
+            assert!(
+                (report.stream_peak_entries as usize) < want.len() / 2,
+                "{order:?}: peak {} of {}",
+                report.stream_peak_entries,
+                want.len()
+            );
+        }
+    }
+}

@@ -426,7 +426,13 @@ struct LogQuerySnapshot {
 /// a time; callers finish the stream when exhausted, cancelled, or dropped.
 pub struct LogQueryStream {
     query: LogQuery,
-    blocks: std::vec::IntoIter<LogQueryBlockSnapshot>,
+    blocks: std::iter::Peekable<std::vec::IntoIter<LogQueryBlockSnapshot>>,
+    /// Set for an ordered stream: blocks open in time order and their rows
+    /// merge through `merge` (best row on top), which holds only the rows of
+    /// blocks overlapping what is still to be returned, instead of every
+    /// matching row (#235).
+    order: Option<LogQueryOrder>,
+    merge: BinaryHeap<std::cmp::Reverse<BoundedEntry>>,
     buffered: std::vec::IntoIter<LogEntry>,
     decoded: std::vec::IntoIter<LogEntry>,
     projection: LogProjection,
@@ -2686,7 +2692,9 @@ impl BlockEngine {
         let buffered_work = snapshot.buffered_entries_considered as u64;
         Ok(LogQueryStream {
             query: q.clone(),
-            blocks: snapshot.blocks.into_iter(),
+            blocks: snapshot.blocks.into_iter().peekable(),
+            order: None,
+            merge: BinaryHeap::new(),
             buffered: snapshot.buffered.into_iter(),
             decoded: Vec::new().into_iter(),
             projection,
@@ -2714,6 +2722,58 @@ impl BlockEngine {
         })
     }
 
+    /// A stream returning the rows `query_ordered_*` would, in the same
+    /// order (timestamp, then the canonical row order), without holding
+    /// them all: blocks open in time order and merge through a heap, so
+    /// memory follows the blocks whose time ranges overlap rather than the
+    /// result (#235).
+    pub fn query_ordered_stream_after_snapshot<F>(
+        &self,
+        q: &LogQuery,
+        order: LogQueryOrder,
+        max_work_entries: Option<usize>,
+        after_snapshot: F,
+    ) -> Result<LogQueryStream, String>
+    where
+        F: FnOnce(),
+    {
+        // Canonical ties compare whole rows, so decode whole rows.
+        let mut stream = self.query_stream_after_snapshot(
+            q,
+            LogProjection::ALL,
+            max_work_entries,
+            after_snapshot,
+        )?;
+        let mut blocks: Vec<_> =
+            std::mem::replace(&mut stream.blocks, Vec::new().into_iter().peekable()).collect();
+        match order {
+            LogQueryOrder::Asc => blocks.sort_by_key(|block| (block.meta.ts_min, block.sequence)),
+            LogQueryOrder::Desc => blocks.sort_by(|a, b| {
+                b.meta
+                    .ts_max
+                    .cmp(&a.meta.ts_max)
+                    .then_with(|| a.sequence.cmp(&b.sequence))
+            }),
+        }
+        stream.blocks = blocks.into_iter().peekable();
+        // Buffered rows follow every block's rows among exact ties, as in
+        // the materialized order.
+        for (row, entry) in
+            std::mem::replace(&mut stream.buffered, Vec::new().into_iter()).enumerate()
+        {
+            stream.merge.push(std::cmp::Reverse(BoundedEntry {
+                entry,
+                sequence: QuerySequence {
+                    source: usize::MAX,
+                    row,
+                },
+                order,
+            }));
+        }
+        stream.order = Some(order);
+        Ok(stream)
+    }
+
     pub fn query_stream_next(
         &self,
         stream: &mut LogQueryStream,
@@ -2723,91 +2783,51 @@ impl BlockEngine {
         if stream.report.returned_entries.is_multiple_of(256) {
             self.store.check_cancelled()?;
         }
+        if let Some(order) = stream.order {
+            // Open every block that could hold a row ahead of (or tied
+            // with) the best one held, then return the best.
+            loop {
+                let open = match (stream.blocks.peek(), stream.merge.peek()) {
+                    (None, _) => false,
+                    (Some(_), None) => true,
+                    (Some(block), Some(std::cmp::Reverse(best))) => match order {
+                        LogQueryOrder::Asc => block.meta.ts_min <= best.entry.ts,
+                        LogQueryOrder::Desc => block.meta.ts_max >= best.entry.ts,
+                    },
+                };
+                if !open {
+                    break;
+                }
+                let block = stream.blocks.next().expect("peeked block");
+                let source = block.sequence;
+                let entries = self.stream_block_entries(stream, block)?;
+                for (row, entry) in entries.into_iter().enumerate() {
+                    stream.merge.push(std::cmp::Reverse(BoundedEntry {
+                        entry,
+                        sequence: QuerySequence { source, row },
+                        order,
+                    }));
+                }
+                stream.report.stream_peak_entries = stream
+                    .report
+                    .stream_peak_entries
+                    .max(stream.merge.len() as u64);
+            }
+            if let Some(std::cmp::Reverse(best)) = stream.merge.pop() {
+                stream.report.returned_entries += 1;
+                return Ok(Some(best.entry));
+            }
+            self.finish_query_stream(stream)?;
+            return Ok(None);
+        }
         loop {
             if let Some(entry) = stream.decoded.next() {
                 stream.report.returned_entries += 1;
                 return Ok(Some(entry));
             }
             if let Some(block) = stream.blocks.next() {
-                self.store.check_cancelled()?;
-                let started = Instant::now();
-                let bytes = match (block.payload, block.location) {
-                    (Some(bytes), None) => bytes,
-                    (None, Some(location)) => {
-                        let bytes = self.store.read_block(&location)?;
-                        stream.report.payload_bytes_read += bytes.len() as u64;
-                        bytes
-                    }
-                    _ => return Err("invalid log query block snapshot".into()),
-                };
-                stream.report.processed_blocks += 1;
-                let needle = stream
-                    .query
-                    .message_contains
-                    .as_deref()
-                    .filter(|needle| !needle.is_empty());
-                let (entries, decoded, values_per_row) = if let Some(needle) = needle {
-                    if matches!(block_message_feasible(&bytes, needle), Ok(false)) {
-                        stream.clp_pruned_blocks += 1;
-                        let elapsed = elapsed_ns(started);
-                        stream.report.query_materialize_ns += elapsed;
-                        stream.report.query_total_ns += elapsed;
-                        continue;
-                    }
-                    let filtered = decode_block_filtered(&bytes, needle)?;
-                    stream.clp_skipped_rows +=
-                        (filtered.total_rows as u64).saturating_sub(filtered.candidate_rows);
-                    (
-                        filtered
-                            .rows
-                            .into_iter()
-                            .map(|(_, row)| row)
-                            .collect::<Vec<_>>(),
-                        filtered.candidate_rows,
-                        3,
-                    )
-                } else {
-                    Self::enforce_query_work_limit(
-                        stream
-                            .report
-                            .processed_entries
-                            .saturating_add(block.meta.entry_count as u64)
-                            as usize,
-                        stream.max_work_entries,
-                    )?;
-                    let entries = decode_block_projected(&bytes, stream.projection)?;
-                    let count = entries.len() as u64;
-                    let values = 1
-                        + u64::from(stream.projection.message)
-                        + u64::from(
-                            stream.projection.metadata
-                                || stream.projection.metadata_pairs
-                                || (stream.projection.severity && is_rich_codec(block.meta.codec)),
-                        );
-                    (entries, count, values)
-                };
-                stream.report.decoded_entries += decoded;
-                stream.report.stream_peak_entries = stream
-                    .report
-                    .stream_peak_entries
-                    .max(entries.len() as u64 + stream.buffered.len() as u64);
-                stream.report.processed_entries += decoded;
-                stream.report.values_read += decoded.saturating_mul(values_per_row);
-                stream.report.timestamps_read += decoded;
-                Self::enforce_query_work_limit(
-                    stream.report.processed_entries as usize,
-                    stream.max_work_entries,
-                )?;
-                let entries: Vec<_> = entries
-                    .into_iter()
-                    .filter(|entry| entry_matches(entry, &stream.query))
-                    .collect();
-                stream.report.matched_entries += entries.len() as u64;
+                let entries = self.stream_block_entries(stream, block)?;
                 stream.decoded = entries.into_iter();
-                let elapsed = elapsed_ns(started);
-                stream.report.query_materialize_ns += elapsed;
-                stream.report.query_total_ns += elapsed;
-                self.store.check_cancelled()?;
                 continue;
             }
             if let Some(entry) = stream.buffered.next() {
@@ -2817,6 +2837,94 @@ impl BlockEngine {
             self.finish_query_stream(stream)?;
             return Ok(None);
         }
+    }
+
+    /// Read and decode one snapshot block of a stream, returning its rows
+    /// that match the query (none when the block is pruned), and account
+    /// for the work in the stream's report.
+    fn stream_block_entries(
+        &self,
+        stream: &mut LogQueryStream,
+        block: LogQueryBlockSnapshot,
+    ) -> Result<Vec<LogEntry>, String> {
+        self.store.check_cancelled()?;
+        let started = Instant::now();
+        let bytes = match (block.payload, block.location) {
+            (Some(bytes), None) => bytes,
+            (None, Some(location)) => {
+                let bytes = self.store.read_block(&location)?;
+                stream.report.payload_bytes_read += bytes.len() as u64;
+                bytes
+            }
+            _ => return Err("invalid log query block snapshot".into()),
+        };
+        stream.report.processed_blocks += 1;
+        let needle = stream
+            .query
+            .message_contains
+            .as_deref()
+            .filter(|needle| !needle.is_empty());
+        let (entries, decoded, values_per_row) = if let Some(needle) = needle {
+            if matches!(block_message_feasible(&bytes, needle), Ok(false)) {
+                stream.clp_pruned_blocks += 1;
+                let elapsed = elapsed_ns(started);
+                stream.report.query_materialize_ns += elapsed;
+                stream.report.query_total_ns += elapsed;
+                return Ok(Vec::new());
+            }
+            let filtered = decode_block_filtered(&bytes, needle)?;
+            stream.clp_skipped_rows +=
+                (filtered.total_rows as u64).saturating_sub(filtered.candidate_rows);
+            (
+                filtered
+                    .rows
+                    .into_iter()
+                    .map(|(_, row)| row)
+                    .collect::<Vec<_>>(),
+                filtered.candidate_rows,
+                3,
+            )
+        } else {
+            Self::enforce_query_work_limit(
+                stream
+                    .report
+                    .processed_entries
+                    .saturating_add(block.meta.entry_count as u64) as usize,
+                stream.max_work_entries,
+            )?;
+            let entries = decode_block_projected(&bytes, stream.projection)?;
+            let count = entries.len() as u64;
+            let values = 1
+                + u64::from(stream.projection.message)
+                + u64::from(
+                    stream.projection.metadata
+                        || stream.projection.metadata_pairs
+                        || (stream.projection.severity && is_rich_codec(block.meta.codec)),
+                );
+            (entries, count, values)
+        };
+        stream.report.decoded_entries += decoded;
+        stream.report.stream_peak_entries = stream
+            .report
+            .stream_peak_entries
+            .max(entries.len() as u64 + stream.buffered.len() as u64);
+        stream.report.processed_entries += decoded;
+        stream.report.values_read += decoded.saturating_mul(values_per_row);
+        stream.report.timestamps_read += decoded;
+        Self::enforce_query_work_limit(
+            stream.report.processed_entries as usize,
+            stream.max_work_entries,
+        )?;
+        let entries: Vec<_> = entries
+            .into_iter()
+            .filter(|entry| entry_matches(entry, &stream.query))
+            .collect();
+        stream.report.matched_entries += entries.len() as u64;
+        let elapsed = elapsed_ns(started);
+        stream.report.query_materialize_ns += elapsed;
+        stream.report.query_total_ns += elapsed;
+        self.store.check_cancelled()?;
+        Ok(entries)
     }
 
     pub fn finish_query_stream(
