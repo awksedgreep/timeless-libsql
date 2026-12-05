@@ -733,7 +733,7 @@ advertised in `timeless_capabilities().query_surfaces`.
 | `timeless_log_query_stats` | eighteen INTEGER report columns | `tbl` R. Reports the last scan of `tbl` on the same connection; reading consumes the report. A scan stopped early (by `LIMIT`, or by an error elsewhere in its statement, such as a failing expression over its rows) reports the work it did; a scan that itself fails, and any later `timeless_log_count`, `timeless_log_values`, or `timeless_log_buckets` call on the table, leaves no report. |
 | `timeless_trace_services` | `value` | `tbl` R. |
 | `timeless_trace_operations` | `value` | `tbl` R, `service` O. |
-| `timeless_trace_buckets` | `bucket_ts, service, spans, errors, dur_sum, dur_min, dur_max, dur_p50, dur_p95, dur_p99` | `tbl` R, `service_filter` O, `start` R, `stop` R, `step` R. |
+| `timeless_trace_buckets` | `bucket_ts, service, spans, errors, dur_sum, dur_min, dur_max, dur_p50, dur_p95, dur_p99` | `tbl` R, `service_filter` O, `start` R, `stop` R, `step` R, `max_work_entries` O. |
 
 ### Public storage accounting
 
@@ -847,7 +847,13 @@ retained distinct strings.
 scan cannot expose a stale report.
 
 Bucket intervals are `[bucket_ts,bucket_ts+step)`, aligned to `start`.
-Percentiles in `timeless_trace_buckets` are exact nearest-rank durations.
+Percentiles in `timeless_trace_buckets` are exact nearest-rank durations. They
+hold every matching span's duration until the query ends, so memory follows
+the matching spans; `max_work_entries` refuses, before any block is decoded, a
+query whose candidate blocks and buffered spans hold more spans than that. At
+most 1,000,000 `(bucket_ts, service)` groups are returned: a sparse range is
+fine however many buckets its grid has, and a query that would produce more
+groups fails. `start > stop` returns no rows.
 Its `service_filter` NULL (or omitted) covers every service; `''` selects
 spans whose service is empty, as `service = ''` does on the table.
 

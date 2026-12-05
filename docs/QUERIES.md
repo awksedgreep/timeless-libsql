@@ -123,8 +123,8 @@ SELECT n FROM timeless_log_count(
 SELECT value FROM timeless_log_values(
   'logs', 'host', '{"level":"error"}', NULL,
   :t0, :t1, 1000, :max_work_entries);
-SELECT bucket_ts, service, n, dur_p50, dur_p95, dur_p99
-  FROM timeless_trace_buckets('traces', NULL, :t0, :t1, 60000000000);
+SELECT bucket_ts, service, spans, dur_p50, dur_p95, dur_p99
+  FROM timeless_trace_buckets('traces', NULL, :t0, :t1, 60000000000, :max_work_entries);
 
 -- trace discovery from block metadata, including the live 8,192-span buffer
 SELECT value FROM timeless_trace_services('traces');

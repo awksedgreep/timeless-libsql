@@ -71,6 +71,11 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   on read, because every zstd column inflated to the 64 MiB text cap before
   fixed-width lengths were checked. Fixed-width columns now inflate only up
   to `n × width`, and parent ids up to `n × 9` (#280).
+- `timeless_trace_buckets` takes an optional `max_work_entries`, checked
+  before any block is decoded: exact percentiles hold every matching span's
+  duration (1M spans at step 1 peaked at 446 MB). Its undocumented
+  1,000,000-bucket grid cap, which refused sparse ranges, is now a documented
+  cap of 1,000,000 output groups (#279).
 
 ## [0.11.9] — 2026-12-05
 

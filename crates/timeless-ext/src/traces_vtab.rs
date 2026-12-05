@@ -3126,6 +3126,48 @@ mod schema_spike_tests {
 mod or_plan_tests {
     use super::*;
 
+    /// Trace buckets: a sparse range of any length, a work limit checked
+    /// before decoding, and no rows for start > stop (#279).
+    #[test]
+    fn trace_buckets_take_a_work_limit_not_a_grid_cap() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::register_telemetry(&db).unwrap();
+        db.execute_batch(
+            "CREATE VIRTUAL TABLE traces USING timeless_traces;
+             WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 99)
+             INSERT INTO traces(trace_id, span_id, name, service, start_ts, duration_ns)
+               SELECT printf('%032x', i), printf('%016x', i), 'op', 'svc', i * 1000000000, 1 FROM n;
+             INSERT INTO traces(traces) VALUES ('flush');
+             INSERT INTO traces(trace_id, span_id, name, service, start_ts, duration_ns)
+               VALUES (printf('%032x', 999), printf('%016x', 999), 'op', 'svc', 5, 1);",
+        )
+        .unwrap();
+        let spans = |args: &str| {
+            db.query_row(
+                &format!(
+                    "SELECT count(*), sum(spans) FROM timeless_trace_buckets('traces', {args})"
+                ),
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?)),
+            )
+        };
+        // 28,333,334 grid buckets, two of them occupied.
+        assert_eq!(
+            spans("NULL, 0, 1700000000000000000, 60000000000").unwrap(),
+            (2, Some(101))
+        );
+        assert_eq!(
+            spans("NULL, 0, 1700000000000000000, 60000000000, 101").unwrap(),
+            (2, Some(101))
+        );
+        let error = spans("NULL, 0, 1700000000000000000, 60000000000, 100")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("max_work_entries=100"), "{error}");
+        assert!(spans("NULL, 0, 10, 1, 0").is_err());
+        assert_eq!(spans("NULL, 10, 0, 1").unwrap(), (0, None));
+    }
+
     /// A JSON array of attribute filters intersects them; a second
     /// equality is refused rather than folded to false by SQLite (#276).
     #[test]

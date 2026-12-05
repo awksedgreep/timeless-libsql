@@ -948,7 +948,7 @@ fn trace_bucket_percentile_finalization_observes_cancellation_after_buffer_scan(
     assert_eq!(engine.stats(), (0, 0, 4096));
 
     let error = engine
-        .bucket_stats_after_snapshot(&full_range_query(), i64::MAX, || {
+        .bucket_stats_after_snapshot(&full_range_query(), i64::MAX, None, || {
             cancelled.store(true, Ordering::SeqCst);
         })
         .unwrap_err();

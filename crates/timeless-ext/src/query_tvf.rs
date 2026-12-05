@@ -4393,9 +4393,17 @@ unsafe impl VTabCursor for LogBucketsCursor<'_> {
     }
 }
 
-/// timeless_trace_buckets('traces', service_filter, start, stop, step)
-/// → (bucket_ts, service, spans, errors, dur_sum, dur_min, dur_max).
-const TRACE_BUCKETS_ARGS: &[&str] = &["tbl", "service_filter", "start", "stop", "step"];
+/// timeless_trace_buckets('traces', service_filter, start, stop, step
+/// [, max_work_entries]) → (bucket_ts, service, spans, errors, dur_sum,
+/// dur_min, dur_max, dur_p50, dur_p95, dur_p99).
+const TRACE_BUCKETS_ARGS: &[&str] = &[
+    "tbl",
+    "service_filter",
+    "start",
+    "stop",
+    "step",
+    "max_work_entries",
+];
 const TRACE_BUCKETS_REQUIRED: c_int = 0b1_1101; // all but service_filter
 const TRACE_BUCKETS_FIRST_ARG: c_int = 10; // F7 added the three dur_pNN columns
 
@@ -4425,7 +4433,7 @@ unsafe impl<'vtab> VTab<'vtab> for TraceBucketsTab {
                             errors INTEGER, dur_sum INTEGER, dur_min INTEGER, dur_max INTEGER, \
                             dur_p50 INTEGER, dur_p95 INTEGER, dur_p99 INTEGER, \
                             tbl HIDDEN, service_filter HIDDEN, start HIDDEN, stop HIDDEN, \
-                            step HIDDEN)",
+                            step HIDDEN, max_work_entries HIDDEN)",
             ),
             TraceBucketsTab {
                 base: ffi::sqlite3_vtab::default(),
@@ -4480,6 +4488,7 @@ unsafe impl VTabCursor for TraceBucketsCursor<'_> {
             Some(s) => args.get::<Option<String>>(s)?,
         };
         let (start, stop, step) = (int(2, "start")?, int(3, "stop")?, int(4, "step")?);
+        let max_work_entries = optional_positive_usize(M, "max_work_entries", slots[5], args)?;
 
         let _bind = DbGuard::bind(self.db);
         require_traces_table(M, &database, &table)?;
@@ -4497,7 +4506,7 @@ unsafe impl VTabCursor for TraceBucketsCursor<'_> {
         };
         self.rows = shared
             .engine
-            .bucket_stats_after_snapshot(&q, step, move || drop(read))
+            .bucket_stats_after_snapshot(&q, step, max_work_entries, move || drop(read))
             .map_err(module_err)?;
         self.pos = 0;
         Ok(())

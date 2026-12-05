@@ -230,7 +230,22 @@ pub struct SpanQueryStream {
     finished: bool,
 }
 
+/// The most (bucket, service) groups `bucket_stats` returns (#279).
+pub const MAX_TRACE_BUCKET_GROUPS: usize = 1_000_000;
+
 impl SpanQueryStream {
+    /// Spans the stream has still to examine: its pending blocks' entries
+    /// and its buffered spans.
+    pub fn pending_work(&self) -> usize {
+        let blocks = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
+        blocks
+            .iter()
+            .map(|block| block.meta.entry_count as usize)
+            .sum::<usize>()
+            + self.buffered.len()
+            + self.merge.len()
+    }
+
     /// The most rows an ordered stream's merge has held at once.
     pub fn merge_peak(&self) -> usize {
         self.merge_peak
@@ -2974,17 +2989,25 @@ impl SpanBlockEngine {
         filter: &SpanQuery,
         step: i64,
     ) -> Result<Vec<TraceBucketStat>, String> {
-        self.bucket_stats_after_snapshot(filter, step, || {})
+        self.bucket_stats_after_snapshot(filter, step, None, || {})
     }
 
     /// Streaming bucket kernel with the same ownership callback as row
     /// queries. It retains only duration vectors required for exact
     /// percentiles, never the rich span rowset, and lets SQLite release its
     /// writer gate before decode/sort CPU begins.
+    /// Per (bucket, service) span statistics over `[ts_min, ts_max]`.
+    ///
+    /// Exact percentiles hold every matching span's duration until the end,
+    /// so memory follows the matching spans: `max_work_entries` refuses a
+    /// query whose candidate blocks and buffered spans exceed it before any
+    /// block is decoded (#279). At most [`MAX_TRACE_BUCKET_GROUPS`] groups
+    /// are returned; a sparse range of any length is fine.
     pub fn bucket_stats_after_snapshot<F>(
         &self,
         filter: &SpanQuery,
         step: i64,
+        max_work_entries: Option<usize>,
         after_snapshot: F,
     ) -> Result<Vec<TraceBucketStat>, String>
     where
@@ -2993,15 +3016,10 @@ impl SpanBlockEngine {
         if step <= 0 {
             return Err(format!("step must be positive, got {step}"));
         }
-        let (start, stop) = (filter.ts_min, filter.ts_max);
-        if stop >= start {
-            let buckets = ((stop as i128 - start as i128) / step as i128) + 1;
-            if buckets > 1_000_000 {
-                return Err(format!(
-                    "grid of {buckets} buckets exceeds the 1000000 bucket cap"
-                ));
-            }
+        if max_work_entries == Some(0) {
+            return Err("max_work_entries must be positive".into());
         }
+        let start = filter.ts_min;
         let projection = SpanColumnMask::SERVICE
             .union(SpanColumnMask::STATUS)
             .union(SpanColumnMask::START_TS)
@@ -3013,6 +3031,15 @@ impl SpanBlockEngine {
             projection,
             after_snapshot,
         )?;
+        if let Some(limit) = max_work_entries {
+            let work = stream.pending_work();
+            if work > limit {
+                self.finish_query_stream(&mut stream);
+                return Err(format!(
+                    "trace bucket query exceeded max_work_entries={limit} ({work} spans to examine)"
+                ));
+            }
+        }
         // Exact percentiles require duration vectors, but not the rich span
         // rows that previously dominated memory.
         let mut stats: std::collections::BTreeMap<(i64, String), (TraceBucketStat, Vec<i64>)> =
@@ -3028,7 +3055,15 @@ impl SpanBlockEngine {
             };
             let k = (s.start_ts as i128 - start as i128) / step as i128;
             let bucket_ts = (start as i128 + k * step as i128) as i64;
-            let entry = stats.entry((bucket_ts, s.service.clone())).or_insert((
+            let key = (bucket_ts, s.service.clone());
+            if stats.len() >= MAX_TRACE_BUCKET_GROUPS && !stats.contains_key(&key) {
+                self.finish_query_stream(&mut stream);
+                return Err(format!(
+                    "trace buckets exceed {MAX_TRACE_BUCKET_GROUPS} (bucket, service) groups; \
+                     use a larger step or a service filter"
+                ));
+            }
+            let entry = stats.entry(key).or_insert((
                 TraceBucketStat {
                     bucket_ts,
                     service: s.service.clone(),
