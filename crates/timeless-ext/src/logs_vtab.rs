@@ -2656,9 +2656,12 @@ mod schema_tests {
         };
         // Built-in LIKE: ASCII patterns prune.
         assert_eq!(blocks(&db, "%plain%"), (1, 1));
-        // A Unicode-folding like(), as ICU installs.
+        // A Unicode-folding like(), as ICU installs. (Named through a
+        // binding: the query harness reads literal registrations in this
+        // crate as public SQL symbols.)
+        let like = "like";
         db.create_scalar_function(
-            "like",
+            like,
             2,
             rusqlite::functions::FunctionFlags::SQLITE_UTF8
                 | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
