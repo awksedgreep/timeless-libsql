@@ -53,12 +53,12 @@ fn naive_op(win: &[(i64, f64)], window: i64, op: WindowOp) -> Option<f64> {
             if s.is_empty() {
                 return None;
             }
-            let rank = ((q / 100.0) * s.len() as f64).ceil() as usize;
+            let rank = ((q * s.len() as f64) / 100.0).ceil() as usize;
             Some(s[rank.clamp(1, s.len()) - 1])
         }
         WindowOp::TrimmedMean(q) => {
             let s = sorted_nanless(win);
-            let k = ((s.len() as f64) * (q / 100.0)).floor() as usize;
+            let k = ((s.len() as f64 * q) / 100.0).floor() as usize;
             if s.is_empty() || 2 * k >= s.len() {
                 return None;
             }
@@ -309,4 +309,43 @@ fn trace_duration_percentiles_match_naive() {
             assert_eq!(b.dur_p99, rank(99.0), "p99 @ {} {}", b.bucket_ts, b.service);
         }
     }
+}
+
+/// Nearest-rank percentiles and trimmed means use the exact integer rank:
+/// computing (q / 100)·n in floating point put some ranks one past or short
+/// of an integer — p7 of 1..100 answered 8 (#174).
+#[test]
+fn window_percentile_ranks_are_exact() {
+    let dir = temp_dir("exact_ranks");
+    let e = Engine::in_memory(&dir, 1_000, 1, 8, usize::MAX, false).unwrap();
+    for n in 1_i64..=200 {
+        let sid = e
+            .resolve_cached("v", &HashMap::from([("n".to_string(), n.to_string())]))
+            .unwrap();
+        for i in 1..=n {
+            e.write_point(sid, i, i as f64);
+        }
+        e.flush_all().unwrap();
+        for q in 1_i64..=100 {
+            let rank = ((q * n + 99) / 100).clamp(1, n);
+            let got = e
+                .query_window_op_by_id(sid, n, n, 1, n, WindowOp::Percentile(q as f64))
+                .unwrap();
+            assert_eq!(got, vec![(n, rank as f64)], "p{q} of 1..{n}");
+            if q < 50 {
+                let k = q * n / 100;
+                let got = e
+                    .query_window_op_by_id(sid, n, n, 1, n, WindowOp::TrimmedMean(q as f64))
+                    .unwrap();
+                if 2 * k < n {
+                    let kept: Vec<f64> = ((k + 1)..=(n - k)).map(|v| v as f64).collect();
+                    let mean = kept.iter().sum::<f64>() / kept.len() as f64;
+                    assert_eq!(got, vec![(n, mean)], "tavg:{q} of 1..{n}");
+                } else {
+                    assert!(got.is_empty(), "tavg:{q} of 1..{n}: {got:?}");
+                }
+            }
+        }
+    }
+    e.shutdown().unwrap();
 }

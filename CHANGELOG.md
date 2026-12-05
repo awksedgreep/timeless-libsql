@@ -14,6 +14,14 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
 
 ## [Unreleased]
 
+### Fixed
+
+- Window `pNN` percentiles and `tavg:N` trimmed means computed their rank
+  as `(q / 100) · n` in floating point, which landed one past or short of
+  an exact integer for some pairs: `p7` of 1..100 answered 8 and `tavg:29`
+  over 100 values trimmed 28 a side. The rank is now `q · n / 100` and
+  exact for every integer `q` (#174).
+
 ## [0.11.2] — 2026-12-05
 
 ### Fixed

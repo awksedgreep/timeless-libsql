@@ -5039,13 +5039,15 @@ impl Engine {
                     return None;
                 }
                 let n = sorted.len();
-                let rank = ((q / 100.0) * n as f64).ceil() as usize;
+                // q·n first: (q / 100)·n rounds some exact ranks past an integer
+                // (p7 of 100 values gave rank 8, #174).
+                let rank = ((q * n as f64) / 100.0).ceil() as usize;
                 Some(sorted[rank.clamp(1, n) - 1])
             }
             WindowOp::TrimmedMean(q) => {
                 let sorted = Self::sorted_finite_or_nanless(win);
                 let n = sorted.len();
-                let k = ((n as f64) * (q / 100.0)).floor() as usize;
+                let k = ((n as f64 * q) / 100.0).floor() as usize;
                 if n == 0 || 2 * k >= n {
                     return None;
                 }
