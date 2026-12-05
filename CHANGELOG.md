@@ -37,6 +37,11 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   aborted the logs server. A name from data deeper than 64 levels now stays
   one flat field, and a deeper path written in the query is refused
   (#209).
+- A LogsQL filter nested thousands of levels deep (`((((…))))`, repeated
+  `NOT`, or `field:(` groups), about 10 KB of query, overflowed the stack
+  and aborted the logs server. Filters may now nest 128 levels, and a
+  deeper one is refused with a 400, in queries, `| filter`, live tail and
+  `global_filter` (#210).
 
 ## [0.11.4] — 2026-12-05
 

@@ -8952,14 +8952,41 @@ enum LogicalExpression {
     Not(Box<LogicalExpression>),
 }
 
+/// The most nested `(`, `NOT` and `field:(` levels a filter may have.
+/// Parsing, compiling, evaluating and dropping a filter each recurse once
+/// per level, and 5,000 nested parentheses (10 KB of query) overflowed a
+/// request thread's stack and aborted the server (#210).
+const MAX_FILTER_NESTING: usize = 128;
+
 struct LogicalParser {
     tokens: Vec<LogicalToken>,
     index: usize,
+    depth: usize,
 }
 
 impl LogicalParser {
     fn new(tokens: Vec<LogicalToken>) -> Self {
-        Self { tokens, index: 0 }
+        Self {
+            tokens,
+            index: 0,
+            depth: 0,
+        }
+    }
+
+    /// Parse one nested level with `parse`, refusing past MAX_FILTER_NESTING.
+    fn nested<T>(
+        &mut self,
+        parse: impl FnOnce(&mut Self) -> Result<T, LogsqlError>,
+    ) -> Result<T, LogsqlError> {
+        if self.depth >= MAX_FILTER_NESTING {
+            return Err(LogsqlError::malformed(format!(
+                "LogsQL filter nesting exceeds {MAX_FILTER_NESTING}"
+            )));
+        }
+        self.depth += 1;
+        let result = parse(self);
+        self.depth -= 1;
+        result
     }
 
     fn parse(mut self) -> Result<LogicalExpression, LogsqlError> {
@@ -8998,7 +9025,8 @@ impl LogicalParser {
 
     fn parse_unary(&mut self) -> Result<LogicalExpression, LogsqlError> {
         if self.consume(&LogicalToken::Not) {
-            return Ok(LogicalExpression::Not(Box::new(self.parse_unary()?)));
+            let operand = self.nested(Self::parse_unary)?;
+            return Ok(LogicalExpression::Not(Box::new(operand)));
         }
         match self.tokens.get(self.index).cloned() {
             Some(LogicalToken::Atom(atom)) => {
@@ -9007,14 +9035,14 @@ impl LogicalParser {
             }
             Some(LogicalToken::LeftParen) => {
                 self.index += 1;
-                let expression = self.parse_or()?;
+                let expression = self.nested(Self::parse_or)?;
                 self.expect(LogicalToken::RightParen)?;
                 Ok(expression)
             }
             Some(LogicalToken::FieldGroup(field)) => {
                 self.index += 1;
                 self.expect(LogicalToken::LeftParen)?;
-                let expression = self.parse_or()?;
+                let expression = self.nested(Self::parse_or)?;
                 self.expect(LogicalToken::RightParen)?;
                 Ok(LogicalExpression::Field(field, Box::new(expression)))
             }
@@ -11657,6 +11685,41 @@ fn clamp_native_timestamp(timestamp: i128) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Deep filter nesting is refused instead of overflowing the stack and
+    /// aborting the server (#210). Checked on a 2 MiB thread, the size of a
+    /// request thread's stack, through every place a filter is parsed.
+    #[test]
+    fn deep_filter_nesting_is_refused_on_a_request_sized_stack() {
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let parse = |query: &str| parse_at(query, TimestampUnit::Microseconds, 0);
+                let parens = |n: usize| format!("{}error{}", "(".repeat(n), ")".repeat(n));
+                let nots = |n: usize| format!("{}error", "NOT ".repeat(n));
+                let fields = |n: usize| format!("{}x{}", "host:(".repeat(n), ")".repeat(n));
+                for deep in [parens(5_000), nots(5_000), fields(5_000)] {
+                    for query in [
+                        deep.clone(),
+                        format!("* | filter {deep}"),
+                        format!("options(global_filter=({deep})) *"),
+                    ] {
+                        let error = parse(&query).expect_err("deep nesting is refused");
+                        assert!(error.to_string().contains("nesting exceeds"), "{error}");
+                    }
+                }
+                for query in [
+                    parens(100),
+                    nots(100),
+                    format!("* | filter {}", parens(100)),
+                ] {
+                    parse(&query).expect("100 levels parse");
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
 
     /// Every user-supplied regex entry point must carry the source-length
     /// cap, not just the compiled-program `size_limit`: compile cost
