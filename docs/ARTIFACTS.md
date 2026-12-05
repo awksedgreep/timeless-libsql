@@ -9,27 +9,26 @@ reachable from `main`.
 
 ## Current publication status
 
-[`v0.9.0`](https://github.com/awksedgreep/timeless-libsql/releases/tag/v0.9.0)
-was published on 2026-10-12 at 01:42:49 UTC from `main` commit
-`44508fee6090d648c1f36c0757e5df208ddcbdb7`. A new compatibility line: a
-metrics point is stored when its transaction commits, the metrics index is
-read from the database for every table, and a metrics read does not wait
-for a writer (#143, #148, #149).
+[`v0.11.0`](https://github.com/awksedgreep/timeless-libsql/releases/tag/v0.11.0)
+was published on 2026-12-05 at 03:11:21 UTC from `main` commit
+`c746d302a12d1dac6db2da6a7f110ce6206779d1`. A new compatibility line: native
+metrics range queries select populated rollup tiers automatically, and an
+inferred step uses one epoch-aligned grid on the raw and tiered paths.
 See the [changelog](../CHANGELOG.md) and the
-[upgrade guide](UPGRADE.md#metrics-storage-contract-change-in-090).
+[upgrade guide](UPGRADE.md#011-behavior-changes).
 
-The [release workflow](https://github.com/awksedgreep/timeless-libsql/actions/runs/38192518664)
+The [release workflow](https://github.com/awksedgreep/timeless-libsql/actions/runs/47471015984)
 built, identity-checked, and install/remove-drilled the three native
 Linux/macOS archives (Linux x86-64, Linux AArch64, macOS Apple Silicon),
 verified the complete outer `SHA256SUMS`, and published the three archives
 plus that checksum file as permanent release assets. All assets were
 downloaded and verified after publication, including outer and inner
-checksums and manifest source identities. See the
-[release validation record](RELEASE_0_9_0.md) for the complete post-bump
-local checklist and archive hashes.
+checksums and manifest source identities (version `0.11.0`, commit
+`c746d30` on every target). The complete post-bump local checklist in
+[RELEASING.md](RELEASING.md) passed before the tag.
 
 This is the current download channel. Complete published releases also exist
-for `v0.8.17`, `v0.8.16`, `v0.8.15`, `v0.8.14`, `v0.8.13`, `v0.8.12`, `v0.8.11`, `v0.8.10`, `v0.8.9`, `v0.8.8`, `v0.8.7`, `v0.8.6`, `v0.8.5`, `v0.8.4`, `v0.8.3`, `v0.8.2`,
+for `v0.10.0`, `v0.9.0`, `v0.8.17`, `v0.8.16`, `v0.8.15`, `v0.8.14`, `v0.8.13`, `v0.8.12`, `v0.8.11`, `v0.8.10`, `v0.8.9`, `v0.8.8`, `v0.8.7`, `v0.8.6`, `v0.8.5`, `v0.8.4`, `v0.8.3`, `v0.8.2`,
 `v0.8.1`, `v0.8.0`,
 `v0.7.9`, `v0.7.8`, `v0.7.7`, `v0.7.6`, `v0.7.5` back through `v0.7.1`,
 `v0.6.4`, `v0.6.2`, `v0.6.1`, `v0.6.0`, `v0.5.0`, and `v0.4.2`.
