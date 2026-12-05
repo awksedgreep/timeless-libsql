@@ -17,7 +17,9 @@ name = "embedded"
 required-features = ["embedded"]
 
 [dependencies]
-rusqlite = { version = "0.40.1", features = ["functions", "vtab"] }
+# modern_sqlite exposes the SQLite >= 3.38 vtab IN-list API; callers check
+# the host's version at runtime before using it.
+rusqlite = { version = "0.40.1", features = ["functions", "vtab", "modern_sqlite"] }
 timeless-core = { path = "../timeless-core" }
 # F8 label matchers ({"re": ...} in TVF filters). SQL-user convenience
 # only — the waist and the layers above it keep their own matcher

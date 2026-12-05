@@ -483,7 +483,7 @@ pub struct FilteredBlockRows {
 
 /// The engine's `message_contains` semantics (ASCII fast path, Unicode
 /// lowercase fallback) — the filter `decode_block_filtered` applies.
-fn message_contains_ci(message: &str, needle: &str) -> bool {
+pub fn message_contains_ci(message: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return true;
     }

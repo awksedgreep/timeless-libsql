@@ -55,6 +55,15 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   `time_offset` or `global_filter` shared one cached value list, so the
   second use got the first's values. The cache key now includes the
   inherited scope (#228).
+- The logs table pushed index-key and `level` equalities to the engine
+  whatever their collation, so `service = 'API' COLLATE NOCASE` missed
+  rows; only BINARY comparisons are pushed now (#229).
+- `message_contains IN (...)`, and its `OR` form, returned a row matching
+  two needles twice; the list is now consumed in one scan, and two `IN`
+  lists must both match. An `OR` across columns (`service = 'a' OR level =
+  'error'`) dropped and duplicated rows, because SQLite merges its branches
+  by rowid and the rowid was the scan position; it is now a hash of the
+  fields the statement reads, stable within the statement (#230).
 
 ## [0.11.6] — 2026-12-05
 

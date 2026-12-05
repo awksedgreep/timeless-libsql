@@ -51,6 +51,7 @@ use rusqlite::vtab::{
     Module, TransactionVTab, UpdateVTab, Updates, VTab, VTabConnection, VTabCursor, VTabKind,
 };
 use rusqlite::{Connection, Error, Result};
+use timeless_core::blocks::codec::message_contains_ci;
 use timeless_core::{
     canonical_severity, level_from_name, BlockEngine, BlockEngineConfig, BlockStore, LogEntry,
     LogProjection, LogQuery, LogQueryExecutionReport, LogQueryOrder, LogQueryStream,
@@ -154,6 +155,17 @@ const PLAN_WORK_LIMIT_SUFFIX: &str = "+work-limit";
 const PLAN_TS_GT_SUFFIX: &str = "+ts-gt";
 const PLAN_TS_LT_SUFFIX: &str = "+ts-lt";
 const PLAN_ORDERED_SUFFIX: &str = "+ordered";
+/// `+contains=` then one letter per further `message_contains` constraint
+/// beyond the one the engine filters on, in argv order after every other
+/// argument: `e` an equality, `i` an IN list consumed all at once (#230).
+const PLAN_CONTAINS_PREFIX: &str = "+contains=";
+
+/// `sqlite3_vtab_in` and its iterators exist from SQLite 3.38; on an older
+/// host an IN list on `message_contains` keeps SQLite's one-xFilter-per-value
+/// plan.
+fn vtab_in_supported() -> bool {
+    rusqlite::version_number() >= 3_038_000
+}
 
 /// Number of fixed (non-hidden) columns before the index-key columns:
 /// 0=ts 1=level 2=message 3=metadata.
@@ -956,6 +968,9 @@ unsafe impl<'vtab> VTab<'vtab> for LogsTab {
         let mut hi_strict = false;
         let mut like_c: Option<usize> = None;
         let mut contains_c: Option<usize> = None;
+        // Every further message_contains constraint, and whether it is an
+        // IN list; the cursor checks them itself (#230).
+        let mut extra_contains: Vec<(usize, bool)> = Vec::new();
         let mut work_limit_c: Option<usize> = None;
         let mut limit_c: Option<usize> = None;
         let mut offset_c: Option<usize> = None;
@@ -971,6 +986,34 @@ unsafe impl<'vtab> VTab<'vtab> for LogsTab {
                 }
                 continue;
             }
+            // A TEXT equality pushed to the engine compares bytes: under
+            // another collation (`service = 'API' COLLATE NOCASE`) SQLite
+            // could only recheck the rows the engine returned, so leave it
+            // to SQLite (#229).
+            let text_eq_column = c.operator() == SQLITE_INDEX_CONSTRAINT_EQ
+                && (c.column() == 1
+                    || (c.column() as usize >= FIXED_COLS
+                        && (c.column() as usize) < FIXED_COLS + self.index_keys.len()));
+            if text_eq_column
+                && !info
+                    .collation(i)
+                    .map_or(true, |collation| collation.eq_ignore_ascii_case("BINARY"))
+            {
+                bounded_safe = false;
+                continue;
+            }
+            let contains_column = FIXED_COLS + self.index_keys.len();
+            if c.column() as usize == contains_column && c.operator() == SQLITE_INDEX_CONSTRAINT_EQ
+            {
+                let is_in = vtab_in_supported() && info.is_in_constraint(i).unwrap_or(false);
+                if contains_c.is_none() && !is_in {
+                    contains_c = Some(i);
+                } else {
+                    extra_contains.push((i, is_in));
+                    bounded_safe = false;
+                }
+                continue;
+            }
             match (c.column(), c.operator()) {
                 (_, SQLITE_INDEX_CONSTRAINT_LIMIT) if limit_c.is_none() => limit_c = Some(i),
                 (_, SQLITE_INDEX_CONSTRAINT_OFFSET) if offset_c.is_none() => offset_c = Some(i),
@@ -981,12 +1024,6 @@ unsafe impl<'vtab> VTab<'vtab> for LogsTab {
                 (2, SQLITE_INDEX_CONSTRAINT_LIKE) if like_c.is_none() => {
                     like_c = Some(i);
                     bounded_safe = false;
-                }
-                (col, SQLITE_INDEX_CONSTRAINT_EQ)
-                    if col as usize == FIXED_COLS + self.index_keys.len()
-                        && contains_c.is_none() =>
-                {
-                    contains_c = Some(i);
                 }
                 (col, SQLITE_INDEX_CONSTRAINT_EQ)
                     if col as usize == FIXED_COLS + self.index_keys.len() + 1
@@ -1057,6 +1094,17 @@ unsafe impl<'vtab> VTab<'vtab> for LogsTab {
             claim(info, offset_c, 0);
         }
         claim(info, work_limit_c, 0);
+        let mut contains_plan = String::new();
+        for &(i, is_in) in &extra_contains {
+            if is_in {
+                // One xFilter call sees the whole list: run per value, a
+                // row matching two values was returned twice (#230).
+                info.set_in_constraint(i, true)?;
+            }
+            claim(info, Some(i), 0);
+            info.constraint_usage(i).set_omit(true);
+            contains_plan.push(if is_in { 'i' } else { 'e' });
+        }
 
         info.set_idx_num(mask);
         let bounded_plan = bounded_order.map(|order| match (order, offset_c.is_some()) {
@@ -1088,8 +1136,16 @@ unsafe impl<'vtab> VTab<'vtab> for LogsTab {
         }
         let columns = info.col_used();
         let key_mask = ((1_u64 << self.index_keys.len()) - 1) << FIXED_COLS;
+        if !contains_plan.is_empty() {
+            plan.push_str(PLAN_CONTAINS_PREFIX);
+            plan.push_str(&contains_plan);
+        }
+        // The message_contains column is a predicate on the message: when
+        // a statement uses it, the message is part of what the statement
+        // observes, for the cursor's extra needles and for its rowid.
+        let contains_bit = 1_u64 << (FIXED_COLS + self.index_keys.len()).min(63);
         let projection = LogProjection {
-            message: columns & (1 << 2) != 0,
+            message: columns & (1 << 2) != 0 || columns & contains_bit != 0,
             metadata: columns & (1 << 3) != 0,
             metadata_pairs: columns & key_mask != 0,
             severity: columns & (1 << 1) != 0,
@@ -1119,7 +1175,11 @@ unsafe impl<'vtab> VTab<'vtab> for LogsTab {
             current: None,
             pos: 0,
             message_contains: None,
+            extra_contains: Vec::new(),
             max_work_entries: None,
+            projection: LogProjection::ALL,
+            rowid_seen: Default::default(),
+            rowid_current: Default::default(),
             phantom: PhantomData,
         })
     }
@@ -1379,7 +1439,16 @@ pub struct LogsCursor<'vtab> {
     /// Bound value of the public exact-search hidden column. Returning it from
     /// column() lets SQLite safely recheck `message_contains = ?`.
     message_contains: Option<String>,
+    /// Further `message_contains` constraints, all required: each is a set
+    /// of needles of which a row's message must contain one (#230).
+    extra_contains: Vec<Vec<String>>,
     max_work_entries: Option<usize>,
+    /// The fields this statement observes, which its rowid hashes.
+    projection: LogProjection,
+    /// Rowid occurrences per row hash in this scan, and the current row's
+    /// rowid once computed (see `rowid`).
+    rowid_seen: std::cell::RefCell<std::collections::HashMap<u64, u64>>,
+    rowid_current: std::cell::Cell<Option<i64>>,
     phantom: PhantomData<&'vtab LogsTab>,
 }
 
@@ -1398,6 +1467,14 @@ impl LogsCursor<'_> {
         }
     }
 
+    fn extra_contains_match(&self, row: &LogEntry) -> bool {
+        self.extra_contains.iter().all(|needles| {
+            needles
+                .iter()
+                .any(|needle| message_contains_ci(&row.message, needle))
+        })
+    }
+
     fn advance_stream(&mut self) -> Result<()> {
         // `next` only advances a live stream; a missing stream means the
         // scan already ended, so there is simply no current row.
@@ -1405,7 +1482,14 @@ impl LogsCursor<'_> {
             self.current = None;
             return Ok(());
         };
-        let result = self.shared.engine.query_stream_next(stream);
+        let mut result = self.shared.engine.query_stream_next(stream);
+        while let Ok(Some(row)) = &result {
+            if self.extra_contains_match(row) {
+                break;
+            }
+            let stream = self.stream.as_mut().expect("live stream");
+            result = self.shared.engine.query_stream_next(stream);
+        }
         match result {
             Ok(row) => {
                 self.current = row;
@@ -1441,6 +1525,8 @@ unsafe impl VTabCursor for LogsCursor<'_> {
         self.rows.clear();
         self.current = None;
         self.pos = 0;
+        self.rowid_seen.get_mut().clear();
+        self.rowid_current.set(None);
         let (idx_str, projection) = match idx_str.and_then(|plan| plan.rsplit_once("+projection="))
         {
             Some((plan, bits)) => (
@@ -1452,6 +1538,12 @@ unsafe impl VTabCursor for LogsCursor<'_> {
             ),
             None => (idx_str, LogProjection::ALL),
         };
+        self.projection = projection;
+        let (idx_str, contains_plan) =
+            match idx_str.and_then(|plan| plan.rsplit_once(PLAN_CONTAINS_PREFIX)) {
+                Some((plan, kinds)) => (Some(plan), kinds),
+                None => (idx_str, ""),
+            };
         let (idx_str, ordered) =
             match idx_str.and_then(|plan| plan.strip_suffix(PLAN_ORDERED_SUFFIX)) {
                 Some(plan) => (Some(plan), true),
@@ -1623,6 +1715,29 @@ unsafe impl VTabCursor for LogsCursor<'_> {
             None
         };
         self.max_work_entries = max_work_entries;
+        self.extra_contains.clear();
+        for kind in contains_plan.chars() {
+            let index = next();
+            let needles: Vec<String> = if kind == 'i' {
+                use rusqlite::fallible_iterator::FallibleIterator;
+                use rusqlite::types::FromSql;
+                let mut needles = Vec::new();
+                let mut values = args.in_values(index)?;
+                while let Some(value) = values.next()? {
+                    if let Some(needle) = Option::<String>::column_result(value)
+                        .map_err(|error| module_err(format!("message_contains IN: {error}")))?
+                    {
+                        needles.push(needle);
+                    }
+                }
+                needles
+            } else {
+                args.get::<Option<String>>(index)?.into_iter().collect()
+            };
+            // NULL, or an IN list of NULLs, matches nothing.
+            impossible |= needles.is_empty();
+            self.extra_contains.push(needles);
+        }
 
         let (entries, mut report) = if impossible {
             (Vec::new(), LogQueryExecutionReport::default())
@@ -1671,6 +1786,13 @@ unsafe impl VTabCursor for LogsCursor<'_> {
         };
 
         self.rows = entries;
+        if !self.extra_contains.is_empty() {
+            let rows = std::mem::take(&mut self.rows);
+            self.rows = rows
+                .into_iter()
+                .filter(|row| self.extra_contains_match(row))
+                .collect();
+        }
         report.query_total_ns = elapsed_ns(started);
         report.returned_entries = self.rows.len() as u64;
         self.query_reports
@@ -1682,6 +1804,7 @@ unsafe impl VTabCursor for LogsCursor<'_> {
     fn next(&mut self) -> Result<()> {
         let _bind = DbGuard::bind(self.db);
         self.pos += 1;
+        self.rowid_current.set(None);
         if self.stream.is_some() {
             self.advance_stream()?;
         }
@@ -1733,8 +1856,52 @@ unsafe impl VTabCursor for LogsCursor<'_> {
         }
     }
 
+    /// A row's identity, stable across the scans of one statement. SQLite
+    /// unions the branches of a MULTI-INDEX OR plan by rowid: the scan
+    /// position used before made distinct rows from two branches collide
+    /// (one dropped) and the same row differ (returned twice). Rows carry
+    /// no identity of their own, so the rowid hashes every field the
+    /// statement observes, numbered by occurrence for rows that hash alike:
+    /// such rows are indistinguishable to the statement, so any one of
+    /// them stands for another (#230).
     fn rowid(&self) -> Result<i64> {
-        Ok(self.pos as i64)
+        use std::hash::{Hash, Hasher};
+        if let Some(rowid) = self.rowid_current.get() {
+            return Ok(rowid);
+        }
+        let row = match self.current.as_ref() {
+            Some(row) => row,
+            None => self
+                .rows
+                .get(self.pos)
+                .ok_or_else(|| module_err("logs cursor has no current row".into()))?,
+        };
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        row.ts.hash(&mut hasher);
+        if self.projection.severity {
+            row.severity_name().hash(&mut hasher);
+        }
+        if self.projection.message {
+            row.message.hash(&mut hasher);
+        }
+        if self.projection.metadata || self.projection.metadata_pairs {
+            match &row.metadata_json {
+                Some(json) => json.hash(&mut hasher),
+                None => row.metadata.hash(&mut hasher),
+            }
+        }
+        let hash = hasher.finish();
+        let occurrence = {
+            let mut seen = self.rowid_seen.borrow_mut();
+            let count = seen.entry(hash).or_insert(0);
+            *count += 1;
+            *count - 1
+        };
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (hash, occurrence).hash(&mut hasher);
+        let rowid = hasher.finish() as i64;
+        self.rowid_current.set(Some(rowid));
+        Ok(rowid)
     }
 }
 
@@ -1985,5 +2152,58 @@ mod schema_tests {
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }
+    }
+
+    /// Collations other than BINARY are left to SQLite (#229); several,
+    /// IN-listed or OR-ed message_contains constraints, and any OR across
+    /// columns, return each matching row exactly once (#230).
+    #[test]
+    fn collations_multiple_needles_and_or_plans_return_each_row_once() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::register_telemetry(&db).unwrap();
+        db.execute_batch(
+            r#"CREATE VIRTUAL TABLE logs USING timeless_logs(index_keys='service');
+            INSERT INTO logs(ts, level, message, metadata) VALUES
+              (1,'info','alpha beta','{"service":"a"}'),
+              (2,'error','alpha','{"service":"b"}'),
+              (3,'info','beta','{"service":"c"}'),
+              (4,'info','gamma','{"service":"A"}'),
+              (5,'error','dup','{"service":"a"}'),
+              (5,'error','dup','{"service":"a"}');
+            INSERT INTO logs(logs) VALUES ('flush');
+            INSERT INTO logs(ts, level, message, metadata)
+              VALUES (6,'error','late alpha','{"service":"c"}');"#,
+        )
+        .unwrap();
+        let ts = |sql: &str| -> String {
+            db.query_row(
+                &format!("SELECT coalesce(group_concat(ts), '') FROM (SELECT ts FROM logs WHERE {sql} ORDER BY ts)"),
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(ts("service = 'a' COLLATE NOCASE"), "1,4,5,5");
+        assert_eq!(ts("level = 'ERROR' COLLATE NOCASE"), "2,5,5,6");
+        assert_eq!(ts("message_contains IN ('alpha', 'beta')"), "1,2,3,6");
+        assert_eq!(
+            ts("message_contains = 'alpha' OR message_contains = 'beta'"),
+            "1,2,3,6"
+        );
+        assert_eq!(
+            ts("message_contains IN ('alpha', 'gamma') AND service = 'c'"),
+            "6"
+        );
+        assert_eq!(ts("service = 'a' OR level = 'error'"), "1,2,5,5,6");
+        assert_eq!(ts("service = 'c' OR message_contains = 'alpha'"), "1,2,3,6");
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM logs WHERE service = 'a' OR level = 'error'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+            5
+        );
     }
 }
