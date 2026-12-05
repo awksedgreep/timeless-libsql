@@ -155,17 +155,9 @@ const PLAN_WORK_LIMIT_SUFFIX: &str = "+work-limit";
 const PLAN_TS_GT_SUFFIX: &str = "+ts-gt";
 const PLAN_TS_LT_SUFFIX: &str = "+ts-lt";
 const PLAN_ORDERED_SUFFIX: &str = "+ordered";
-/// `+contains=` then one letter per further `message_contains` constraint
-/// beyond the one the engine filters on, in argv order after every other
-/// argument: `e` an equality, `i` an IN list consumed all at once (#230).
+/// `+contains=` then one `e` per further `message_contains` equality beyond
+/// the one the engine filters on, in argv order after every other argument.
 const PLAN_CONTAINS_PREFIX: &str = "+contains=";
-
-/// `sqlite3_vtab_in` and its iterators exist from SQLite 3.38; on an older
-/// host an IN list on `message_contains` keeps SQLite's one-xFilter-per-value
-/// plan.
-fn vtab_in_supported() -> bool {
-    rusqlite::version_number() >= 3_038_000
-}
 
 /// Number of fixed (non-hidden) columns before the index-key columns:
 /// 0=ts 1=level 2=message 3=metadata.
@@ -986,9 +978,9 @@ unsafe impl<'vtab> VTab<'vtab> for LogsTab {
         let mut hi_strict = false;
         let mut like_c: Option<usize> = None;
         let mut contains_c: Option<usize> = None;
-        // Every further message_contains constraint, and whether it is an
-        // IN list; the cursor checks them itself (#230).
-        let mut extra_contains: Vec<(usize, bool)> = Vec::new();
+        // Every further message_contains equality; the cursor checks them
+        // itself.
+        let mut extra_contains: Vec<usize> = Vec::new();
         let mut work_limit_c: Option<usize> = None;
         let mut limit_c: Option<usize> = None;
         let mut offset_c: Option<usize> = None;
@@ -1023,11 +1015,10 @@ unsafe impl<'vtab> VTab<'vtab> for LogsTab {
             let contains_column = FIXED_COLS + self.index_keys.len();
             if c.column() as usize == contains_column && c.operator() == SQLITE_INDEX_CONSTRAINT_EQ
             {
-                let is_in = vtab_in_supported() && info.is_in_constraint(i).unwrap_or(false);
-                if contains_c.is_none() && !is_in {
+                if contains_c.is_none() {
                     contains_c = Some(i);
                 } else {
-                    extra_contains.push((i, is_in));
+                    extra_contains.push(i);
                     bounded_safe = false;
                 }
                 continue;
@@ -1113,15 +1104,10 @@ unsafe impl<'vtab> VTab<'vtab> for LogsTab {
         }
         claim(info, work_limit_c, 0);
         let mut contains_plan = String::new();
-        for &(i, is_in) in &extra_contains {
-            if is_in {
-                // One xFilter call sees the whole list: run per value, a
-                // row matching two values was returned twice (#230).
-                info.set_in_constraint(i, true)?;
-            }
+        for &i in &extra_contains {
             claim(info, Some(i), 0);
             info.constraint_usage(i).set_omit(true);
-            contains_plan.push(if is_in { 'i' } else { 'e' });
+            contains_plan.push('e');
         }
 
         info.set_idx_num(mask);
@@ -1734,25 +1720,10 @@ unsafe impl VTabCursor for LogsCursor<'_> {
         };
         self.max_work_entries = max_work_entries;
         self.extra_contains.clear();
-        for kind in contains_plan.chars() {
+        for _ in contains_plan.chars() {
             let index = next();
-            let needles: Vec<String> = if kind == 'i' {
-                use rusqlite::fallible_iterator::FallibleIterator;
-                use rusqlite::types::FromSql;
-                let mut needles = Vec::new();
-                let mut values = args.in_values(index)?;
-                while let Some(value) = values.next()? {
-                    if let Some(needle) = Option::<String>::column_result(value)
-                        .map_err(|error| module_err(format!("message_contains IN: {error}")))?
-                    {
-                        needles.push(needle);
-                    }
-                }
-                needles
-            } else {
-                args.get::<Option<String>>(index)?.into_iter().collect()
-            };
-            // NULL, or an IN list of NULLs, matches nothing.
+            let needles: Vec<String> = args.get::<Option<String>>(index)?.into_iter().collect();
+            // A NULL needle matches nothing.
             impossible |= needles.is_empty();
             self.extra_contains.push(needles);
         }
@@ -2194,9 +2165,8 @@ mod schema_tests {
         }
     }
 
-    /// Collations other than BINARY are left to SQLite (#229); several,
-    /// IN-listed or OR-ed message_contains constraints, and any OR across
-    /// columns, return each matching row exactly once (#230).
+    /// Collations other than BINARY are left to SQLite (#229), and an OR
+    /// across columns returns each matching row exactly once (#230).
     #[test]
     fn collations_multiple_needles_and_or_plans_return_each_row_once() {
         let db = Connection::open_in_memory().unwrap();
@@ -2225,15 +2195,6 @@ mod schema_tests {
         };
         assert_eq!(ts("service = 'a' COLLATE NOCASE"), "1,4,5,5");
         assert_eq!(ts("level = 'ERROR' COLLATE NOCASE"), "2,5,5,6");
-        assert_eq!(ts("message_contains IN ('alpha', 'beta')"), "1,2,3,6");
-        assert_eq!(
-            ts("message_contains = 'alpha' OR message_contains = 'beta'"),
-            "1,2,3,6"
-        );
-        assert_eq!(
-            ts("message_contains IN ('alpha', 'gamma') AND service = 'c'"),
-            "6"
-        );
         assert_eq!(ts("service = 'a' OR level = 'error'"), "1,2,5,5,6");
         assert_eq!(ts("service = 'c' OR message_contains = 'alpha'"), "1,2,3,6");
         assert_eq!(

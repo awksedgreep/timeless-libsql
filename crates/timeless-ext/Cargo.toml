@@ -17,9 +17,10 @@ name = "embedded"
 required-features = ["embedded"]
 
 [dependencies]
-# modern_sqlite exposes the SQLite >= 3.38 vtab IN-list API; callers check
-# the host's version at runtime before using it.
-rusqlite = { version = "0.40.1", features = ["functions", "vtab", "modern_sqlite"] }
+# Not `modern_sqlite`: it builds against the bundled SQLite's API table, and
+# the loadable-extension init then refuses any older host (libSQL, distro
+# SQLite), leaving every API pointer null.
+rusqlite = { version = "0.40.1", features = ["functions", "vtab"] }
 timeless-core = { path = "../timeless-core" }
 # F8 label matchers ({"re": ...} in TVF filters). SQL-user convenience
 # only — the waist and the layers above it keep their own matcher

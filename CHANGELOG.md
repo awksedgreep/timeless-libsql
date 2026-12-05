@@ -60,12 +60,12 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
 - The logs table pushed index-key and `level` equalities to the engine
   whatever their collation, so `service = 'API' COLLATE NOCASE` missed
   rows; only BINARY comparisons are pushed now (#229).
-- `message_contains IN (...)`, and its `OR` form, returned a row matching
-  two needles twice; the list is now consumed in one scan, and two `IN`
-  lists must both match. An `OR` across columns (`service = 'a' OR level =
+- An `OR` across columns on the logs table (`service = 'a' OR level =
   'error'`) dropped and duplicated rows, because SQLite merges its branches
   by rowid and the rowid was the scan position; it is now a hash of the
   fields the statement reads, stable within the statement (#230).
+  `message_contains IN (...)` still returns a row once per needle it
+  contains (#262).
 - A logs index key named `tg` shared the trigram index's `tg:` postings, so
   an optimize purged them (`tg = 'web'` found nothing) or a value was read
   as a trigram marker. `tg` and keys containing `:` are now refused by

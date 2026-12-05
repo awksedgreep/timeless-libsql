@@ -358,12 +358,12 @@ case-insensitive substring filtering; hidden `max_work_entries INTEGER`
 applies a positive inclusive pre-decode work cap. The final hidden command
 column is named after the table.
 
-`message_contains IN (...)` (or the equivalent `OR` of equalities) matches
-a message containing any of the needles, each row once; two `IN` lists must
-both match. SQLite itself folds two different literal or bound equalities on
-the one column (`message_contains = 'a' AND message_contains = 'b'`) to
-false before the table sees them, so require a second needle with
-`message LIKE '%b%'` instead. Index-key and `level` equalities are pushed
+SQLite itself folds two different literal or bound equalities on the one
+column (`message_contains = 'a' AND message_contains = 'b'`) to false before
+the table sees them, so require a second needle with `message LIKE '%b%'`
+instead. `message_contains IN (...)`, and an `OR` of equalities on that one
+column, which SQLite rewrites to `IN`, return a row once per needle it
+contains; use an `OR` of `message LIKE` patterns to count each row once. Index-key and `level` equalities are pushed
 down only under the BINARY collation; under another one (`COLLATE NOCASE`)
 SQLite filters every row itself. A row's `rowid` is a hash of the fields the
 statement reads, stable within the statement (SQLite uses it to merge the
