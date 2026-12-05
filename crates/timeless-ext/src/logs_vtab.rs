@@ -154,6 +154,8 @@ const PLAN_WORK_LIMIT: &str = "work-limit";
 const PLAN_WORK_LIMIT_SUFFIX: &str = "+work-limit";
 const PLAN_TS_GT_SUFFIX: &str = "+ts-gt";
 const PLAN_TS_LT_SUFFIX: &str = "+ts-lt";
+/// `ts = ?`, pushed as the lower bound and used for both bounds (#248).
+const PLAN_TS_EQ_SUFFIX: &str = "+ts-eq";
 const PLAN_ORDERED_SUFFIX: &str = "+ordered";
 /// `+contains=` then one `e` per further `message_contains` equality beyond
 /// the one the engine filters on, in argv order after every other argument.
@@ -179,6 +181,48 @@ type ParsedMetadata = (
     std::collections::BTreeMap<String, serde_json::Value>,
     Vec<(String, String)>,
 );
+
+enum RealBound {
+    At(i64),
+    Unbounded,
+    Empty,
+}
+
+/// The inclusive INTEGER bound equivalent to comparing `ts` with a REAL:
+/// a lower bound rounds up, an upper bound rounds down, and a strict
+/// comparison with a whole number steps past it.
+fn real_timestamp_bound(value: f64, strict: bool, lower: bool) -> RealBound {
+    const I64_MIN_F64: f64 = -9_223_372_036_854_775_808.0;
+    const I64_MAX_PLUS_ONE_F64: f64 = 9_223_372_036_854_775_808.0;
+    if value.is_nan() {
+        return RealBound::Empty;
+    }
+    let rounded = if lower { value.ceil() } else { value.floor() };
+    let rounded = if strict && rounded == value {
+        if lower {
+            rounded + 1.0
+        } else {
+            rounded - 1.0
+        }
+    } else {
+        rounded
+    };
+    if rounded >= I64_MAX_PLUS_ONE_F64 {
+        if lower {
+            RealBound::Empty
+        } else {
+            RealBound::Unbounded
+        }
+    } else if rounded < I64_MIN_F64 {
+        if lower {
+            RealBound::Unbounded
+        } else {
+            RealBound::Empty
+        }
+    } else {
+        RealBound::At(rounded as i64)
+    }
+}
 
 fn parse_metadata(text: &str) -> std::result::Result<ParsedMetadata, String> {
     let value: serde_json::Value =
@@ -975,6 +1019,7 @@ unsafe impl<'vtab> VTab<'vtab> for LogsTab {
         let mut lo_c: Option<usize> = None;
         let mut hi_c: Option<usize> = None;
         let mut lo_strict = false;
+        let mut ts_eq = false;
         let mut hi_strict = false;
         let mut like_c: Option<usize> = None;
         let mut contains_c: Option<usize> = None;
@@ -1039,6 +1084,10 @@ unsafe impl<'vtab> VTab<'vtab> for LogsTab {
                         && work_limit_c.is_none() =>
                 {
                     work_limit_c = Some(i);
+                }
+                (0, SQLITE_INDEX_CONSTRAINT_EQ) if lo_c.is_none() && hi_c.is_none() => {
+                    lo_c = Some(i);
+                    ts_eq = true;
                 }
                 (0, SQLITE_INDEX_CONSTRAINT_GE) if lo_c.is_none() => lo_c = Some(i),
                 (0, SQLITE_INDEX_CONSTRAINT_LE) if hi_c.is_none() => hi_c = Some(i),
@@ -1142,6 +1191,9 @@ unsafe impl<'vtab> VTab<'vtab> for LogsTab {
         }
         if hi_strict {
             plan.push_str(PLAN_TS_LT_SUFFIX);
+        }
+        if ts_eq {
+            plan.push_str(PLAN_TS_EQ_SUFFIX);
         }
         if info.num_of_order_by() != 0 {
             plan.push_str(PLAN_ORDERED_SUFFIX);
@@ -1577,6 +1629,10 @@ unsafe impl VTabCursor for LogsCursor<'_> {
                 Some(plan) => (Some(plan), true),
                 None => (idx_str, false),
             };
+        let (idx_str, ts_eq) = match idx_str.and_then(|plan| plan.strip_suffix(PLAN_TS_EQ_SUFFIX)) {
+            Some(plan) => (Some(plan), true),
+            None => (idx_str, false),
+        };
         let (idx_str, hi_strict) =
             match idx_str.and_then(|plan| plan.strip_suffix(PLAN_TS_LT_SUFFIX)) {
                 Some(plan) => (Some(plan), true),
@@ -1629,9 +1685,11 @@ unsafe impl VTabCursor for LogsCursor<'_> {
         } else {
             (None, None)
         };
-        // xFilter receives dynamic SQLite values. Only integer bounds can be
-        // normalized here without reproducing SQLite's affinity/comparison
-        // rules. Other types keep an ordered, unbounded scan for its recheck.
+        // xFilter receives dynamic SQLite values. Integer and REAL bounds
+        // become inclusive integer bounds (`ts >= 39990.5` is `ts >= 39991`:
+        // SQLite compares an INTEGER with a REAL numerically, #248). Other
+        // types keep an ordered, unbounded scan for SQLite's recheck, which
+        // runs on every bound either way.
         let mut exact_ts = true;
         let mut timestamp_bound = |bit: c_int, strict: bool, lower: bool| -> Result<i64> {
             let unbounded = if lower { i64::MIN } else { i64::MAX };
@@ -1652,6 +1710,16 @@ unsafe impl VTabCursor for LogsCursor<'_> {
                     }
                     Ok(bound.unwrap_or(unbounded))
                 }
+                rusqlite::types::Value::Real(value) => {
+                    match real_timestamp_bound(value, strict, lower) {
+                        RealBound::At(bound) => Ok(bound),
+                        RealBound::Unbounded => Ok(unbounded),
+                        RealBound::Empty => {
+                            impossible = true;
+                            Ok(unbounded)
+                        }
+                    }
+                }
                 rusqlite::types::Value::Null => {
                     impossible = true;
                     Ok(unbounded)
@@ -1663,7 +1731,17 @@ unsafe impl VTabCursor for LogsCursor<'_> {
             }
         };
         let ts_min = timestamp_bound(BIT_TS_LO, lo_strict, true)?;
-        let ts_max = timestamp_bound(BIT_TS_HI, hi_strict, false)?;
+        let ts_max = if ts_eq {
+            // The one argument is the equality: an integral value bounds
+            // both sides, anything else matches no INTEGER timestamp.
+            if exact_ts && ts_min != i64::MIN {
+                ts_min
+            } else {
+                i64::MAX
+            }
+        } else {
+            timestamp_bound(BIT_TS_HI, hi_strict, false)?
+        };
         impossible |= ts_min > ts_max;
         // F6: the LIKE pattern, for trigram block pruning only (SQLite
         // rechecks rows — omit was never set). NULL pattern: LIKE NULL
@@ -2461,5 +2539,58 @@ mod schema_tests {
         })
         .unwrap();
         assert_eq!(stats(&db).unwrap(), 2);
+    }
+
+    /// REAL bounds and `ts = ?` prune blocks like integer ranges and keep
+    /// SQL's numeric comparison semantics (#248).
+    #[test]
+    fn real_bounds_and_ts_equality_prune_blocks() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::register_telemetry(&db).unwrap();
+        db.execute_batch(
+            "CREATE VIRTUAL TABLE logs USING timeless_logs;
+             WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 39999)
+             INSERT INTO logs(ts, level, message) SELECT i, 'info', 'm' || i FROM n;
+             INSERT INTO logs(logs) VALUES ('flush');",
+        )
+        .unwrap();
+        let run = |sql: &str| -> (String, i64) {
+            let rows: String = db
+                .query_row(
+                    &format!(
+                        "SELECT coalesce(group_concat(ts), '') FROM \
+                         (SELECT ts FROM logs WHERE {sql} ORDER BY ts)"
+                    ),
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let blocks: i64 = db
+                .query_row(
+                    "SELECT candidate_blocks FROM timeless_log_query_stats('logs')",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            (rows, blocks)
+        };
+        let (rows, integer_blocks) = run("ts >= 39990");
+        assert_eq!(run("ts >= 39990.0"), (rows.clone(), integer_blocks));
+        assert_eq!(run("ts > 39989.5"), (rows.clone(), integer_blocks));
+        assert_eq!(run("ts > 39989.0").0, rows);
+        assert_eq!(
+            run("ts >= 39989.5 AND ts < 39995.0").0,
+            "39990,39991,39992,39993,39994"
+        );
+        assert_eq!(run("ts <= 2.9").0, "0,1,2");
+        let (rows, blocks) = run("ts = 39990");
+        assert_eq!(rows, "39990");
+        assert_eq!(blocks, integer_blocks);
+        assert_eq!(run("ts = 39990.0").0, "39990");
+        assert_eq!(run("ts = 39990.5").0, "");
+        assert_eq!(run("ts = 1e30").0, "");
+        assert_eq!(run("ts < -1e30").0, "");
+        assert_eq!(run("ts = 7 AND ts >= 3").0, "7");
+        assert!(integer_blocks < 5, "{integer_blocks}");
     }
 }

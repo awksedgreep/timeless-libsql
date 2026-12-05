@@ -43,6 +43,9 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   call on the table; those calls now clear it. The reference now says
   which statements leave a report: a scan stopped by LIMIT or by an error
   outside the scan reports the work it did (#247).
+- REAL timestamp bounds (`ts >= 39990.0`) and `ts = ?` on a logs table
+  scanned every block; they now prune blocks and bound LIMIT scans like
+  integer ranges (#248).
 ## [0.11.7] — 2026-12-05
 
 ### Fixed
