@@ -89,17 +89,33 @@ pub fn checkpoint_wal(conn: &Connection, signal: &str) -> Result<CheckpointRepor
     }
 }
 
-/// One best-effort `wal_checkpoint(TRUNCATE)` for periodic maintenance,
-/// bounded only by the connection's busy timeout. Unlike [`checkpoint_wal`]
-/// a busy or partial result is not retried here — the caller's next interval
+/// How long a periodic TRUNCATE checkpoint may wait for readers. It runs
+/// on the writer's connection: waiting the full busy timeout behind steady
+/// read load would stall ingest every interval (#256).
+const PERIODIC_CHECKPOINT_BUSY: Duration = Duration::from_millis(50);
+
+/// One best-effort periodic checkpoint. A PASSIVE pass first copies every
+/// frame it can without waiting; the TRUNCATE that then resets the WAL file
+/// waits at most [`PERIODIC_CHECKPOINT_BUSY`] for readers, after which the
+/// connection's own busy timeout is restored. Unlike [`checkpoint_wal`] a
+/// busy or partial result is not retried here — the caller's next interval
 /// tries again — but it is surfaced as the error string so the maintenance
 /// loop's logging reports it. A complete checkpoint is silent.
 pub fn periodic_wal_checkpoint(conn: &Connection, signal: &str) -> Result<(), String> {
-    let (busy, log_frames, checkpointed_frames): (i64, i64, i64) = conn
-        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })
+    conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))
         .map_err(|error| format!("periodic {signal} WAL checkpoint: {error}"))?;
+    let busy_timeout: i64 = conn
+        .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+        .map_err(|error| format!("periodic {signal} WAL checkpoint: {error}"))?;
+    conn.busy_timeout(PERIODIC_CHECKPOINT_BUSY)
+        .map_err(|error| format!("periodic {signal} WAL checkpoint: {error}"))?;
+    let result = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+    });
+    conn.busy_timeout(Duration::from_millis(busy_timeout.max(0) as u64))
+        .map_err(|error| format!("periodic {signal} WAL checkpoint: {error}"))?;
+    let (busy, log_frames, checkpointed_frames): (i64, i64, i64) =
+        result.map_err(|error| format!("periodic {signal} WAL checkpoint: {error}"))?;
     if busy != 0 {
         return Err(format!(
             "periodic {signal} WAL checkpoint could not complete: busy={busy}, log_frames={log_frames}, checkpointed_frames={checkpointed_frames}"
@@ -637,6 +653,39 @@ mod tests {
     }
 
     use super::*;
+
+    /// A periodic checkpoint behind an open reader gives up quickly rather
+    /// than holding the writer for the full busy timeout, and leaves that
+    /// timeout as it was (#256).
+    #[test]
+    fn periodic_checkpoint_does_not_wait_out_the_busy_timeout() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("wal.db");
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t(x); INSERT INTO t VALUES (1);")
+            .unwrap();
+        writer.busy_timeout(Duration::from_secs(5)).unwrap();
+        let reader = Connection::open(&path).unwrap();
+        reader
+            .execute_batch("BEGIN; SELECT count(*) FROM t;")
+            .unwrap();
+        writer.execute("INSERT INTO t VALUES (2)", []).unwrap();
+        let started = std::time::Instant::now();
+        let result = periodic_wal_checkpoint(&writer, "test");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(result.is_err(), "a reader holds the WAL");
+        let timeout: i64 = writer
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(timeout, 5000);
+        reader.execute_batch("COMMIT").unwrap();
+        periodic_wal_checkpoint(&writer, "test").unwrap();
+    }
     use std::sync::Mutex;
 
     static NON_LOOPBACK_ENV: Mutex<()> = Mutex::new(());

@@ -72,6 +72,9 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
 - A live tail's `in(...)` subquery ran with no deadline and returned 500
   for every failure; it now runs under the query deadline and maps errors
   as queries do (422 for a work limit, 503 for storage contention) (#254).
+- The servers' five-minute WAL checkpoint ran on the writer and waited the
+  full 5 s busy timeout behind active readers, stalling ingest. It now runs
+  a PASSIVE checkpoint, then gives TRUNCATE at most 50 ms (#256).
 ## [0.11.7] — 2026-12-05
 
 ### Fixed
