@@ -1250,7 +1250,14 @@ fn export(
             for index in 0..series.len() {
                 context.check()?;
                 body.comma(index)?;
-                body.json(&series.value(raw.frame.as_deref(), index)?)?;
+                // JSON has no non-finite numbers: NaN is `null` and the
+                // infinities are strings, which import reads back (#198).
+                match series.value(raw.frame.as_deref(), index)? {
+                    value if value.is_finite() => body.json(&value)?,
+                    value if value.is_nan() => body.text(b"null")?,
+                    value if value > 0.0 => body.text(br#""Infinity""#)?,
+                    _ => body.text(br#""-Infinity""#)?,
+                }
             }
             body.text(b"]}")?;
             emitted += 1;

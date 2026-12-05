@@ -382,6 +382,9 @@ Prometheus-family success and error envelopes follow the documented
 
 `POST /api/v1/import` accepts VictoriaMetrics JSON lines. Valid rows from a
 partially malformed request are admitted and parse failures are counted.
+JSON numbers cannot be non-finite, so `/api/v1/export` writes NaN as `null`
+and the infinities as `"Infinity"` and `"-Infinity"`; import reads those
+back, along with `"NaN"`, `"+Inf"`, `"Inf"` and `"-Inf"`.
 `POST /api/v1/import/prometheus` accepts Prometheus text exposition and gives
 the complete body directly to the extension's public parser. A successful
 204 means bounded writer-queue admission, not an implicit extension flush.

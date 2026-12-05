@@ -26,8 +26,40 @@ pub(crate) struct VictoriaBatch {
 #[derive(Deserialize)]
 struct VictoriaLine {
     metric: BTreeMap<String, String>,
-    values: Vec<f64>,
+    values: Vec<ExportValue>,
     timestamps: Vec<i64>,
+}
+
+/// A value as export writes it: a number, `null` for NaN, or one of the
+/// strings `"NaN"`, `"Infinity"`, `"-Infinity"` (also `"+Inf"`, `"Inf"`,
+/// `"-Inf"`). JSON numbers cannot be non-finite, and refusing `null` lost
+/// every non-finite sample in an export/import round trip (#198).
+struct ExportValue(f64);
+
+impl<'de> Deserialize<'de> for ExportValue {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Number(f64),
+            Text(String),
+            Null(()),
+        }
+        Ok(ExportValue(match Raw::deserialize(deserializer)? {
+            Raw::Number(value) => value,
+            Raw::Null(()) => f64::NAN,
+            Raw::Text(text) => match text.as_str() {
+                "NaN" => f64::NAN,
+                "Infinity" | "+Infinity" | "Inf" | "+Inf" => f64::INFINITY,
+                "-Infinity" | "-Inf" => f64::NEG_INFINITY,
+                other => {
+                    return Err(serde::de::Error::custom(format!(
+                        "invalid sample value {other:?}"
+                    )))
+                }
+            },
+        }))
+    }
 }
 
 impl VictoriaBatch {
@@ -161,7 +193,7 @@ pub(crate) fn parse(body: &[u8]) -> VictoriaBatch {
                     .map(|(timestamp, value)| Point {
                         series,
                         timestamp_seconds: timestamp / 1_000,
-                        value_bits: value.to_bits(),
+                        value_bits: value.0.to_bits(),
                     }),
             );
     }

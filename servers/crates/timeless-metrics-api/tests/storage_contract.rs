@@ -18142,3 +18142,79 @@ async fn label_and_query_routes_take_client_parameters() {
     drop(app);
     storage.shutdown().await.unwrap();
 }
+
+/// Export writes NaN as `null` and the infinities as strings, and import
+/// reads all of them back, so a round trip keeps non-finite samples (#198).
+#[tokio::test]
+#[ignore = "requires a built timeless_ext shared library"]
+async fn export_and_import_round_trip_non_finite_samples() {
+    let extension = extension_path();
+    let directory = TempDir::new().unwrap();
+    let base = 1_700_980_000_i64;
+    let source = Storage::start(
+        directory.path().join("nonfinite_source.db"),
+        extension.clone(),
+        1,
+        16,
+        DEFAULT_RAW_RETENTION,
+    )
+    .unwrap();
+    let app = router(source.clone());
+    let fixture = format!(
+        "nf 1.5 {}\nnf NaN {}\nnf +Inf {}\nnf -Inf {}\n",
+        base * 1_000,
+        (base + 1) * 1_000,
+        (base + 2) * 1_000,
+        (base + 3) * 1_000
+    );
+    assert_no_content(post_body(&app, "/api/v1/import/prometheus", fixture.as_bytes()).await);
+    assert_eq!(post_json(&app, "/api/v1/flush").await.0, StatusCode::OK);
+    let path = format!("/api/v1/export?metric=nf&start={base}&end={}", base + 3);
+    let (status, exported) = get_body(&app, &path).await;
+    assert_eq!(status, StatusCode::OK);
+    let line: Value = serde_json::from_slice(exported.trim_ascii()).unwrap();
+    assert_eq!(
+        line["values"],
+        serde_json::json!([1.5, null, "Infinity", "-Infinity"])
+    );
+    drop(app);
+    source.shutdown().await.unwrap();
+
+    let target = Storage::start(
+        directory.path().join("nonfinite_target.db"),
+        extension,
+        1,
+        16,
+        DEFAULT_RAW_RETENTION,
+    )
+    .unwrap();
+    let app = router(target.clone());
+    assert_no_content(post_body(&app, "/api/v1/import", &exported).await);
+    // The other accepted spellings, too.
+    let spellings = format!(
+        r#"{{"metric":{{"__name__":"nf2"}},"values":["NaN","+Inf","-Inf"],"timestamps":[{},{},{}]}}"#,
+        base * 1_000,
+        (base + 1) * 1_000,
+        (base + 2) * 1_000
+    );
+    assert_no_content(post_body(&app, "/api/v1/import", spellings.as_bytes()).await);
+    assert_eq!(post_json(&app, "/api/v1/flush").await.0, StatusCode::OK);
+    let (status, again) = get_body(&app, &path).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(again, exported);
+    let (_, health) = get_json(&app, "/health").await;
+    assert_eq!(health["import_errors"], 0, "{health}");
+    let (status, other) = get_body(
+        &app,
+        &format!("/api/v1/export?metric=nf2&start={base}&end={}", base + 2),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let line: Value = serde_json::from_slice(other.trim_ascii()).unwrap();
+    assert_eq!(
+        line["values"],
+        serde_json::json!([null, "Infinity", "-Infinity"])
+    );
+    drop(app);
+    target.shutdown().await.unwrap();
+}
