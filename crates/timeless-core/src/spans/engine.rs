@@ -997,17 +997,23 @@ impl SpanBlockEngine {
                     .iter()
                     .take_while(|e| e.status == status)
                     .count();
-            let run = &buf[start..end];
-            let (data, meta) = encode_span_block(run, CODEC_RAW, self.config.zstd_level)?;
-            blocks.push(EncodedSpanBlock {
-                meta,
-                data,
-                terms: extract_terms(run),
-                trace_ids: extract_trace_ids(run),
-                attribute_blooms: build_span_attribute_blooms(run, &self.config.attribute_indexes)?,
-            });
-            duration_bounds.push(span_duration_bounds(run)?);
-            statuses.push(status);
+            // At most MAX_BLOCK_ENTRIES a block, the most the read path
+            // accepts: a longer status run is split (#214).
+            for run in buf[start..end].chunks(timeless_codec::MAX_BLOCK_ENTRIES) {
+                let (data, meta) = encode_span_block(run, CODEC_RAW, self.config.zstd_level)?;
+                blocks.push(EncodedSpanBlock {
+                    meta,
+                    data,
+                    terms: extract_terms(run),
+                    trace_ids: extract_trace_ids(run),
+                    attribute_blooms: build_span_attribute_blooms(
+                        run,
+                        &self.config.attribute_indexes,
+                    )?,
+                });
+                duration_bounds.push(span_duration_bounds(run)?);
+                statuses.push(status);
+            }
             start = end;
         }
 

@@ -152,9 +152,9 @@ pub fn encode_block(
     // The container's entry count is a u32 prefix (and BlockMeta carries
     // it as u32): reject over-wide blocks here so every `n as u32` below
     // is guarded by construction, never a silent wrap.
-    if n > u32::MAX as usize {
-        return Err("encode_block: entry count exceeds u32::MAX".into());
-    }
+    // Every decode path refuses more than MAX_BLOCK_ENTRIES, so a larger
+    // block would be written and never read again (#214).
+    check_entry_count(n, "encode_block")?;
     let rich_codec = matches!(
         codec,
         CODEC_RICH_RAW | CODEC_RICH_COLUMNAR | CODEC_RICH_TEMPLATE

@@ -59,6 +59,12 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   the live engine, so the next flush pruned with it. The window, and the
   retention floor a rolled-back prune advanced, are now restored on
   rollback, as for metrics (#166) (#213).
+- A logs or traces flush of more than 1,048,576 entries at one level (or
+  span status), from a single large batch, wrote one block over the limit
+  every read path enforces; with `auto_optimize:off` it committed, and
+  every query overlapping it and every optimize then failed. Flush now
+  splits such a run into blocks of at most that size, and the encoders
+  refuse a larger block (#214).
 
 ## [0.11.4] — 2026-12-05
 

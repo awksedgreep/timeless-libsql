@@ -3162,3 +3162,31 @@ fn auto_optimize_interval_can_be_retuned_upward() {
     let (_, raw_blocks, _) = engine.stats();
     assert_eq!(raw_blocks, 0, "re-enabled interval compresses again");
 }
+
+/// One flush of more level-pure entries than a block may hold is split into
+/// readable blocks: it used to write a single block over MAX_BLOCK_ENTRIES
+/// that every query and optimize then refused to decode (#214).
+#[test]
+fn a_flush_larger_than_one_block_stays_readable() {
+    let engine = BlockEngine::new(
+        Box::new(MemBlockStore::new()),
+        BlockEngineConfig {
+            flush_threshold: usize::MAX,
+            ..config(&[])
+        },
+    )
+    .unwrap();
+    let total = timeless_codec::MAX_BLOCK_ENTRIES + 10;
+    let entries: Vec<LogEntry> = (0..total).map(|i| entry(i as i64, 1, "m", &[])).collect();
+    engine.push_batch(entries).unwrap();
+    engine.flush().unwrap();
+    assert_eq!(engine.stats().0, 2, "two blocks");
+    assert_eq!(engine.count(&full_range_query()).unwrap(), total as u64);
+    let q = LogQuery {
+        ts_min: total as i64 - 3,
+        ..full_range_query()
+    };
+    assert_eq!(engine.query(&q).unwrap().len(), 3);
+    engine.optimize().unwrap();
+    assert_eq!(engine.count(&full_range_query()).unwrap(), total as u64);
+}

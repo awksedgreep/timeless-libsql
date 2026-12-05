@@ -1192,17 +1192,22 @@ impl BlockEngine {
         while start < buf.len() {
             let level = buf[start].level;
             let end = start + buf[start..].iter().take_while(|e| e.level == level).count();
-            let run = &buf[start..end];
-            let codec = if run.iter().any(LogEntry::is_rich) {
-                CODEC_RICH_RAW
-            } else {
-                CODEC_RAW
-            };
-            let (data, meta) = encode_block(run, codec, self.config.zstd_level)?;
-            // A level-pure run yields exactly one level: term here.
-            let terms = self.extract_terms(run);
-            blocks.push(EncodedBlock { meta, data, terms });
-            levels.push(level);
+            // A block the read path accepts holds at most
+            // MAX_BLOCK_ENTRIES; a longer level run (one large batch) is
+            // split rather than written as a block no query or optimize
+            // could decode again (#214).
+            for run in buf[start..end].chunks(timeless_codec::MAX_BLOCK_ENTRIES) {
+                let codec = if run.iter().any(LogEntry::is_rich) {
+                    CODEC_RICH_RAW
+                } else {
+                    CODEC_RAW
+                };
+                let (data, meta) = encode_block(run, codec, self.config.zstd_level)?;
+                // A level-pure run yields exactly one level: term here.
+                let terms = self.extract_terms(run);
+                blocks.push(EncodedBlock { meta, data, terms });
+                levels.push(level);
+            }
             start = end;
         }
         let encode_terms_ns = elapsed_ns(encode_started);

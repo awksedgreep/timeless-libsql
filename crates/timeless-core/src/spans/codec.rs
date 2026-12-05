@@ -284,6 +284,8 @@ pub fn encode_span_block(
     if !known_codec(codec) {
         return Err(format!("encode_span_block: unknown codec {codec}"));
     }
+    // Every decode path refuses more than MAX_BLOCK_ENTRIES (#214).
+    check_entry_count(entries.len(), "encode_span_block")?;
 
     let mut ts_min = i64::MAX;
     let mut ts_max = i64::MIN;
