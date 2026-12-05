@@ -1267,3 +1267,46 @@ fn rollup_chunks_per_group_stay_logarithmic_as_buckets_accumulate() {
         );
     }
 }
+
+/// A sample at i64::MIN has no bucket at a resolution above 1; it stays
+/// raw, and every other series still rolls up (#179: the bucket overflow
+/// error stopped rollups for the whole table).
+#[test]
+fn a_sample_with_no_bucket_does_not_stop_rollups() {
+    let engine = new_engine(Box::new(MemStore::new()));
+    engine.set_rollups(vec![RollupTier {
+        resolution: 60,
+        retention: 0,
+    }]);
+    let a = engine
+        .resolve_cached("a", &HashMap::from([("s".to_string(), "a".to_string())]))
+        .unwrap();
+    let b = engine
+        .resolve_cached("b", &HashMap::from([("s".to_string(), "b".to_string())]))
+        .unwrap();
+    engine.write_point(a, i64::MIN, 1.0);
+    engine.write_point(a, 1_000, 2.0);
+    for i in 0..100 {
+        engine.write_point(b, 1_000 + i * 10, i as f64);
+    }
+    engine.flush_all().unwrap();
+    let (chunks, buckets) = engine.rollup().unwrap();
+    assert!(
+        chunks >= 2 && buckets > 0,
+        "{chunks} chunks, {buckets} buckets"
+    );
+    assert!(!engine
+        .query_rollup_by_id(b, 60, i64::MIN, i64::MAX)
+        .unwrap()
+        .is_empty());
+    let a_rolled = engine
+        .query_rollup_by_id(a, 60, i64::MIN, i64::MAX)
+        .unwrap();
+    assert_eq!(a_rolled.len(), 1, "{a_rolled:?}");
+    assert_eq!(a_rolled[0].bucket_ts, 960);
+    assert_eq!(
+        engine.query_range_by_id(a, i64::MIN, 0).unwrap(),
+        vec![(i64::MIN, 1.0)],
+        "the sample stays raw"
+    );
+}

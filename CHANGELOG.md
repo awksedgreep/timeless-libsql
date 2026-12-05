@@ -38,6 +38,9 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   an earlier step, every commit failed until a restart. A failed step is
   now counted in `timeless_stats` key `self_maintenance_errors`, the commit
   goes ahead, and the table waits an interval before trying again (#178).
+- A sample at a timestamp so near `i64::MIN` that its rollup bucket cannot
+  be represented made every rollup call fail, so no series in the table was
+  rolled up. Such a sample now stays raw and the rest roll up (#179).
 
 ## [0.11.2] — 2026-12-05
 

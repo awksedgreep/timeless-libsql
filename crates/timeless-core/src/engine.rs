@@ -6274,7 +6274,11 @@ impl Engine {
                     Some(w) => w.saturating_add(1),
                     None => i64::MIN,
                 };
-                let samples = self.query_range_by_id(sid, start, produce_to)?;
+                let mut samples = self.query_range_by_id(sid, start, produce_to)?;
+                // A sample whose bucket start is below i64::MIN has no
+                // bucket at this resolution; it stays raw. Failing on it
+                // stopped rollups for every series (#179).
+                samples.retain(|(ts, _)| ts.div_euclid(r).checked_mul(r).is_some());
                 if samples.is_empty() {
                     break 'group;
                 }
