@@ -2483,6 +2483,20 @@ fn replace_placeholders(
     if let PromPlan::Selector { selector, .. } = plan {
         if let MetricSelection::Exact(metric) = &selector.metric {
             if let Some(replacement) = placeholders.remove(metric) {
+                // The placeholder stands for a whole MetricsQL expression:
+                // an offset, `@` or label filter written after it would be
+                // dropped here, and the query silently answered for the
+                // wrong time or series (#171). Refuse it instead.
+                if selector.timing != SelectorTiming::default() {
+                    return Err("offset and @ apply only to a selector or subquery here; \
+                         move them inside the MetricsQL function's argument"
+                        .into());
+                }
+                if !selector.filter.matchers.is_empty() {
+                    return Err("a label filter cannot follow a MetricsQL function call; \
+                         filter its argument instead"
+                        .into());
+                }
                 *plan = replacement;
                 return Ok(());
             }
@@ -4507,6 +4521,26 @@ fn strip_nan_points(mut series: Vec<IntermediateSeries>) -> Vec<IntermediateSeri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Offset, `@` and label filters after a MetricsQL call were dropped and
+    /// the query answered for now and every series (#171). They are refused;
+    /// inside the argument they still work.
+    #[test]
+    fn modifiers_after_a_metricsql_call_are_refused_not_dropped() {
+        for query in [
+            "rate(req_total[5m]) @ 1000",
+            "rate(req_total) offset 5m",
+            r#"label_set(gauge, "a", "b"){x="y"}"#,
+        ] {
+            let error = lower(query, 300_000, 60_000).unwrap_err();
+            assert!(error.contains("MetricsQL function"), "{query}: {error}");
+        }
+        for query in ["rate(req_total[5m] @ 1000)", "rate(req_total offset 5m)"] {
+            if let Err(error) = lower(query, 300_000, 60_000) {
+                panic!("{query}: {error}");
+            }
+        }
+    }
 
     /// The prefix aggregation form takes a parenthesized MetricsQL argument;
     /// these all failed with "invalid promql query" (#170).

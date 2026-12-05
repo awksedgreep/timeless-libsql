@@ -50,6 +50,11 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   `topk by (job) (1, ...)` — failed with "invalid promql query". The
   argument list keeps its parentheses and each argument is lowered on its
   own (#170).
+- On the MetricsQL route, an `offset`, `@` or label filter written after a
+  MetricsQL-only call — `rate(x[5m]) @ T`, `rate(x) offset 5m`,
+  `label_set(...){x="y"}` — was dropped, and the query answered for the
+  current time and every series with a 200. These are now refused with a
+  400; written inside the call's argument they work as before (#171).
 
 ## [0.11.1] — 2026-12-05
 
