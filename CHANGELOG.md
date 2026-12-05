@@ -40,6 +40,11 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   so disconnecting clients could queue far past `TIMELESS_LOGS_QUEUE_BYTES`.
   The charge now travels with the batch and is released once it is applied,
   as for traces (#238).
+- The logs server sent reads to its readers in a fixed rotation, so one slow
+  query stalled every request routed to its reader while another idled, and
+  `stats()` (behind the unauthenticated `/health` and `/metrics`) could wait
+  indefinitely. Readers now take from one shared queue, as for metrics
+  (#190), and `stats()` gives up after 5 seconds (#240).
 
 ## [0.11.6] — 2026-12-05
 

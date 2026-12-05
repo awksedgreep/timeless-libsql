@@ -1,7 +1,7 @@
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::thread::{self, JoinHandle};
@@ -1066,8 +1066,11 @@ struct StorageInner {
     /// for its whole duration (see SingleFlight).
     backup_guard: timeless_api_common::SingleFlight,
     writer: mpsc::Sender<WriteCommand>,
-    readers: Vec<mpsc::Sender<ReadCommand>>,
-    next_reader: AtomicUsize,
+    /// One queue every reader takes from: a request goes to whichever
+    /// reader is free instead of waiting, in a fixed rotation, behind a slow
+    /// query while another reader idles (#240; metrics #190).
+    readers: mpsc::Sender<ReadCommand>,
+    reader_count: usize,
     profile: Arc<StdMutex<QueueProfile>>,
     joins: Mutex<Vec<JoinHandle<Result<(), String>>>>,
     admission: Mutex<()>,
@@ -1088,6 +1091,9 @@ struct StorageInner {
 
 #[derive(Clone)]
 pub struct Storage(Arc<StorageInner>);
+
+/// The longest `stats()` waits for a reader.
+const STATS_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Bytes one queued entry holds: the struct plus each string's heap block,
 /// rounded up as an allocator would, with a minimum per allocation (#223).
@@ -1236,10 +1242,11 @@ impl Storage {
             .recv()
             .map_err(|_| "SQLite writer exited during startup".to_string())??;
 
-        let mut readers = Vec::with_capacity(reader_connections);
         let mut joins = vec![writer_join];
+        let (reader_tx, reader_rx) = mpsc::channel(queue_batches);
+        let reader_rx = Arc::new(StdMutex::new(reader_rx));
         for number in 0..reader_connections {
-            let (reader_tx, reader_rx) = mpsc::channel(queue_batches);
+            let reader_rx = Arc::clone(&reader_rx);
             let (ready_tx, ready_rx) = std_mpsc::channel();
             let reader_db = database_path.clone();
             let reader_ext = extension_path.clone();
@@ -1260,7 +1267,6 @@ impl Storage {
             ready_rx
                 .recv()
                 .map_err(|_| format!("SQLite reader {number} exited during startup"))??;
-            readers.push(reader_tx);
             joins.push(join);
         }
 
@@ -1269,8 +1275,8 @@ impl Storage {
             index_keys,
             otel_health: OnceLock::new(),
             writer: writer_tx,
-            readers,
-            next_reader: AtomicUsize::new(0),
+            readers: reader_tx,
+            reader_count: reader_connections,
             profile,
             joins: Mutex::new(joins),
             admission: Mutex::new(()),
@@ -1694,14 +1700,21 @@ impl Storage {
     }
 
     pub async fn stats(&self) -> Result<StorageStats, String> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.reader()
-            .send(ReadCommand::Stats(reply_tx))
+        // Bounded: /health and /metrics call this unauthenticated, and must
+        // answer even when every reader is busy with a long query (#240).
+        let read = async {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            self.reader()
+                .send(ReadCommand::Stats(reply_tx))
+                .await
+                .map_err(|_| "SQLite reader is not running".to_string())?;
+            reply_rx
+                .await
+                .map_err(|_| "SQLite reader stopped before stats completed".to_string())?
+        };
+        let mut stats = tokio::time::timeout(STATS_TIMEOUT, read)
             .await
-            .map_err(|_| "SQLite reader is not running".to_string())?;
-        let mut stats = reply_rx
-            .await
-            .map_err(|_| "SQLite reader stopped before stats completed".to_string())??;
+            .map_err(|_| format!("logs stats timed out after {STATS_TIMEOUT:?}"))??;
         stats.otel_traces = self
             .0
             .otel_health
@@ -1744,7 +1757,7 @@ impl Storage {
         stats.backup_errors = profile.backup_errors as i64;
         stats.last_error.clone_from(&profile.last_error);
         stats.writer_connections = 1;
-        stats.reader_connections = self.0.readers.len();
+        stats.reader_connections = self.0.reader_count;
         stats.command_queue_capacity_batches = self.0.queue_capacity;
         let (file, wal, shm) = database_file_sizes(&self.0.database_path);
         stats.database_file_bytes = file;
@@ -1755,8 +1768,7 @@ impl Storage {
     }
 
     fn reader(&self) -> &mpsc::Sender<ReadCommand> {
-        let number = self.0.next_reader.fetch_add(1, Ordering::Relaxed);
-        &self.0.readers[number % self.0.readers.len()]
+        &self.0.readers
     }
 
     fn begin_read(&self) -> (Arc<AtomicBool>, ReadCancellation) {
@@ -1781,8 +1793,9 @@ impl Storage {
             return Ok(());
         }
         let _admission = self.0.admission.lock().await;
-        for reader in &self.0.readers {
-            let _ = reader.send(ReadCommand::Shutdown).await;
+        // Each reader stops at the first Shutdown it takes.
+        for _ in 0..self.0.reader_count {
+            let _ = self.0.readers.send(ReadCommand::Shutdown).await;
         }
         let (reply_tx, reply_rx) = oneshot::channel();
         let writer_result = match self.0.writer.send(WriteCommand::Shutdown(reply_tx)).await {
@@ -2115,7 +2128,7 @@ fn optimize_entry_budget(actionable_entries: u64, sample_entries: u64, sample_by
 fn reader_main(
     database_path: PathBuf,
     extension_path: PathBuf,
-    mut commands: mpsc::Receiver<ReadCommand>,
+    commands: Arc<StdMutex<mpsc::Receiver<ReadCommand>>>,
     ready: std_mpsc::Sender<Result<(), String>>,
     profile: Arc<StdMutex<QueueProfile>>,
     timestamp_unit: TimestampUnit,
@@ -2130,7 +2143,15 @@ fn reader_main(
             return Err(error);
         }
     };
-    while let Some(command) = commands.blocking_recv() {
+    // The lock is held only while waiting for the next command: a reader
+    // running a query does not hold it, so another takes the next one.
+    let next = || {
+        commands
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .blocking_recv()
+    };
+    while let Some(command) = next() {
         match command {
             ReadCommand::Query {
                 spec,
