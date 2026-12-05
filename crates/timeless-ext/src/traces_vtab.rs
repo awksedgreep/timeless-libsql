@@ -1591,6 +1591,21 @@ impl Drop for TracesCursor<'_> {
     }
 }
 
+impl TracesCursor<'_> {
+    /// Hold `stream` and position it on its first row.
+    fn start_stream(&mut self, mut stream: SpanQueryStream) -> Result<()> {
+        self.current = match self.shared.engine.query_stream_next(&mut stream) {
+            Ok(row) => row,
+            Err(error) => {
+                self.shared.engine.finish_query_stream(&mut stream);
+                return Err(module_err(error));
+            }
+        };
+        self.stream = Some(stream);
+        Ok(())
+    }
+}
+
 unsafe impl VTabCursor for TracesCursor<'_> {
     /// Decode the pushed constraints per the best_index bitmask, run
     /// one engine query (sequential block reads — no rayon anywhere on
@@ -1865,7 +1880,7 @@ unsafe impl VTabCursor for TracesCursor<'_> {
             .acquire_read(self.connection, &self.table_name)
             .map_err(crate::shared::busy_err)?;
         match bounded {
-            Some((order, capacity)) => {
+            Some((order, Some(capacity))) => {
                 self.rows = self
                     .shared
                     .engine
@@ -1874,14 +1889,32 @@ unsafe impl VTabCursor for TracesCursor<'_> {
                         duration_min,
                         duration_max,
                         order,
-                        capacity,
+                        Some(capacity),
                         projection,
                         move || drop(read),
                     )
                     .map_err(module_err)?;
             }
+            // No limit to bound the ordered rows (`LIMIT -1`, a NULL
+            // offset, a recheck SQLite must make): stream them through the
+            // engine's time-ordered merge instead of collecting them (#275).
+            Some((order, None)) => {
+                self.start_stream(
+                    self.shared
+                        .engine
+                        .query_ordered_stream_projected_with_duration_after_snapshot(
+                            &query,
+                            duration_min,
+                            duration_max,
+                            order,
+                            projection,
+                            move || drop(read),
+                        )
+                        .map_err(module_err)?,
+                )?;
+            }
             None => {
-                let mut stream = self
+                let stream = self
                     .shared
                     .engine
                     .query_stream_projected_with_duration_after_snapshot(
@@ -1892,14 +1925,7 @@ unsafe impl VTabCursor for TracesCursor<'_> {
                         move || drop(read),
                     )
                     .map_err(module_err)?;
-                self.current = match self.shared.engine.query_stream_next(&mut stream) {
-                    Ok(row) => row,
-                    Err(error) => {
-                        self.shared.engine.finish_query_stream(&mut stream);
-                        return Err(module_err(error));
-                    }
-                };
-                self.stream = Some(stream);
+                self.start_stream(stream)?;
             }
         }
         Ok(())
@@ -3067,6 +3093,45 @@ mod schema_spike_tests {
 #[cfg(all(test, feature = "embedded"))]
 mod or_plan_tests {
     use super::*;
+
+    /// An ORDER BY with no usable limit streams in order (#275).
+    #[test]
+    fn unlimited_ordered_scans_stream_in_order() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::register_telemetry(&db).unwrap();
+        db.execute_batch(
+            "CREATE VIRTUAL TABLE traces USING timeless_traces;
+             WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 9999)
+             INSERT INTO traces(trace_id, span_id, name, service, start_ts, duration_ns)
+               SELECT printf('%032x', i), printf('%016x', i), 'op', 'svc', (i * 7919) % 5000, 1 FROM n;
+             INSERT INTO traces(traces) VALUES ('flush');
+             INSERT INTO traces(trace_id, span_id, name, service, start_ts, duration_ns)
+               VALUES (printf('%032x', 99999), printf('%016x', 99999), 'op', 'svc', 2500, 1);",
+        )
+        .unwrap();
+        let ids = |sql: &str| -> String {
+            db.query_row(
+                &format!("SELECT group_concat(hex(span_id)) FROM ({sql})"),
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        for dir in ["ASC", "DESC"] {
+            let want = ids(&format!(
+                "SELECT span_id FROM traces ORDER BY start_ts {dir}, span_id {dir}"
+            ));
+            for limit in ["LIMIT -1", "LIMIT 100000", "LIMIT -1 OFFSET 0"] {
+                assert_eq!(
+                    ids(&format!(
+                        "SELECT span_id FROM traces ORDER BY start_ts {dir} {limit}"
+                    )),
+                    want,
+                    "{dir} {limit}"
+                );
+            }
+        }
+    }
 
     /// OR branches that project different columns agree on rowids (#274).
     #[test]

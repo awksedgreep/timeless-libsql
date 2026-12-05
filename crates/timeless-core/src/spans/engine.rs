@@ -209,6 +209,14 @@ pub struct SpanQueryStream {
     /// it, so a write on this connection between two rows of the scan
     /// cannot make it fail or read a reused id (#271, as logs #234).
     blocks: PendingSpanBlocks,
+    /// Set for an ordered stream: blocks open in time order and their rows
+    /// merge through `merge` (best row on top), which holds only the rows of
+    /// blocks overlapping what is still to be returned, instead of every
+    /// matching row (#275, as logs #235).
+    order: Option<SpanQueryOrder>,
+    merge: BinaryHeap<std::cmp::Reverse<BoundedSpan>>,
+    merge_peak: usize,
+    next_source: usize,
     buffered: std::vec::IntoIter<SpanEntry>,
     decoded: std::vec::IntoIter<SpanEntry>,
     started: Instant,
@@ -219,6 +227,13 @@ pub struct SpanQueryStream {
     matched_spans: u64,
     returned_spans: u64,
     finished: bool,
+}
+
+impl SpanQueryStream {
+    /// The most rows an ordered stream's merge has held at once.
+    pub fn merge_peak(&self) -> usize {
+        self.merge_peak
+    }
 }
 
 /// Cumulative successful query work. Direct SQLite/libSQL users can inspect
@@ -2084,17 +2099,7 @@ impl SpanBlockEngine {
 
         if let Some(capacity) = max_spans {
             let mut blocks = snapshot.blocks;
-            match order {
-                SpanQueryOrder::Asc => {
-                    blocks.sort_by_key(|block| (block.meta.ts_min, block.sequence))
-                }
-                SpanQueryOrder::Desc => blocks.sort_by(|a, b| {
-                    b.meta
-                        .ts_max
-                        .cmp(&a.meta.ts_max)
-                        .then_with(|| a.sequence.cmp(&b.sequence))
-                }),
-            }
+            sort_blocks_for_order(&mut blocks, order);
             let mut heap: BinaryHeap<BoundedSpan> = BinaryHeap::new();
             let buffered_source = candidate_blocks as usize;
             for (row, entry) in snapshot.buffered.into_iter().enumerate() {
@@ -2157,7 +2162,9 @@ impl SpanBlockEngine {
                 }
             }
             let mut ranked = heap.into_vec();
-            ranked.sort_by(|a, b| compare_spans(&a.entry, &b.entry, order));
+            // The heap's full order: ties keep block order, as the ordered
+            // stream returns them (#275).
+            ranked.sort();
             out = ranked.into_iter().map(|ranked| ranked.entry).collect();
         } else {
             out = Vec::new();
@@ -2264,6 +2271,55 @@ impl SpanBlockEngine {
     where
         F: FnOnce(),
     {
+        self.open_query_stream(
+            q,
+            duration_min,
+            duration_max,
+            None,
+            projection,
+            after_snapshot,
+        )
+    }
+
+    /// A stream returning the rows `query_ordered_*` returns with no limit,
+    /// in the same order (start_ts, span_id, then block order), without
+    /// holding them all: blocks open in time order and merge through a heap,
+    /// so memory follows the blocks whose time ranges overlap rather than
+    /// the result (#275).
+    pub fn query_ordered_stream_projected_with_duration_after_snapshot<F>(
+        &self,
+        q: &SpanQuery,
+        duration_min: i64,
+        duration_max: i64,
+        order: SpanQueryOrder,
+        projection: SpanColumnMask,
+        after_snapshot: F,
+    ) -> Result<SpanQueryStream, String>
+    where
+        F: FnOnce(),
+    {
+        self.open_query_stream(
+            q,
+            duration_min,
+            duration_max,
+            Some(order),
+            projection,
+            after_snapshot,
+        )
+    }
+
+    fn open_query_stream<F>(
+        &self,
+        q: &SpanQuery,
+        duration_min: i64,
+        duration_max: i64,
+        order: Option<SpanQueryOrder>,
+        projection: SpanColumnMask,
+        after_snapshot: F,
+    ) -> Result<SpanQueryStream, String>
+    where
+        F: FnOnce(),
+    {
         let started = Instant::now();
         let snapshot_started = Instant::now();
         let snapshot = self.snapshot_query(q, duration_min, duration_max)?;
@@ -2292,12 +2348,43 @@ impl SpanBlockEngine {
                 .query_stable_location_snapshots
                 .fetch_add(1, Ordering::Relaxed);
         }
+        let mut blocks = snapshot.blocks;
+        let mut merge = BinaryHeap::new();
+        let mut buffered = snapshot.buffered;
+        let mut matched_spans = 0;
+        let projection = match order {
+            None => projection,
+            Some(order) => {
+                sort_blocks_for_order(&mut blocks, order);
+                // The live buffer generation is bounded; its matches wait in
+                // the merge, ordered after every block on ties.
+                matched_spans = buffered.len() as u64;
+                for (row, entry) in std::mem::take(&mut buffered).into_iter().enumerate() {
+                    merge.push(std::cmp::Reverse(BoundedSpan {
+                        entry,
+                        sequence: QuerySequence {
+                            source: usize::MAX,
+                            row,
+                        },
+                        order,
+                    }));
+                }
+                // The merge compares start_ts and span_id.
+                projection
+                    .union(SpanColumnMask::START_TS)
+                    .union(SpanColumnMask::SPAN_ID)
+            }
+        };
         Ok(SpanQueryStream {
             query: q.clone(),
             duration_min,
             duration_max,
-            blocks: self.register_stream_blocks(snapshot.blocks),
-            buffered: snapshot.buffered.into_iter(),
+            blocks: self.register_stream_blocks(blocks),
+            order,
+            merge_peak: merge.len(),
+            merge,
+            next_source: 0,
+            buffered: buffered.into_iter(),
             decoded: Vec::new().into_iter(),
             started,
             payload_blocks_read: if snapshot.stable_locations {
@@ -2308,17 +2395,95 @@ impl SpanBlockEngine {
             payload_bytes_read: snapshot.payload_bytes,
             decoded_spans: 0,
             decode_profile: SpanDecodeProfile::default(),
-            matched_spans: 0,
+            matched_spans,
             returned_spans: 0,
             finished: false,
             projection,
         })
     }
 
+    /// Decode the next pending block's matching rows.
+    fn stream_block_entries(
+        &self,
+        stream: &mut SpanQueryStream,
+        block: SpanQueryBlockSnapshot,
+    ) -> Result<Vec<SpanEntry>, String> {
+        let (bytes, store_read) = self.query_block_bytes(block)?;
+        stream.payload_blocks_read = stream.payload_blocks_read.saturating_add(store_read);
+        if store_read != 0 {
+            stream.payload_bytes_read =
+                stream.payload_bytes_read.saturating_add(bytes.len() as u64);
+        }
+        let predicate_mask =
+            query_predicate_mask(&stream.query, stream.duration_min, stream.duration_max);
+        let (entries, profile) =
+            decode_span_block_projected(&bytes, predicate_mask, stream.projection, |row| {
+                predicate_row_matches(row, &stream.query, stream.duration_min, stream.duration_max)
+            })?;
+        stream.decoded_spans = stream.decoded_spans.saturating_add(profile.examined_spans);
+        stream.matched_spans = stream.matched_spans.saturating_add(entries.len() as u64);
+        stream.decode_profile.add(profile);
+        self.store
+            .check_cancelled()
+            .map_err(|error| self.query_error(error))?;
+        Ok(entries)
+    }
+
+    fn ordered_stream_next(
+        &self,
+        stream: &mut SpanQueryStream,
+        order: SpanQueryOrder,
+    ) -> Result<Option<SpanEntry>, String> {
+        loop {
+            // Open the next block while it may hold a row at or ahead of
+            // the best one held: blocks are sorted by the bound that says so.
+            let next_block = {
+                let mut blocks = stream.blocks.lock().unwrap_or_else(|e| e.into_inner());
+                let open = blocks.front().is_some_and(|block| {
+                    stream.merge.peek().is_none_or(|best| match order {
+                        SpanQueryOrder::Asc => block.meta.ts_min <= best.0.entry.start_ts,
+                        SpanQueryOrder::Desc => block.meta.ts_max >= best.0.entry.start_ts,
+                    })
+                });
+                if open {
+                    blocks.pop_front()
+                } else {
+                    None
+                }
+            };
+            if let Some(block) = next_block {
+                let source = stream.next_source;
+                stream.next_source += 1;
+                for (row, entry) in self
+                    .stream_block_entries(stream, block)?
+                    .into_iter()
+                    .enumerate()
+                {
+                    stream.merge.push(std::cmp::Reverse(BoundedSpan {
+                        entry,
+                        sequence: QuerySequence { source, row },
+                        order,
+                    }));
+                }
+                stream.merge_peak = stream.merge_peak.max(stream.merge.len());
+                continue;
+            }
+            if let Some(std::cmp::Reverse(best)) = stream.merge.pop() {
+                stream.returned_spans = stream.returned_spans.saturating_add(1);
+                return Ok(Some(best.entry));
+            }
+            self.finish_query_stream(stream);
+            return Ok(None);
+        }
+    }
+
     pub fn query_stream_next(
         &self,
         stream: &mut SpanQueryStream,
     ) -> Result<Option<SpanEntry>, String> {
+        if let Some(order) = stream.order {
+            return self.ordered_stream_next(stream, order);
+        }
         loop {
             if let Some(entry) = stream.decoded.next() {
                 stream.returned_spans = stream.returned_spans.saturating_add(1);
@@ -2330,34 +2495,7 @@ impl SpanBlockEngine {
                 .unwrap_or_else(|e| e.into_inner())
                 .pop_front();
             if let Some(block) = next_block {
-                let (bytes, store_read) = self.query_block_bytes(block)?;
-                stream.payload_blocks_read = stream.payload_blocks_read.saturating_add(store_read);
-                if store_read != 0 {
-                    stream.payload_bytes_read =
-                        stream.payload_bytes_read.saturating_add(bytes.len() as u64);
-                }
-                let predicate_mask =
-                    query_predicate_mask(&stream.query, stream.duration_min, stream.duration_max);
-                let (entries, profile) = decode_span_block_projected(
-                    &bytes,
-                    predicate_mask,
-                    stream.projection,
-                    |row| {
-                        predicate_row_matches(
-                            row,
-                            &stream.query,
-                            stream.duration_min,
-                            stream.duration_max,
-                        )
-                    },
-                )?;
-                stream.decoded_spans = stream.decoded_spans.saturating_add(profile.examined_spans);
-                stream.matched_spans = stream.matched_spans.saturating_add(entries.len() as u64);
-                stream.decode_profile.add(profile);
-                self.store
-                    .check_cancelled()
-                    .map_err(|error| self.query_error(error))?;
-                stream.decoded = entries.into_iter();
+                stream.decoded = self.stream_block_entries(stream, block)?.into_iter();
                 continue;
             }
             if let Some(entry) = stream.buffered.next() {
@@ -3257,6 +3395,20 @@ fn predicate_row_matches(
         SpanAttributeScope::InstrumentationScope => row.instrumentation_scope,
     };
     filter.matches_json(encoded)
+}
+
+/// Blocks in the order an ordered read opens them: by the bound that says
+/// whether a block may hold the next row.
+fn sort_blocks_for_order(blocks: &mut [SpanQueryBlockSnapshot], order: SpanQueryOrder) {
+    match order {
+        SpanQueryOrder::Asc => blocks.sort_by_key(|block| (block.meta.ts_min, block.sequence)),
+        SpanQueryOrder::Desc => blocks.sort_by(|a, b| {
+            b.meta
+                .ts_max
+                .cmp(&a.meta.ts_max)
+                .then_with(|| a.sequence.cmp(&b.sequence))
+        }),
+    }
 }
 
 fn compare_spans(a: &SpanEntry, b: &SpanEntry, order: SpanQueryOrder) -> CmpOrdering {

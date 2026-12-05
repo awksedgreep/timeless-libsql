@@ -2353,3 +2353,78 @@ fn buffered_bytes_trigger_a_flush() {
     engine.push_batch(vec![big(8, 80), big(9, 90)]).unwrap();
     assert_eq!(engine.buffered_count(), 0);
 }
+
+/// The ordered stream returns exactly the bounded ordered rows, ties and
+/// buffered rows included, while holding only overlapping blocks (#275).
+#[test]
+fn ordered_stream_matches_the_bounded_order_with_bounded_memory() {
+    let engine =
+        SpanBlockEngine::new(Box::new(MemSpanStore::new()), SpanEngineConfig::default()).unwrap();
+    // Twenty time-ordered flushes of 100 spans sharing timestamps with
+    // their neighbours, overlapping late spans, and a live buffer.
+    let mut n = 0u32;
+    let mut next = |start_ts: i64, name: &str| {
+        n += 1;
+        let mut entry = span(1, 0, None, name, "svc", 1, 1, start_ts, &[]);
+        entry.span_id = (n as u64 * 7919 % 1000).to_be_bytes();
+        entry
+    };
+    for flush in 0..20i64 {
+        for i in 0..100i64 {
+            engine.push(next(flush * 90 + i, "row")).unwrap();
+        }
+        engine.flush().unwrap();
+    }
+    for i in 0..50i64 {
+        engine.push(next(i * 30, "late")).unwrap();
+    }
+    engine.flush().unwrap();
+    for i in 0..30i64 {
+        engine.push(next(i * 60, "buffered")).unwrap();
+    }
+    for (order, name) in [
+        (SpanQueryOrder::Asc, None),
+        (SpanQueryOrder::Desc, None),
+        (SpanQueryOrder::Asc, Some("late")),
+    ] {
+        let q = SpanQuery {
+            name: name.map(str::to_owned),
+            ..full_range_query()
+        };
+        let want = engine
+            .query_ordered_projected_with_duration_after_snapshot(
+                &q,
+                i64::MIN,
+                i64::MAX,
+                order,
+                Some(usize::MAX),
+                SpanColumnMask::ALL,
+                || {},
+            )
+            .unwrap();
+        let mut stream = engine
+            .query_ordered_stream_projected_with_duration_after_snapshot(
+                &q,
+                i64::MIN,
+                i64::MAX,
+                order,
+                SpanColumnMask::ALL,
+                || {},
+            )
+            .unwrap();
+        let mut got = Vec::new();
+        while let Some(row) = engine.query_stream_next(&mut stream).unwrap() {
+            got.push(row);
+        }
+        assert_eq!(got.len(), want.len(), "{order:?} {name:?}");
+        assert!(got == want, "{order:?} {name:?}: order differs");
+        if name.is_none() {
+            assert!(
+                stream.merge_peak() < want.len() / 2,
+                "{order:?}: peak {} of {}",
+                stream.merge_peak(),
+                want.len()
+            );
+        }
+    }
+}

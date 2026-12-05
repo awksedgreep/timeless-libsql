@@ -39,6 +39,12 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   branch is split instead of scanned, and a query that would leave SQLite to
   compare `attribute_filter` itself fails instead of dropping that branch's
   rows (#274).
+- Traces table: an `ORDER BY start_ts` whose LIMIT cannot bound the scan
+  (`LIMIT -1`, or a filter SQLite must recheck) collected every matching span
+  before returning one. It now streams through a time-ordered block merge
+  that holds only overlapping blocks: 300k spans, 192 MB peak RSS before,
+  20 MB after. Ties on `start_ts` and `span_id` now keep block order on every
+  ordered path (#275).
 
 ## [0.11.9] — 2026-12-05
 
