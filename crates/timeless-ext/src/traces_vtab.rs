@@ -131,6 +131,8 @@ const PLAN_TS_GT_SUFFIX: &str = "+ts-gt";
 const PLAN_TS_LT_SUFFIX: &str = "+ts-lt";
 const PLAN_DUR_GT_SUFFIX: &str = "+dur-gt";
 const PLAN_DUR_LT_SUFFIX: &str = "+dur-lt";
+/// `start_ts = v`: the one ts argument bounds both sides (#273).
+const PLAN_TS_EQ_SUFFIX: &str = "+ts-eq";
 
 /// Declared column indices (argv in xUpdate = these + 2).
 const COL_TRACE_ID: usize = 0;
@@ -912,6 +914,7 @@ unsafe impl<'vtab> VTab<'vtab> for TracesTab {
         let mut duration_hi_c: Option<usize> = None;
         let mut lo_strict = false;
         let mut hi_strict = false;
+        let mut ts_eq = false;
         let mut duration_lo_strict = false;
         let mut duration_hi_strict = false;
         let mut attribute_c: Option<usize> = None;
@@ -957,6 +960,10 @@ unsafe impl<'vtab> VTab<'vtab> for TracesTab {
                     status_c = Some(i)
                 }
                 (COL_NAME, SQLITE_INDEX_CONSTRAINT_EQ) if name_c.is_none() => name_c = Some(i),
+                (COL_START_TS, SQLITE_INDEX_CONSTRAINT_EQ) if lo_c.is_none() && hi_c.is_none() => {
+                    lo_c = Some(i);
+                    ts_eq = true;
+                }
                 (COL_START_TS, SQLITE_INDEX_CONSTRAINT_GE) if lo_c.is_none() => lo_c = Some(i),
                 (COL_START_TS, SQLITE_INDEX_CONSTRAINT_LE) if hi_c.is_none() => hi_c = Some(i),
                 (COL_START_TS, SQLITE_INDEX_CONSTRAINT_GT) if lo_c.is_none() => {
@@ -1082,6 +1089,9 @@ unsafe impl<'vtab> VTab<'vtab> for TracesTab {
             if duration_hi_strict {
                 plan.push_str(PLAN_DUR_LT_SUFFIX);
             }
+            if ts_eq {
+                plan.push_str(PLAN_TS_EQ_SUFFIX);
+            }
             info.set_idx_str(&plan);
             info.set_order_by_consumed(true);
             info.set_estimated_rows(100);
@@ -1102,6 +1112,9 @@ unsafe impl<'vtab> VTab<'vtab> for TracesTab {
             }
             if duration_hi_strict {
                 plan.push_str(PLAN_DUR_LT_SUFFIX);
+            }
+            if ts_eq {
+                plan.push_str(PLAN_TS_EQ_SUFFIX);
             }
             if !plan.is_empty() {
                 info.set_idx_str(&plan);
@@ -1269,33 +1282,56 @@ impl UpdateVTab<'_> for TracesTab {
             v => Some(parse_id::<8>(v, "parent_span_id")?),
         };
 
-        let name: Option<String> = args.get(2 + COL_NAME)?;
+        // SQLite does not apply a declared column's affinity to a virtual
+        // table's xUpdate values, so mirror it (#273): TEXT for the text
+        // columns (an INTEGER is its digits), INTEGER for start_ts,
+        // duration_ns and the counters ('1000' and 1000.0 are 1000).
+        let text_arg = |column: usize, name: &str| -> Result<Option<String>> {
+            match crate::sql_value::text_affinity(args.get::<rusqlite::types::Value>(2 + column)?) {
+                crate::sql_value::TextArg::Null => Ok(None),
+                crate::sql_value::TextArg::Text(text) => Ok(Some(text)),
+                crate::sql_value::TextArg::Other => {
+                    Err(module_err(format!("{name} must be TEXT or INTEGER")))
+                }
+            }
+        };
+        let integer_arg = |column: usize, name: &str| -> Result<Option<i64>> {
+            match args.get::<rusqlite::types::Value>(2 + column)? {
+                rusqlite::types::Value::Null => Ok(None),
+                value => crate::sql_value::integer_affinity(value)
+                    .map(Some)
+                    .ok_or_else(|| {
+                        module_err(format!("{name} must be an integer (or integral text/real)"))
+                    }),
+            }
+        };
+        let name = text_arg(COL_NAME, "name")?;
         let Some(name) = name else {
             return Err(module_err("name is required (TEXT)".into()));
         };
-        let explicit_service: Option<String> = args.get(2 + COL_SERVICE)?;
+        let explicit_service = text_arg(COL_SERVICE, "service")?;
 
         // kind/status: strict vocabularies; NULL takes the OTel default
         // (kind=internal, status=unset) — the one place we default
         // rather than reject, because the defaults ARE part of the
         // OTel data model, not guesses.
-        let kind_txt: Option<String> = args.get(2 + COL_KIND)?;
+        let kind_txt = text_arg(COL_KIND, "kind")?;
         let kind = match kind_txt {
             Some(k) => kind_from_name(&k).map_err(module_err)?,
             None => 0, // internal
         };
-        let status_txt: Option<String> = args.get(2 + COL_STATUS)?;
+        let status_txt = text_arg(COL_STATUS, "status")?;
         let status = match status_txt {
             Some(s) => status_from_name(&s).map_err(module_err)?,
             None => 0, // unset
         };
 
-        let start_ts: Option<i64> = args.get(2 + COL_START_TS)?;
+        let start_ts = integer_arg(COL_START_TS, "start_ts")?;
         let Some(start_ts) = start_ts else {
             return Err(module_err("start_ts is required (INTEGER, unix ns)".into()));
         };
         // duration defaults to 0 (a point event; OTel allows it).
-        let duration_ns: Option<i64> = args.get(2 + COL_DURATION)?;
+        let duration_ns = integer_arg(COL_DURATION, "duration_ns")?;
         let duration_ns = duration_ns.unwrap_or(0);
 
         // Rich OTel fields are public typed JSON, never flattened into
@@ -1307,7 +1343,7 @@ impl UpdateVTab<'_> for TracesTab {
             }
             None => Cow::Borrowed("{}"),
         };
-        let status_description: Option<String> = args.get(2 + COL_STATUS_DESCRIPTION)?;
+        let status_description = text_arg(COL_STATUS_DESCRIPTION, "status_description")?;
         let status_description = status_description
             .map(Cow::Owned)
             .unwrap_or(Cow::Borrowed(""));
@@ -1335,7 +1371,7 @@ impl UpdateVTab<'_> for TracesTab {
             Some(text) => Cow::Owned(otel_json::array(Some(text), "links").map_err(module_err)?),
             None => Cow::Borrowed("[]"),
         };
-        let trace_state: Option<String> = args.get(2 + COL_TRACE_STATE)?;
+        let trace_state = text_arg(COL_TRACE_STATE, "trace_state")?;
         let trace_state = trace_state.map(Cow::Owned).unwrap_or(Cow::Borrowed(""));
         // OTel-typed unsigned fields: NULL on insert stores 0, exactly
         // like the kind/status/duration defaults above — 0 IS the OTel
@@ -1343,8 +1379,7 @@ impl UpdateVTab<'_> for TracesTab {
         // explicit 0 are contractually identical on both the row and
         // batch paths (batches always carry explicit u32s).
         let unsigned = |column: usize, name: &str| -> Result<u32> {
-            let value: Option<i64> = args.get(2 + column)?;
-            match value {
+            match integer_arg(column, name)? {
                 None => Ok(0),
                 Some(value) => u32::try_from(value).map_err(|_| {
                     module_err(format!(
@@ -1359,11 +1394,11 @@ impl UpdateVTab<'_> for TracesTab {
             unsigned(COL_DROPPED_ATTRIBUTES, "dropped_attributes_count")?;
         let dropped_events_count = unsigned(COL_DROPPED_EVENTS, "dropped_events_count")?;
         let dropped_links_count = unsigned(COL_DROPPED_LINKS, "dropped_links_count")?;
-        let resource_schema_url: Option<String> = args.get(2 + COL_RESOURCE_SCHEMA_URL)?;
+        let resource_schema_url = text_arg(COL_RESOURCE_SCHEMA_URL, "resource_schema_url")?;
         let resource_schema_url = resource_schema_url
             .map(Cow::Owned)
             .unwrap_or(Cow::Borrowed(""));
-        let scope_schema_url: Option<String> = args.get(2 + COL_SCOPE_SCHEMA_URL)?;
+        let scope_schema_url = text_arg(COL_SCOPE_SCHEMA_URL, "scope_schema_url")?;
         let scope_schema_url = scope_schema_url
             .map(Cow::Owned)
             .unwrap_or(Cow::Borrowed(""));
@@ -1579,10 +1614,16 @@ unsafe impl VTabCursor for TracesCursor<'_> {
         let mut hi_strict = false;
         let mut duration_lo_strict = false;
         let mut duration_hi_strict = false;
+        let mut ts_eq = false;
         let mut plan_str = idx_str;
         // Strip in reverse append order; loop so mixed orders still parse.
-        for _ in 0..4 {
+        for _ in 0..5 {
             let mut stripped = false;
+            if let Some(rest) = plan_str.and_then(|p| p.strip_suffix(PLAN_TS_EQ_SUFFIX)) {
+                ts_eq = true;
+                plan_str = Some(rest);
+                stripped = true;
+            }
             if let Some(rest) = plan_str.and_then(|p| p.strip_suffix(PLAN_DUR_LT_SUFFIX)) {
                 duration_hi_strict = true;
                 plan_str = Some(rest);
@@ -1630,139 +1671,110 @@ unsafe impl VTabCursor for TracesCursor<'_> {
         } else {
             None
         };
-        let service: Option<String> = if idx_num & BIT_SERVICE != 0 {
-            let v: Option<String> = args.get(next())?;
-            if v.is_none() {
+        // xFilter receives dynamic SQLite values (#273). TEXT columns take
+        // TEXT affinity: an INTEGER compares as its digits, NULL matches
+        // nothing, and a REAL or BLOB is left unfiltered for SQLite's
+        // recheck (every constraint here but trace_id and attribute_filter
+        // is rechecked). An unfiltered constraint also makes the plan
+        // inexact, so a pushed LIMIT is not applied before the recheck.
+        let mut exact = true;
+        let mut text_constraint = |bit: c_int| -> Result<Option<String>> {
+            if idx_num & bit == 0 {
+                return Ok(None);
+            }
+            Ok(
+                match crate::sql_value::text_affinity(args.get::<rusqlite::types::Value>(next())?) {
+                    crate::sql_value::TextArg::Text(text) => Some(text),
+                    crate::sql_value::TextArg::Null => {
+                        impossible = true;
+                        None
+                    }
+                    crate::sql_value::TextArg::Other => {
+                        exact = false;
+                        None
+                    }
+                },
+            )
+        };
+        let service = text_constraint(BIT_SERVICE)?;
+        let kind_text = text_constraint(BIT_KIND)?;
+        let status_text = text_constraint(BIT_STATUS)?;
+        let name = text_constraint(BIT_NAME)?;
+        // An unknown kind or status name matches no stored span.
+        let kind: Option<u8> = match kind_text.as_deref().map(kind_from_name) {
+            Some(Ok(kind)) => Some(kind),
+            Some(Err(_)) => {
                 impossible = true;
+                None
             }
-            v
-        } else {
-            None
+            None => None,
         };
-        let kind: Option<u8> = if idx_num & BIT_KIND != 0 {
-            let v: Option<String> = args.get(next())?;
-            match v.as_deref().map(kind_from_name) {
-                Some(Ok(k)) => Some(k),
-                _ => {
-                    impossible = true;
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        let status: Option<u8> = if idx_num & BIT_STATUS != 0 {
-            let v: Option<String> = args.get(next())?;
-            match v.as_deref().map(status_from_name) {
-                Some(Ok(s)) => Some(s),
-                _ => {
-                    impossible = true;
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        let name: Option<String> = if idx_num & BIT_NAME != 0 {
-            let v: Option<String> = args.get(next())?;
-            if v.is_none() {
+        let status: Option<u8> = match status_text.as_deref().map(status_from_name) {
+            Some(Ok(status)) => Some(status),
+            Some(Err(_)) => {
                 impossible = true;
+                None
             }
-            v
-        } else {
+            None => None,
+        };
+        // INTEGER and REAL bounds become inclusive integer bounds
+        // (`start_ts >= 1500.5` is `>= 1501`: SQLite compares an INTEGER with
+        // a REAL numerically); NULL matches nothing; TEXT and BLOB are left
+        // unbounded for SQLite's recheck, inexactly (#273, as logs #248).
+        let mut integer_bound = |bit: c_int, strict: bool, lower: bool| -> Result<i64> {
+            let unbounded = if lower { i64::MIN } else { i64::MAX };
+            if idx_num & bit == 0 {
+                return Ok(unbounded);
+            }
+            match args.get::<rusqlite::types::Value>(next())? {
+                rusqlite::types::Value::Integer(value) => {
+                    let bound = if !strict {
+                        Some(value)
+                    } else if lower {
+                        value.checked_add(1)
+                    } else {
+                        value.checked_sub(1)
+                    };
+                    if bound.is_none() {
+                        impossible = true;
+                    }
+                    Ok(bound.unwrap_or(unbounded))
+                }
+                rusqlite::types::Value::Real(value) => {
+                    match crate::sql_value::real_integer_bound(value, strict, lower) {
+                        crate::sql_value::RealBound::At(bound) => Ok(bound),
+                        crate::sql_value::RealBound::Unbounded => Ok(unbounded),
+                        crate::sql_value::RealBound::Empty => {
+                            impossible = true;
+                            Ok(unbounded)
+                        }
+                    }
+                }
+                rusqlite::types::Value::Null => {
+                    impossible = true;
+                    Ok(unbounded)
+                }
+                _ => {
+                    exact = false;
+                    Ok(unbounded)
+                }
+            }
+        };
+        let ts_min = integer_bound(BIT_TS_LO, lo_strict, true)?;
+        let ts_hi = if ts_eq {
             None
-        };
-        let ts_min: i64 = if idx_num & BIT_TS_LO != 0 {
-            match args.get::<Option<i64>>(next())? {
-                Some(v) => {
-                    if !lo_strict {
-                        v
-                    } else {
-                        match v.checked_add(1) {
-                            Some(bound) => bound,
-                            None => {
-                                impossible = true;
-                                i64::MIN
-                            }
-                        }
-                    }
-                }
-                None => {
-                    impossible = true; // ts >= NULL matches nothing
-                    i64::MIN
-                }
-            }
         } else {
-            i64::MIN
+            Some(integer_bound(BIT_TS_HI, hi_strict, false)?)
         };
-        let ts_max: i64 = if idx_num & BIT_TS_HI != 0 {
-            match args.get::<Option<i64>>(next())? {
-                Some(v) => {
-                    if !hi_strict {
-                        v
-                    } else {
-                        match v.checked_sub(1) {
-                            Some(bound) => bound,
-                            None => {
-                                impossible = true;
-                                i64::MAX
-                            }
-                        }
-                    }
-                }
-                None => {
-                    impossible = true;
-                    i64::MAX
-                }
-            }
-        } else {
-            i64::MAX
-        };
-        let duration_min: i64 = if idx_num & BIT_DURATION_LO != 0 {
-            match args.get::<Option<i64>>(next())? {
-                Some(value) => {
-                    if !duration_lo_strict {
-                        value
-                    } else {
-                        match value.checked_add(1) {
-                            Some(bound) => bound,
-                            None => {
-                                impossible = true;
-                                i64::MIN
-                            }
-                        }
-                    }
-                }
-                None => {
-                    impossible = true;
-                    i64::MIN
-                }
-            }
-        } else {
-            i64::MIN
-        };
-        let duration_max: i64 = if idx_num & BIT_DURATION_HI != 0 {
-            match args.get::<Option<i64>>(next())? {
-                Some(value) => {
-                    if !duration_hi_strict {
-                        value
-                    } else {
-                        match value.checked_sub(1) {
-                            Some(bound) => bound,
-                            None => {
-                                impossible = true;
-                                i64::MAX
-                            }
-                        }
-                    }
-                }
-                None => {
-                    impossible = true;
-                    i64::MAX
-                }
-            }
-        } else {
-            i64::MAX
+        let duration_min = integer_bound(BIT_DURATION_LO, duration_lo_strict, true)?;
+        let duration_max = integer_bound(BIT_DURATION_HI, duration_hi_strict, false)?;
+        // An equality's one argument bounds both sides when it was
+        // translated (a non-integral REAL rounds up, and SQLite's recheck
+        // drops what that returns); anything else scans unbounded.
+        let ts_max = match ts_hi {
+            Some(bound) => bound,
+            None if exact && ts_min != i64::MIN => ts_min,
+            None => i64::MAX,
         };
         impossible |= ts_min > ts_max || duration_min > duration_max;
         let has_attribute = matches!(plan_str, Some(PLAN_ATTRIBUTE))
@@ -1810,7 +1822,9 @@ unsafe impl VTabCursor for TracesCursor<'_> {
                     .and_then(|value| usize::try_from(value).ok()),
                 _ => None,
             };
-            Some((order, capacity))
+            // A constraint left unfiltered for SQLite's recheck could drop
+            // rows after the limit was taken: collect them all instead.
+            Some((order, capacity.filter(|_| exact)))
         } else {
             None
         };
@@ -2935,6 +2949,92 @@ mod schema_spike_tests {
 #[cfg(all(test, feature = "embedded"))]
 mod or_plan_tests {
     use super::*;
+
+    /// Filters and inserts take SQL affinities, REAL bounds prune like
+    /// INTEGER ones, and `start_ts =` prunes blocks (#273).
+    #[test]
+    fn typed_values_behave_like_sql() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::register_telemetry(&db).unwrap();
+        db.execute_batch(
+            "CREATE VIRTUAL TABLE traces USING timeless_traces;
+             WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 19999)
+             INSERT INTO traces(trace_id, span_id, name, service, kind, status, start_ts, duration_ns)
+               SELECT printf('%032x', i), printf('%016x', i), 'op', 'svc', 'server', 'ok', i, i % 40 FROM n;
+             INSERT INTO traces(traces) VALUES ('flush');
+             INSERT INTO traces(trace_id, span_id, name, service, kind, status, start_ts, duration_ns, trace_flags)
+               VALUES (printf('%032x', 900001), printf('%016x', 900001), 123, 200, 'server', 'ok', '30000', 20.0, '1');
+             INSERT INTO traces(trace_id, span_id, name, service, kind, status, start_ts, duration_ns)
+               VALUES (printf('%032x', 900002), printf('%016x', 900002), 'op', '200', 'server', 'ok', 30001.0, 5);",
+        )
+        .unwrap();
+        let candidates = |db: &Connection| -> i64 {
+            db.query_row(
+                "SELECT value FROM timeless_stats('traces') WHERE key = 'query_candidate_blocks'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        let run = |sql: &str| -> (String, i64) {
+            let before = candidates(&db);
+            let rows: String = db
+                .query_row(
+                    &format!(
+                        "SELECT coalesce(group_concat(start_ts), '') FROM \
+                         (SELECT start_ts FROM traces WHERE {sql} ORDER BY start_ts)"
+                    ),
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            (rows, candidates(&db) - before)
+        };
+        // Typed filter values.
+        assert_eq!(run("service = 200").0, "30000,30001");
+        assert_eq!(run("service = 200.0").0, "");
+        assert_eq!(run("name = 123").0, "30000");
+        assert_eq!(run("kind = 1").0, "");
+        let (rows, integer_blocks) = run("start_ts >= 19995");
+        assert_eq!(rows, "19995,19996,19997,19998,19999,30000,30001");
+        assert_eq!(run("start_ts > 19994.5"), (rows.clone(), integer_blocks));
+        assert_eq!(run("start_ts >= '19995'").0, rows);
+        assert_eq!(run("start_ts >= 29999 AND duration_ns > 19.5").0, "30000");
+        // start_ts = prunes like a range.
+        let (rows, eq_blocks) = run("start_ts = 19995");
+        assert_eq!(rows, "19995");
+        assert!(
+            eq_blocks <= integer_blocks,
+            "{eq_blocks} > {integer_blocks}"
+        );
+        assert_eq!(run("start_ts = 19995.0").0, "19995");
+        assert_eq!(run("start_ts = 19995.5").0, "");
+        assert_eq!(run("start_ts = '19995'").0, "19995");
+        // A typed value SQLite must recheck does not cut a pushed LIMIT short.
+        let limited: String = db
+            .query_row(
+                "SELECT group_concat(start_ts) FROM (SELECT start_ts FROM traces \
+                 WHERE service = 200.0 OR service = '200' ORDER BY start_ts DESC LIMIT 2)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(limited, "30001,30000");
+        let flags: i64 = db
+            .query_row(
+                "SELECT trace_flags FROM traces WHERE start_ts = 30000",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(flags, 1);
+        let bad = db.execute(
+            "INSERT INTO traces(trace_id, span_id, name, service, start_ts) \
+             VALUES (printf('%032x', 9), printf('%016x', 9), 'op', 'svc', 1.5)",
+            [],
+        );
+        assert!(bad.is_err());
+    }
 
     /// TEXT equalities under a non-BINARY collation are left to SQLite: the
     /// engine compares bytes (#272).

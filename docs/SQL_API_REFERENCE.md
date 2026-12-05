@@ -450,6 +450,12 @@ TEXT and are returned as BLOBs. An all-zero parent means no parent. `kind` is
 `internal|server|client|producer|consumer`; `status` is
 `unset|ok|error`. `start_ts` and `duration_ns` use nanoseconds. `name` and
 `service` are at most 65,535 bytes; a longer one fails the INSERT.
+Values follow SQLite's column affinities on insert and in filters: `start_ts`,
+`duration_ns`, `trace_flags` and the counts accept an integer, integral text,
+or an integral REAL (`'1000'`, `1000.0`); the text columns accept TEXT or
+INTEGER, an INTEGER standing for its digits (`service = 200` matches `'200'`).
+A REAL bound compares numerically (`start_ts > 1500.5`), and text equalities
+under a collation other than BINARY are evaluated by SQLite.
 `attributes`, `resource`, and `instrumentation_scope` are typed JSON objects;
 `events` and `links` are typed JSON arrays. `trace_flags` and all dropped-value
 counts are lossless unsigned 32-bit values represented as non-negative SQLite

@@ -56,6 +56,49 @@ fn integral_f64(value: f64) -> Option<i64> {
     .then_some(value as i64)
 }
 
+pub(crate) enum RealBound {
+    At(i64),
+    Unbounded,
+    Empty,
+}
+
+/// The inclusive INTEGER bound equivalent to comparing an INTEGER column
+/// (a timestamp, a duration) with a REAL:
+/// a lower bound rounds up, an upper bound rounds down, and a strict
+/// comparison with a whole number steps past it.
+pub(crate) fn real_integer_bound(value: f64, strict: bool, lower: bool) -> RealBound {
+    const I64_MIN_F64: f64 = -9_223_372_036_854_775_808.0;
+    const I64_MAX_PLUS_ONE_F64: f64 = 9_223_372_036_854_775_808.0;
+    if value.is_nan() {
+        return RealBound::Empty;
+    }
+    let rounded = if lower { value.ceil() } else { value.floor() };
+    let rounded = if strict && rounded == value {
+        if lower {
+            rounded + 1.0
+        } else {
+            rounded - 1.0
+        }
+    } else {
+        rounded
+    };
+    if rounded >= I64_MAX_PLUS_ONE_F64 {
+        if lower {
+            RealBound::Empty
+        } else {
+            RealBound::Unbounded
+        }
+    } else if rounded < I64_MIN_F64 {
+        if lower {
+            RealBound::Unbounded
+        } else {
+            RealBound::Empty
+        }
+    } else {
+        RealBound::At(rounded as i64)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

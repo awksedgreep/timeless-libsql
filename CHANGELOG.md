@@ -26,6 +26,12 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   collation other than BINARY (`service = 'checkout' COLLATE NOCASE`) were
   compared byte for byte, missing rows. They are now left to SQLite, as on
   the logs table since #229 (#272).
+- Traces table: filters and inserts follow SQLite's column affinities. An
+  INTEGER `service`/`name`/`kind`/`status` value compares as its digits, a
+  REAL `start_ts`/`duration_ns` bound compares numerically instead of failing,
+  `'1000'` and `1000.0` insert as integers, and a value SQLite must recheck no
+  longer lets a pushed LIMIT stop early. `start_ts = v` now prunes blocks like
+  a range (#273).
 
 ## [0.11.9] — 2026-12-05
 

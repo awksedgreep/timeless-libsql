@@ -183,48 +183,6 @@ type ParsedMetadata = (
     Vec<(String, String)>,
 );
 
-enum RealBound {
-    At(i64),
-    Unbounded,
-    Empty,
-}
-
-/// The inclusive INTEGER bound equivalent to comparing `ts` with a REAL:
-/// a lower bound rounds up, an upper bound rounds down, and a strict
-/// comparison with a whole number steps past it.
-fn real_timestamp_bound(value: f64, strict: bool, lower: bool) -> RealBound {
-    const I64_MIN_F64: f64 = -9_223_372_036_854_775_808.0;
-    const I64_MAX_PLUS_ONE_F64: f64 = 9_223_372_036_854_775_808.0;
-    if value.is_nan() {
-        return RealBound::Empty;
-    }
-    let rounded = if lower { value.ceil() } else { value.floor() };
-    let rounded = if strict && rounded == value {
-        if lower {
-            rounded + 1.0
-        } else {
-            rounded - 1.0
-        }
-    } else {
-        rounded
-    };
-    if rounded >= I64_MAX_PLUS_ONE_F64 {
-        if lower {
-            RealBound::Empty
-        } else {
-            RealBound::Unbounded
-        }
-    } else if rounded < I64_MIN_F64 {
-        if lower {
-            RealBound::Unbounded
-        } else {
-            RealBound::Empty
-        }
-    } else {
-        RealBound::At(rounded as i64)
-    }
-}
-
 /// Whether `db`'s LIKE is SQLite's built-in one, which folds ASCII case
 /// only. ICU, or an application's like(), may match what trigram pruning
 /// would skip. When unsure, says no.
@@ -1775,10 +1733,10 @@ unsafe impl VTabCursor for LogsCursor<'_> {
                     Ok(bound.unwrap_or(unbounded))
                 }
                 rusqlite::types::Value::Real(value) => {
-                    match real_timestamp_bound(value, strict, lower) {
-                        RealBound::At(bound) => Ok(bound),
-                        RealBound::Unbounded => Ok(unbounded),
-                        RealBound::Empty => {
+                    match crate::sql_value::real_integer_bound(value, strict, lower) {
+                        crate::sql_value::RealBound::At(bound) => Ok(bound),
+                        crate::sql_value::RealBound::Unbounded => Ok(unbounded),
+                        crate::sql_value::RealBound::Empty => {
                             impossible = true;
                             Ok(unbounded)
                         }
