@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::thread::{self, JoinHandle};
@@ -391,8 +391,11 @@ struct StorageInner {
     /// for its whole duration (see SingleFlight).
     backup_guard: timeless_api_common::SingleFlight,
     writer: mpsc::Sender<WriteCommand>,
-    readers: Vec<mpsc::Sender<ReadCommand>>,
-    next_reader: AtomicUsize,
+    /// One queue every reader takes from: a request goes to whichever
+    /// reader is free instead of waiting, in a fixed rotation, behind a slow
+    /// search while another reader idles (#287; logs #240, metrics #190).
+    readers: mpsc::Sender<ReadCommand>,
+    reader_count: usize,
     profile: Arc<StdMutex<ApiProfile>>,
     admission: Mutex<()>,
     joins: Mutex<Vec<JoinHandle<Result<(), String>>>>,
@@ -410,6 +413,9 @@ struct StorageInner {
     /// Set once by the server after the exporter starts; stats read it.
     otel_health: std::sync::OnceLock<Arc<ExporterHealth>>,
 }
+
+/// The longest `stats()` waits for a reader (#287).
+const STATS_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 pub struct Storage(Arc<StorageInner>);
@@ -537,10 +543,11 @@ impl Storage {
             }
         }
 
-        let mut readers = Vec::with_capacity(reader_connections);
         let mut joins = vec![writer_join];
+        let (reader_tx, reader_rx) = mpsc::channel(queue_batches);
+        let reader_rx = Arc::new(StdMutex::new(reader_rx));
         for number in 0..reader_connections {
-            let (reader_tx, reader_rx) = mpsc::channel(queue_batches);
+            let reader_rx = Arc::clone(&reader_rx);
             let (ready_tx, ready_rx) = std_mpsc::channel();
             let reader_db = database_path.clone();
             let reader_ext = extension_path.clone();
@@ -558,14 +565,11 @@ impl Storage {
                 })
                 .map_err(|error| format!("spawn SQLite reader {number}: {error}"))?;
             match ready_rx.recv() {
-                Ok(Ok(())) => {
-                    readers.push(reader_tx);
-                    joins.push(join);
-                }
+                Ok(Ok(())) => joins.push(join),
                 Ok(Err(error)) => {
+                    // Closing the shared queue stops the readers started.
                     drop(reader_tx);
                     let _ = join.join();
-                    drop(readers);
                     drop(writer_tx);
                     for join in joins {
                         let _ = join.join();
@@ -575,7 +579,6 @@ impl Storage {
                 Err(_) => {
                     drop(reader_tx);
                     let _ = join.join();
-                    drop(readers);
                     drop(writer_tx);
                     for join in joins {
                         let _ = join.join();
@@ -588,8 +591,8 @@ impl Storage {
         Ok(Self(Arc::new(StorageInner {
             otel_health: std::sync::OnceLock::new(),
             writer: writer_tx,
-            readers,
-            next_reader: AtomicUsize::new(0),
+            readers: reader_tx,
+            reader_count: reader_connections,
             profile,
             admission: Mutex::new(()),
             joins: Mutex::new(joins),
@@ -934,14 +937,21 @@ impl Storage {
 
     pub async fn stats(&self) -> Result<StorageStats, String> {
         let total_started = Instant::now();
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.reader()
-            .send(ReadCommand::Stats(reply_tx))
+        // Bounded: /health and /metrics call this unauthenticated, and must
+        // answer even when every reader is busy with a long search (#287).
+        let read = async {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            self.reader()
+                .send(ReadCommand::Stats(reply_tx))
+                .await
+                .map_err(|_| "SQLite reader is not running".to_string())?;
+            reply_rx
+                .await
+                .map_err(|_| "SQLite reader stopped before stats completed".to_string())?
+        };
+        let (mut stats, sqlite_ns, retries) = tokio::time::timeout(STATS_TIMEOUT, read)
             .await
-            .map_err(|_| "SQLite reader is not running".to_string())?;
-        let (mut stats, sqlite_ns, retries) = reply_rx
-            .await
-            .map_err(|_| "SQLite reader stopped before stats completed".to_string())??;
+            .map_err(|_| format!("traces stats timed out after {STATS_TIMEOUT:?}"))??;
         stats.otel_traces = self
             .0
             .otel_health
@@ -959,7 +969,7 @@ impl Storage {
             apply_profile(&mut stats, &profile);
         }
         stats.writer_connections = 1;
-        stats.reader_connections = self.0.readers.len();
+        stats.reader_connections = self.0.reader_count;
         stats.command_queue_capacity_requests = self.0.queue_capacity;
         let (file, wal, shm) = database_file_sizes(&self.0.database_path);
         stats.database_file_bytes = file;
@@ -1074,8 +1084,7 @@ impl Storage {
     }
 
     fn reader(&self) -> &mpsc::Sender<ReadCommand> {
-        let number = self.0.next_reader.fetch_add(1, Ordering::Relaxed);
-        &self.0.readers[number % self.0.readers.len()]
+        &self.0.readers
     }
 
     pub async fn shutdown(&self) -> Result<(), String> {
@@ -1085,8 +1094,9 @@ impl Storage {
         // Serialize with admission so no accepted request can land behind the
         // shutdown marker. All prior writer commands drain in FIFO order.
         let _ordered = self.0.admission.lock().await;
-        for reader in &self.0.readers {
-            let _ = reader.send(ReadCommand::Shutdown).await;
+        // Each reader stops at the first Shutdown it takes.
+        for _ in 0..self.0.reader_count {
+            let _ = self.0.readers.send(ReadCommand::Shutdown).await;
         }
         let (reply_tx, reply_rx) = oneshot::channel();
         let writer_result = match self.0.writer.send(WriteCommand::Shutdown(reply_tx)).await {
@@ -1415,7 +1425,7 @@ fn reader_main(
     extension_path: PathBuf,
     retention: Option<Duration>,
     enforce_retention: bool,
-    mut commands: mpsc::Receiver<ReadCommand>,
+    commands: Arc<StdMutex<mpsc::Receiver<ReadCommand>>>,
     ready: std_mpsc::Sender<Result<(), String>>,
 ) -> Result<(), String> {
     let conn = match open_connection(
@@ -1434,7 +1444,15 @@ fn reader_main(
             return Err(error);
         }
     };
-    while let Some(command) = commands.blocking_recv() {
+    // The lock is held only while waiting for the next command: a reader
+    // running a search does not hold it, so another takes the next one.
+    let next = || {
+        commands
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .blocking_recv()
+    };
+    while let Some(command) = next() {
         match command {
             ReadCommand::Stats(reply) => {
                 let started = Instant::now();

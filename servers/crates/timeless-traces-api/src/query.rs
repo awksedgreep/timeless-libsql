@@ -105,9 +105,11 @@ impl ReadRequest {
             None => None,
             Some(raw) => Some(parse_time_micros("start", raw)?),
         };
+        // `end` names a whole microsecond: its last nanosecond is the
+        // inclusive bound, so a span later in it is not dropped (#288).
         let end_ns = match params.end.as_deref() {
             None => None,
-            Some(raw) => Some(parse_time_micros("end", raw)?),
+            Some(raw) => Some(parse_time_micros("end", raw)?.saturating_add(999)),
         };
         let limit = match params.limit.as_deref() {
             None => DEFAULT_LIMIT,
@@ -965,17 +967,72 @@ fn envelope(
     })
 }
 
+/// A Jaeger duration in nanoseconds: Go `time.ParseDuration` syntax, as
+/// Grafana and the Jaeger UI send it (`1.5ms`, `1m30s`, `250us`, `1µs`), or
+/// a bare integer of nanoseconds. Negative durations are refused (#289).
 fn parse_duration(value: &str) -> Result<i64, String> {
-    for (suffix, multiplier) in [("ms", 1_000_000), ("us", 1_000), ("s", 1_000_000_000)] {
-        if let Some(number) = value.strip_suffix(suffix) {
-            return parse_exact_integer("duration", number).and_then(|number| {
-                number
-                    .checked_mul(multiplier)
-                    .ok_or_else(|| format!("invalid Jaeger duration {value:?}"))
-            });
-        }
+    let invalid = || format!("invalid Jaeger duration {value:?}");
+    if value.starts_with('-') {
+        return Err(format!("Jaeger duration {value:?} must not be negative"));
     }
-    parse_exact_integer("duration", value)
+    let text = value.strip_prefix('+').unwrap_or(value);
+    if !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return text.parse::<i64>().map_err(|_| invalid());
+    }
+    const UNITS: [(&str, i128); 8] = [
+        ("ns", 1),
+        ("us", 1_000),
+        ("\u{b5}s", 1_000),
+        ("\u{3bc}s", 1_000),
+        ("ms", 1_000_000),
+        ("s", 1_000_000_000),
+        ("m", 60_000_000_000),
+        ("h", 3_600_000_000_000),
+    ];
+    let mut rest = text;
+    let mut total: i128 = 0;
+    if rest.is_empty() {
+        return Err(invalid());
+    }
+    while !rest.is_empty() {
+        let digits = rest
+            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .unwrap_or(rest.len());
+        let (number, after) = rest.split_at(digits);
+        let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
+        if whole.is_empty() && fraction.is_empty() || fraction.contains('.') {
+            return Err(invalid());
+        }
+        let unit_end = after
+            .find(|c: char| c.is_ascii_digit() || c == '.')
+            .unwrap_or(after.len());
+        let (unit, tail) = after.split_at(unit_end);
+        let scale = UNITS
+            .iter()
+            .find(|(name, _)| *name == unit)
+            .map(|(_, scale)| *scale)
+            .ok_or_else(invalid)?;
+        let whole: i128 = if whole.is_empty() {
+            0
+        } else {
+            whole.parse().map_err(|_| invalid())?
+        };
+        // Fractions truncate to whole nanoseconds, as Go's parser does.
+        let mut fractional: i128 = 0;
+        let mut divisor: i128 = 1;
+        for digit in fraction.bytes().take(18) {
+            fractional = fractional * 10 + i128::from(digit - b'0');
+            divisor *= 10;
+        }
+        total = whole
+            .checked_mul(scale)
+            .and_then(|nanos| nanos.checked_add(fractional * scale / divisor))
+            .and_then(|nanos| total.checked_add(nanos))
+            .filter(|nanos| *nanos <= i128::from(i64::MAX))
+            .ok_or_else(invalid)?;
+        rest = tail;
+    }
+    Ok(total as i64)
 }
 
 /// Strict integer parse: no prefixes, no trailing garbage, no silent
@@ -1111,6 +1168,25 @@ mod tests {
         assert!(parse_time_micros("start", "9223372036854775807").is_err());
         assert!(parse_duration("oops").is_err());
         assert!(parse_duration("10junkms").is_err());
+        // Go duration syntax, as Grafana and the Jaeger UI send it (#289).
+        for (text, nanos) in [
+            ("1.5ms", 1_500_000),
+            ("1m", 60_000_000_000),
+            ("1h", 3_600_000_000_000),
+            ("1000ns", 1_000),
+            ("1\u{b5}s", 1_000),
+            ("1\u{3bc}s", 1_000),
+            ("1m30s", 90_000_000_000),
+            (".5s", 500_000_000),
+            ("+2s", 2_000_000_000),
+            ("0", 0),
+        ] {
+            assert_eq!(parse_duration(text).unwrap(), nanos, "{text}");
+        }
+        for text in ["-5s", "", "1.2.3s", "s", "1x", "3000000h", ".", "1.5"] {
+            let error = parse_duration(text).unwrap_err();
+            assert!(error.contains(&format!("{text:?}")), "{text}: {error}");
+        }
     }
 
     #[test]
@@ -1126,6 +1202,18 @@ mod tests {
         };
         // Default limit when absent.
         assert!(ReadRequest::search(base.clone()).is_ok());
+        // `end` covers its whole microsecond; `start` begins at its first
+        // nanosecond (#288).
+        let bounds = |start: &str, end: &str| match ReadRequest::search(SearchParams {
+            start: Some(start.into()),
+            end: Some(end.into()),
+            ..base.clone()
+        }) {
+            Ok(ReadRequest::Search(search)) => (search.start_ns, search.end_ns),
+            _ => panic!("valid bounds"),
+        };
+        assert_eq!(bounds("5", "5"), (Some(5_000), Some(5_999)));
+        assert_eq!(bounds("-1", "-1"), (Some(-1_000), Some(-1)));
         for limit in ["100xyz", "-1", "1000001", "9223372036854775807"] {
             let params = SearchParams {
                 limit: Some(limit.into()),

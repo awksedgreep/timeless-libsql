@@ -90,6 +90,15 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
 - Traces server: Jaeger trace-by-id and search reported traces, not spans,
   in the result-row count, so `max_query_rows` let a 3,000-span trace
   through. They now count spans, as the native and dashboard reads do (#286).
+- Traces server: reads went to readers in a fixed rotation, so `/health`,
+  `/metrics` and stats queued behind slow searches (5.3 s with six large
+  searches in flight). Readers now take from one shared queue, and `stats()`
+  gives up after 5 seconds, as on the logs server (#287).
+- Traces server: a Jaeger `end` bound now covers its whole microsecond; a
+  span later in that microsecond was dropped (#288).
+- Traces server: Jaeger `minDuration`/`maxDuration` accept Go duration
+  syntax (`1.5ms`, `1m30s`, `250us`, `1µs`, `1h`) and refuse negative
+  durations (#289).
 
 ## [0.11.9] — 2026-12-05
 
