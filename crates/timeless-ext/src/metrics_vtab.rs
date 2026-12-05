@@ -598,6 +598,22 @@ impl MetricsTab {
                 .map_err(module_err)?
                 .unwrap_or_default(),
         );
+        // The flush interval too: another connection may have changed it,
+        // and a rolled-back change must not outlive its transaction (#166).
+        let flush_seconds = match shadow_meta::load_meta_text(
+            &host,
+            &self.database_name,
+            &self.table_name,
+            "flush_interval",
+        )
+        .map_err(module_err)?
+        {
+            Some(saved) => validate_flush_interval(&saved).map_err(module_err)?,
+            None => DEFAULT_FLUSH_INTERVAL_SECS,
+        };
+        self.shared
+            .engine
+            .set_flush_interval(flush_interval(flush_seconds));
         Ok(())
     }
 
@@ -811,7 +827,7 @@ impl MetricsTab {
                 &native.to_string(),
             )
             .map_err(module_err)?;
-            self.shared.engine.set_retention(Some(native));
+            self.shared.engine.set_retention_transactional(Some(native));
         } else if let Some(value) = cmd.strip_prefix("flush_interval:") {
             let seconds = validate_flush_interval(value).map_err(module_err)?;
             let host = unsafe { Connection::from_handle(self.db) }?;
@@ -825,7 +841,7 @@ impl MetricsTab {
             .map_err(module_err)?;
             self.shared
                 .engine
-                .set_flush_interval(flush_interval(seconds));
+                .set_flush_interval_transactional(flush_interval(seconds));
         } else if let Some(value) = cmd.strip_prefix("index_cache:") {
             // Recorded for the table; the cache takes its new size when the
             // engine is next opened, not under a live one.
@@ -2432,6 +2448,53 @@ mod schema_tests {
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap()
+    }
+
+    /// Setting commands rolled back with their savepoint or transaction
+    /// stop applying: a rolled-back `retention:` was still enforced later
+    /// in the transaction and deleted data, and a rolled-back
+    /// `flush_interval:` stayed in effect (#166).
+    #[test]
+    fn rolled_back_settings_stop_applying() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::register_telemetry(&db).unwrap();
+        db.execute_batch(
+            "CREATE VIRTUAL TABLE m USING timeless_metrics;
+             INSERT INTO m(name, ts, value, labels) VALUES ('cpu', 100, 1, '{}');
+             INSERT INTO m(m) VALUES ('flush');",
+        )
+        .unwrap();
+        let stat = |key: &str| -> Option<i64> {
+            db.query_row(
+                "SELECT value FROM timeless_stats('m') WHERE key = ?1",
+                [key],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        let flush_before = stat("flush_interval");
+        db.execute_batch(
+            "BEGIN;
+             SAVEPOINT s;
+             INSERT INTO m(m) VALUES ('retention:10s');
+             INSERT INTO m(m) VALUES ('flush_interval:1s');
+             ROLLBACK TO s;
+             RELEASE s;
+             INSERT INTO m(name, ts, value, labels) VALUES ('cpu', 1000, 2, '{}');
+             INSERT INTO m(m) VALUES ('flush');
+             INSERT INTO m(m) VALUES ('compact');
+             COMMIT;",
+        )
+        .unwrap();
+        let points: i64 = db
+            .query_row("SELECT count(*) FROM m", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(points, 2, "the rolled-back retention deleted nothing");
+        assert_eq!(stat("flush_interval"), flush_before);
+
+        db.execute_batch("BEGIN; INSERT INTO m(m) VALUES ('flush_interval:1s'); ROLLBACK;")
+            .unwrap();
+        assert_eq!(stat("flush_interval"), flush_before);
     }
 
     /// LIMIT/OFFSET pages of timeless_raw and timeless_raw_batches must

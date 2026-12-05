@@ -949,6 +949,11 @@ struct TxnFrame {
     /// Ladder value before the first configuration change in this frame.
     /// The matching `_meta` update rides the same SQLite transaction.
     rollup_tiers_before: Option<Vec<RollupTier>>,
+    /// Raw retention before the first change in this frame (#166).
+    retention_before: Option<i64>,
+    /// Flush interval, in milliseconds, before the first change in this
+    /// frame (#166).
+    flush_interval_before: Option<u64>,
 }
 
 #[derive(Default)]
@@ -2026,6 +2031,8 @@ impl Engine {
         frame.savepoint = savepoint;
         frame.series_changed = false;
         frame.rollup_tiers_before = None;
+        frame.retention_before = None;
+        frame.flush_interval_before = None;
         frame
     }
 
@@ -2066,6 +2073,12 @@ impl Engine {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner()) = tiers;
         }
+        if let Some(retention) = frame.retention_before.take() {
+            self.set_retention(Some(retention));
+        }
+        if let Some(ms) = frame.flush_interval_before.take() {
+            self.flush_interval_ms.store(ms, Ordering::Relaxed);
+        }
 
         // SQLite's rollback restored the catalog rows and the label index;
         // only the cache may hold ids that no longer exist.
@@ -2077,6 +2090,12 @@ impl Engine {
     fn merge_txn_frame(parent: &mut TxnFrame, child: &mut TxnFrame) {
         if parent.rollup_tiers_before.is_none() {
             parent.rollup_tiers_before = child.rollup_tiers_before.take();
+        }
+        if parent.retention_before.is_none() {
+            parent.retention_before = child.retention_before.take();
+        }
+        if parent.flush_interval_before.is_none() {
+            parent.flush_interval_before = child.flush_interval_before.take();
         }
         parent.series_changed |= std::mem::take(&mut child.series_changed);
     }
@@ -2895,6 +2914,18 @@ impl Engine {
     /// committed point might wait in memory. Points are stored when their
     /// transaction commits now, so what is left of it is the pace of the
     /// table's own maintenance.
+    /// [`Self::set_flush_interval`] inside the host's transaction: a
+    /// rollback (outer or to a savepoint) puts the previous interval back,
+    /// as it puts back the `_meta` row that records it (#166).
+    pub fn set_flush_interval_transactional(&self, interval: Option<Duration>) {
+        let mut journal = self.txn_guard();
+        if let Some(journal) = journal.as_deref_mut() {
+            let before = self.flush_interval_ms.load(Ordering::Relaxed);
+            journal.flush_interval_before.get_or_insert(before);
+        }
+        self.set_flush_interval(interval);
+    }
+
     pub fn set_flush_interval(&self, interval: Option<Duration>) {
         let ms = interval.map_or(0, |interval| {
             u64::try_from(interval.as_millis())
@@ -6465,6 +6496,20 @@ impl Engine {
     /// F2: configure the automatic retention window (NATIVE ts units;
     /// None disables). Idempotent — called at every connect with the
     /// persisted table setting.
+    /// [`Self::set_retention`] inside the host's transaction: a rollback
+    /// (outer or to a savepoint) puts the previous window back, as it puts
+    /// back the `_meta` row that records it. Without this, a rolled-back
+    /// `retention:` command was still enforced later in the transaction
+    /// and deleted data (#166).
+    pub fn set_retention_transactional(&self, native: Option<i64>) {
+        let mut journal = self.txn_guard();
+        if let Some(journal) = journal.as_deref_mut() {
+            let before = self.retention_native.load(Ordering::Relaxed);
+            journal.retention_before.get_or_insert(before);
+        }
+        self.set_retention(native);
+    }
+
     pub fn set_retention(&self, native: Option<i64>) {
         let native = native.unwrap_or(0).max(0);
         if self.retention_native.swap(native, Ordering::Relaxed) != native {

@@ -25,6 +25,13 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   series in id order and sorted them by labels afterwards, so consecutive
   pages repeated some rows and never returned others. Series are now read in
   the output's labels order (#165).
+- A `retention:` or `flush_interval:` command rolled back with its savepoint
+  or transaction kept applying: a rolled-back retention window was enforced
+  by a later flush in the same transaction and deleted data, and a
+  rolled-back flush interval stayed in effect. Both are now journaled like
+  the rollup ladder, and the flush interval is reloaded with the other
+  settings at the start of each write transaction, so another connection's
+  change is seen too (#166).
 
 ## [0.11.1] — 2026-12-05
 
