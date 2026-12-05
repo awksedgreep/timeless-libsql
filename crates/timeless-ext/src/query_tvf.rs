@@ -1109,8 +1109,12 @@ const MAX_INDEXED_ALTERNATIVES: usize = 512;
 /// matches series without the label and cannot be narrowed this way; nor
 /// can a negative matcher. The result is only a hint: every matcher is
 /// still applied to the rows.
+/// `metric` scopes the values read to that metric's series: reading every
+/// value of the key across the table cost a narrow query as much as the
+/// table's widest metric (#185).
 fn indexed_alternatives(
     engine: &Engine,
+    metric: Option<&str>,
     matchers: &[(String, LabelMatcher)],
 ) -> Result<Vec<(String, Vec<String>)>> {
     let mut out = Vec::new();
@@ -1122,7 +1126,7 @@ fn indexed_alternatives(
             continue;
         }
         let accepted: Vec<String> = engine
-            .label_values(None, key)
+            .label_values(metric, key)
             .map_err(module_err)?
             .into_iter()
             .filter(|value| regex.is_match(value))
@@ -1158,7 +1162,11 @@ fn metric_candidates(
             .map(|info| vec![(sid, info.labels)])
             .unwrap_or_default(),
         SeriesSelection::All => engine
-            .select_series_hinted(metric, eq, &indexed_alternatives(engine, matchers)?)
+            .select_series_hinted(
+                metric,
+                eq,
+                &indexed_alternatives(engine, Some(metric), matchers)?,
+            )
             .map_err(module_err)?
             .into_iter()
             .filter(|(_, labels)| matchers_pass(labels, matchers))
@@ -1177,7 +1185,11 @@ pub(crate) fn metric_candidate_ids(
         return engine.select_series_ids(metric, eq).map_err(module_err);
     }
     Ok(engine
-        .select_series_hinted(metric, eq, &indexed_alternatives(engine, matchers)?)
+        .select_series_hinted(
+            metric,
+            eq,
+            &indexed_alternatives(engine, Some(metric), matchers)?,
+        )
         .map_err(module_err)?
         .into_iter()
         .filter(|(_, labels)| matchers_pass(labels, matchers))
@@ -4836,7 +4848,8 @@ unsafe impl VTabCursor for SeriesCursor<'_> {
                 let mut ids = Vec::new();
                 let mut work = 0_u64;
                 let mut bytes = 0_u64;
-                let alternatives = indexed_alternatives(&shared.engine, &matchers)?;
+                let alternatives =
+                    indexed_alternatives(&shared.engine, metric.as_deref(), &matchers)?;
                 // What a selective read already fetched is kept for its
                 // rows; a large one streams by id instead.
                 let mut kept: Option<Vec<(i64, timeless_core::SeriesInfo)>> = Some(Vec::new());

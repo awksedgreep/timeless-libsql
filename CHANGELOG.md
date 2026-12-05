@@ -67,6 +67,15 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   and labels held once per series. The scan still holds its whole result
   before the first row; for bounded reads use `LIMIT` or the frame
   functions (#184).
+- Metrics maintenance (#185): raw retention deletes at most 4,096 expired
+  chunks a pass, as rollup retention does, instead of every expired chunk
+  in one transaction. A rollup tier no longer rolls up buckets its own
+  retention would delete at once, so an idle series whose tier data
+  expired is not rolled up and deleted again every cycle. A label regex
+  reads the label's values within the queried metric, not across the
+  table. A recent-window chunk lookup still walks the series' chunk index
+  from its start, measured at 0.47 ms over 20,000 chunks of one series;
+  bounding it needs a stored chunk-span field, left for a format change.
 
 ## [0.11.2] — 2026-12-05
 

@@ -409,3 +409,26 @@ fn a_far_future_sample_does_not_make_retention_delete_real_data() {
         "the stray sample is not retention's to remove"
     );
 }
+
+/// Raw retention deletes in batches, as rollup retention does: enabling it
+/// over a backlog deleted every expired chunk in one transaction (#185).
+#[test]
+fn raw_retention_over_a_backlog_deletes_in_batches() {
+    let dir = temp_dir("raw_batches");
+    let engine = Engine::in_memory(dir, 100_000, 0, 3, 64 << 20, false).unwrap();
+    let sid = engine.resolve_cached("cpu", &HashMap::new()).unwrap();
+    for i in 0..5_000 {
+        engine.write_point(sid, 1_000 + i, 1.0);
+        engine.flush_all().unwrap();
+    }
+    engine.write_point(sid, 1_000_000, 2.0);
+    engine.flush_all().unwrap();
+    engine.set_retention(Some(100));
+    assert_eq!(engine.apply_retention().unwrap(), 4_096, "one batch");
+    assert_eq!(engine.apply_retention().unwrap(), 5_000 - 4_096, "the rest");
+    assert_eq!(engine.apply_retention().unwrap(), 0);
+    assert_eq!(
+        engine.query_range_by_id(sid, i64::MIN, i64::MAX).unwrap(),
+        vec![(1_000_000, 2.0)]
+    );
+}

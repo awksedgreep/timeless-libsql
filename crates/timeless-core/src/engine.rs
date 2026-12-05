@@ -120,6 +120,8 @@ impl MetricsCompactionBudget {
 /// drained over successive maintenance passes instead of allocating and
 /// deleting millions of rollup identities in one transaction.
 const ROLLUP_RETENTION_DELETE_BATCH: usize = 4096;
+/// Raw chunks one retention pass deletes at most.
+const RAW_RETENTION_DELETE_BATCH: usize = 4096;
 /// Buckets a merged rollup chunk holds at most. Retention is chunk-granular,
 /// so this is also how far a tier may overrun its window: at a 5-minute
 /// tier 21 hours, at an hourly one 11 days. Per bucket, the row and frame
@@ -6338,6 +6340,18 @@ impl Engine {
                     };
                 }
                 let r = tier.resolution;
+                // The oldest bucket the tier's retention keeps, measured
+                // as apply_retention measures it (never from past a day
+                // ahead of the wall clock), less one bucket of slack.
+                let tier_floor = (tier.retention > 0)
+                    .then(|| {
+                        Self::retention_high_water(high_water)
+                            .saturating_sub(tier.retention)
+                            .saturating_sub(r)
+                            .div_euclid(r)
+                            .checked_mul(r)
+                    })
+                    .flatten();
                 // Eligible buckets: B + R - 1 <= high_water - R (one full
                 // bucket of settle). produce_to is that last coverage end.
                 let Some(produce_to) = produce_to_for(r) else {
@@ -6354,6 +6368,16 @@ impl Engine {
                     Some(w) => w.saturating_add(1),
                     None => i64::MIN,
                 };
+                // Nothing the tier's retention would delete at once: an
+                // idle series whose rollups expired lost its watermark and
+                // was rolled up, and deleted, again every cycle (#185).
+                let start = match tier_floor {
+                    Some(floor) if floor > start => floor,
+                    _ => start,
+                };
+                if start > produce_to {
+                    break 'group;
+                }
                 let mut samples = self.query_range_by_id(sid, start, produce_to)?;
                 // A sample whose bucket start is below i64::MIN has no
                 // bucket at this resolution; it stays raw. Failing on it
@@ -6732,10 +6756,23 @@ impl Engine {
     /// Called by the maintenance wrappers AFTER their transition guard
     /// is released (delete_before takes it again); must never run under
     /// an engine lock. Manual `prune:<ts>` is unaffected.
-    pub fn apply_retention(&self) -> EngineResult<usize> {
+    /// The high water retention is measured from: the newest stored
+    /// timestamp, but never further ahead than a day past the wall clock.
+    fn retention_high_water(high_water: i64) -> i64 {
         /// How far past the wall clock a stored timestamp may move the
         /// retention high water.
         const RETENTION_FUTURE_SLACK_SECS: i64 = 86_400;
+        high_water.min(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(i64::MAX, |now| {
+                    i64::try_from(now.as_secs()).unwrap_or(i64::MAX)
+                })
+                .saturating_add(RETENTION_FUTURE_SLACK_SECS),
+        )
+    }
+
+    pub fn apply_retention(&self) -> EngineResult<usize> {
         let retention = self.retention_native.load(Ordering::Relaxed);
         let tiers: Vec<RollupTier> = self
             .rollup_tiers()
@@ -6771,14 +6808,7 @@ impl Engine {
         // high water decades ahead and every cutoff past all real data.
         // Such a sample then outlives retention, as before; `prune-after`
         // is its repair.
-        let high_water = high_water.min(
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(i64::MAX, |now| {
-                    i64::try_from(now.as_secs()).unwrap_or(i64::MAX)
-                })
-                .saturating_add(RETENTION_FUTURE_SLACK_SECS),
-        );
+        let high_water = Self::retention_high_water(high_water);
         if floor != i64::MIN && high_water < floor.saturating_add(slice) {
             return Ok(0); // hasn't advanced meaningfully since last time
         }
@@ -6786,11 +6816,16 @@ impl Engine {
         let mut retention_complete = true;
         if retention > 0 {
             let cutoff = high_water.saturating_sub(retention);
-            let (chunks, _units, errors) = self.delete_before(cutoff);
+            // In batches, as rollup retention is: enabling retention over
+            // a backlog deleted every expired chunk in one transaction
+            // (#185). What is left goes in the next pass.
+            let (chunks, more, errors) =
+                self.delete_before_bounded(cutoff, Some(RAW_RETENTION_DELETE_BATCH));
             if !errors.is_empty() {
                 return Err(format!("retention prune failed: {}", errors.join("; ")));
             }
             pruned += chunks;
+            retention_complete &= !more;
         }
         for tier in &tiers {
             let cutoff = high_water.saturating_sub(tier.retention);
@@ -6875,11 +6910,26 @@ impl Engine {
     /// Drop whole raw chunks that end before `before_ts`, in the caller's
     /// transaction. Returns (chunks, rows, errors); a chunk is a row.
     pub fn delete_before(&self, before_ts: i64) -> (usize, usize, Vec<String>) {
+        let (chunks, _, errors) = self.delete_before_bounded(before_ts, None);
+        (chunks, chunks, errors)
+    }
+
+    /// [`Self::delete_before`] of at most `max_chunks` chunks. Returns
+    /// (chunks deleted, whether more are due, errors).
+    fn delete_before_bounded(
+        &self,
+        before_ts: i64,
+        max_chunks: Option<usize>,
+    ) -> (usize, bool, Vec<String>) {
         let _transition = self.transition_write();
-        let locs = match self.store.chunk_locs_outside(Some(before_ts), None) {
+        let mut locs = match self.store.chunk_locs_outside(Some(before_ts), None) {
             Ok(locs) => locs,
-            Err(error) => return (0, 0, vec![error]),
+            Err(error) => return (0, false, vec![error]),
         };
+        let more = max_chunks.is_some_and(|max| locs.len() > max);
+        if let Some(max) = max_chunks {
+            locs.truncate(max);
+        }
         let mut errors = self.store.delete_chunks(&locs);
         if !locs.is_empty() {
             // A series may have lost its last raw chunk: its rollup pieces
@@ -6887,14 +6937,15 @@ impl Engine {
             self.rollup_merge_due.store(true, Ordering::Relaxed);
         }
         // A late write's samples before the cutoff are gone: what the
-        // rollup holds of that span is all there is to read.
+        // rollup holds of that span is all there is to read. (A mark whose
+        // raw samples are still stored is kept, so a partial batch is safe.)
         if errors.is_empty() {
             if let Err(error) = self.store.drop_rollup_late(Some(before_ts)) {
                 errors.push(format!("late-write marks: {error}"));
             }
         }
         self.chunks_changed();
-        (locs.len(), locs.len(), errors)
+        (locs.len(), more, errors)
     }
 
     /// Repair inverse of [`Self::delete_before`]: drop whole raw chunks whose

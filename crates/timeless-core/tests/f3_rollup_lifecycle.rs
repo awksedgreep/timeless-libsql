@@ -1310,3 +1310,47 @@ fn a_sample_with_no_bucket_does_not_stop_rollups() {
         "the sample stays raw"
     );
 }
+
+/// A tier does not roll up what its own retention would delete at once:
+/// an idle series whose rollups expired was rolled up and deleted again
+/// every cycle (#185).
+#[test]
+fn an_idle_series_is_not_rerolled_past_its_tier_retention() {
+    let engine = new_engine(Box::new(MemStore::new()));
+    engine.set_rollups(vec![RollupTier {
+        resolution: 60,
+        retention: 600,
+    }]);
+    let idle = engine
+        .resolve_cached("idle", &HashMap::from([("s".to_string(), "i".to_string())]))
+        .unwrap();
+    let busy = engine
+        .resolve_cached("busy", &HashMap::from([("s".to_string(), "b".to_string())]))
+        .unwrap();
+    for i in 0..20 {
+        engine.write_point(idle, 1_000 + i * 10, 1.0);
+    }
+    for i in 0..100 {
+        engine.write_point(busy, 100_000 + i * 10, 1.0);
+    }
+    engine.flush_all().unwrap();
+    engine.rollup().unwrap();
+    engine.apply_retention().unwrap();
+    assert!(engine
+        .query_rollup_by_id(idle, 60, i64::MIN, i64::MAX)
+        .unwrap()
+        .is_empty());
+    assert!(!engine
+        .query_rollup_by_id(busy, 60, i64::MIN, i64::MAX)
+        .unwrap()
+        .is_empty());
+    // Nothing for either series to roll up again.
+    engine.write_point(busy, 100_000 + 100 * 10, 1.0);
+    engine.flush_all().unwrap();
+    let (_, buckets) = engine.rollup().unwrap();
+    assert!(buckets <= 1, "only the newly settled bucket, got {buckets}");
+    assert!(engine
+        .query_rollup_by_id(idle, 60, i64::MIN, i64::MAX)
+        .unwrap()
+        .is_empty());
+}
