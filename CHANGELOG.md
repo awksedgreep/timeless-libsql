@@ -22,6 +22,10 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   written after it began. Before removing a block, the engine now reads its
   payload into any open scan that still needs it, as logs does since #234
   (#271).
+- Traces table: `service`, `name`, `kind` and `status` equalities under a
+  collation other than BINARY (`service = 'checkout' COLLATE NOCASE`) were
+  compared byte for byte, missing rows. They are now left to SQLite, as on
+  the logs table since #229 (#272).
 
 ## [0.11.9] — 2026-12-05
 

@@ -928,6 +928,23 @@ unsafe impl<'vtab> VTab<'vtab> for TracesTab {
                 }
                 continue;
             }
+            // A TEXT equality pushed to the engine compares bytes: under
+            // another collation (`service = 'API' COLLATE NOCASE`) SQLite
+            // could only recheck the rows the engine returned, so leave it
+            // to SQLite (#272, as logs #229).
+            let text_eq_column = c.operator() == SQLITE_INDEX_CONSTRAINT_EQ
+                && matches!(
+                    c.column() as usize,
+                    COL_SERVICE | COL_KIND | COL_STATUS | COL_NAME
+                );
+            if text_eq_column
+                && !info
+                    .collation(i)
+                    .map_or(true, |collation| collation.eq_ignore_ascii_case("BINARY"))
+            {
+                bounded_safe = false;
+                continue;
+            }
             match (c.column() as usize, c.operator()) {
                 (_, SQLITE_INDEX_CONSTRAINT_LIMIT) if limit_c.is_none() => limit_c = Some(i),
                 (_, SQLITE_INDEX_CONSTRAINT_OFFSET) if offset_c.is_none() => offset_c = Some(i),
@@ -2918,6 +2935,41 @@ mod schema_spike_tests {
 #[cfg(all(test, feature = "embedded"))]
 mod or_plan_tests {
     use super::*;
+
+    /// TEXT equalities under a non-BINARY collation are left to SQLite: the
+    /// engine compares bytes (#272).
+    #[test]
+    fn collated_text_equalities_are_left_to_sqlite() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::register_telemetry(&db).unwrap();
+        db.execute_batch(
+            "CREATE VIRTUAL TABLE traces USING timeless_traces;
+             INSERT INTO traces(trace_id, span_id, name, service, kind, status, start_ts, duration_ns) VALUES
+               (printf('%032x', 1), printf('%016x', 1), 'GET /a', 'Checkout', 'server', 'ok', 1, 1),
+               (printf('%032x', 2), printf('%016x', 2), 'get /b', 'checkout', 'client', 'error', 2, 1);
+             INSERT INTO traces(traces) VALUES ('flush');
+             INSERT INTO traces(trace_id, span_id, name, service, kind, status, start_ts, duration_ns) VALUES
+               (printf('%032x', 3), printf('%016x', 3), 'Get /A', 'CHECKOUT', 'server', 'ok', 3, 1);",
+        )
+        .unwrap();
+        let starts = |sql: &str| -> String {
+            db.query_row(
+                &format!(
+                    "SELECT coalesce(group_concat(start_ts), '') FROM \
+                     (SELECT start_ts FROM traces WHERE {sql} ORDER BY start_ts)"
+                ),
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(starts("service = 'checkout' COLLATE NOCASE"), "1,2,3");
+        assert_eq!(starts("name = 'get /a' COLLATE NOCASE"), "1,3");
+        assert_eq!(starts("kind = 'SERVER' COLLATE NOCASE"), "1,3");
+        assert_eq!(starts("status = 'ERROR' COLLATE NOCASE"), "2");
+        assert_eq!(starts("service = 'checkout'"), "2");
+        assert_eq!(starts("kind = 'SERVER'"), "");
+    }
 
     /// A write on the scanning connection between two rows of an unordered
     /// scan neither fails the scan nor feeds it newer spans (#271).
