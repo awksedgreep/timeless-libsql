@@ -551,7 +551,18 @@ async fn tail(storage: Storage, limits: LogsQueryLimits, form: QueryForm) -> Res
         crate::LogPredicate::True => None,
         predicate => Some(predicate),
     };
-    let subscription = storage.tail_hub().subscribe(predicate);
+    let Some(subscription) = storage.tail_hub().subscribe(predicate) else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::RETRY_AFTER, "5")],
+            Json(json!({
+                "error": "temporarily_unavailable",
+                "reason": "tail_subscribers_exhausted",
+                "max_subscribers": crate::tail::MAX_SUBSCRIBERS
+            })),
+        )
+            .into_response();
+    };
     let id = crate::tail::TailHub::subscription_id(&subscription);
     // Heartbeat newlines keep idle connections alive through proxies; a full
     // buffer skips the beat rather than blocking, and a gone subscriber ends
@@ -590,8 +601,7 @@ impl futures_core::Stream for TailStream {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
         self.subscription
-            .receiver
-            .poll_recv(cx)
+            .poll_line(cx)
             .map(|line| line.map(|line| Ok(axum::body::Bytes::from(line))))
     }
 }

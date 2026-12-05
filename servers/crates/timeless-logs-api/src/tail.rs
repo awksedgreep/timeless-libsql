@@ -7,14 +7,19 @@
 //! the query surface's (`response_row`): metadata fields at the top level
 //! plus `_time`, `_msg`, and `level`.
 //!
-//! Slow consumers never backpressure ingest: each subscriber owns a bounded
-//! channel and entries that do not fit are dropped and counted, the standard
-//! tail contract. Serialization happens once per entry per batch, and only
-//! when at least one subscriber exists — an idle hub costs one atomic load
-//! per ingest call.
+//! Slow consumers never backpressure ingest: the writer hands each applied
+//! batch to the hub's own fan-out thread, which decodes rows and runs the
+//! subscribers' filters, so a costly filter never slows ingest (#239). Every
+//! buffer is bounded: the fan-out queue and each subscriber's channel by
+//! bytes as well as count, and the hub by a subscriber cap. What does not
+//! fit is dropped and counted, the standard tail contract. Serialization
+//! happens once per entry per batch, and only when at least one subscriber
+//! exists — an idle hub costs one atomic load per ingest call.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc as std_mpsc;
+use std::sync::{Arc, Mutex, Weak};
+use std::task::{Context, Poll};
 
 use serde_json::{Map, Value};
 use tokio::sync::mpsc;
@@ -27,6 +32,27 @@ use crate::{LogPredicate, TimestampUnit};
 /// for durable delivery — tail is a live view, the store is the record.
 pub(crate) const SUBSCRIBER_BUFFER: usize = 1_024;
 
+/// Bytes of lines buffered per subscriber before drops begin. A line larger
+/// than this is still delivered to an empty buffer.
+pub(crate) const SUBSCRIBER_BUFFER_BYTES: usize = 2 << 20;
+
+/// Concurrent tail streams; one more is refused with 503.
+pub(crate) const MAX_SUBSCRIBERS: usize = 128;
+
+/// Bytes of applied batches waiting for the fan-out thread before whole
+/// batches are dropped. A batch larger than this still goes to an empty
+/// queue.
+const FANOUT_QUEUE_BYTES: usize = 64 << 20;
+
+/// Batches waiting for the fan-out thread, whatever their size.
+const FANOUT_QUEUE_BATCHES: usize = 256;
+
+struct FanoutBatch {
+    entries: Vec<LogEntry>,
+    bytes: usize,
+    timestamp_unit: TimestampUnit,
+}
+
 static NEVER_CANCELLED: AtomicBool = AtomicBool::new(false);
 
 pub(crate) struct TailHub {
@@ -37,18 +63,43 @@ pub(crate) struct TailHub {
     dropped: AtomicU64,
     /// Set at shutdown: every stream has ended and none may start (#224).
     closed: AtomicBool,
+    /// The fan-out thread's queue; taken at close, which ends the thread.
+    fanout: Mutex<Option<std_mpsc::SyncSender<FanoutBatch>>>,
+    fanout_bytes: AtomicUsize,
 }
 
 struct Subscriber {
     id: u64,
     predicate: Option<LogPredicate>,
     sender: mpsc::Sender<String>,
+    buffered: Arc<AtomicUsize>,
 }
 
 pub(crate) struct TailSubscription {
     pub(crate) receiver: mpsc::Receiver<String>,
+    buffered: Arc<AtomicUsize>,
     id: u64,
     hub: Arc<TailHub>,
+}
+
+impl TailSubscription {
+    /// The next line, releasing its bytes from the subscriber's budget.
+    pub(crate) fn poll_line(&mut self, cx: &mut Context<'_>) -> Poll<Option<String>> {
+        let line = self.receiver.poll_recv(cx);
+        if let Poll::Ready(Some(line)) = &line {
+            // Heartbeats are not charged, so never go below zero.
+            let mut bytes = self.buffered.load(Ordering::Relaxed);
+            while let Err(actual) = self.buffered.compare_exchange_weak(
+                bytes,
+                bytes.saturating_sub(line.len()),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                bytes = actual;
+            }
+        }
+        line
+    }
 }
 
 impl Drop for TailSubscription {
@@ -59,13 +110,34 @@ impl Drop for TailSubscription {
 
 impl TailHub {
     pub(crate) fn new() -> Arc<Self> {
-        Arc::new(Self {
-            subscribers: Mutex::new(Vec::new()),
-            active: AtomicUsize::new(0),
-            next_id: AtomicU64::new(1),
-            sent: AtomicU64::new(0),
-            dropped: AtomicU64::new(0),
-            closed: AtomicBool::new(false),
+        Arc::new_cyclic(|hub: &Weak<Self>| {
+            let (sender, receiver) = std_mpsc::sync_channel::<FanoutBatch>(FANOUT_QUEUE_BATCHES);
+            let hub = hub.clone();
+            // The thread holds the hub weakly: it ends when the hub (and
+            // with it the queue's sender) is dropped, or at close.
+            let fanout = std::thread::Builder::new()
+                .name("timeless-logs-tail".into())
+                .spawn(move || {
+                    while let Ok(batch) = receiver.recv() {
+                        let Some(hub) = hub.upgrade() else {
+                            break;
+                        };
+                        hub.fanout_bytes.fetch_sub(batch.bytes, Ordering::Relaxed);
+                        hub.deliver(&batch.entries, batch.timestamp_unit);
+                    }
+                })
+                .ok()
+                .map(|_| sender);
+            Self {
+                subscribers: Mutex::new(Vec::new()),
+                active: AtomicUsize::new(0),
+                next_id: AtomicU64::new(1),
+                sent: AtomicU64::new(0),
+                dropped: AtomicU64::new(0),
+                closed: AtomicBool::new(false),
+                fanout: Mutex::new(fanout),
+                fanout_bytes: AtomicUsize::new(0),
+            }
         })
     }
 
@@ -79,29 +151,40 @@ impl TailHub {
         self.closed.store(true, Ordering::Relaxed);
         subscribers.clear();
         self.active.store(0, Ordering::Relaxed);
+        drop(subscribers);
+        self.fanout.lock().expect("tail fan-out lock").take();
     }
 
-    pub(crate) fn subscribe(self: &Arc<Self>, predicate: Option<LogPredicate>) -> TailSubscription {
+    /// A new stream, or `None` when [`MAX_SUBSCRIBERS`] are already open.
+    pub(crate) fn subscribe(
+        self: &Arc<Self>,
+        predicate: Option<LogPredicate>,
+    ) -> Option<TailSubscription> {
         let (sender, receiver) = mpsc::channel(SUBSCRIBER_BUFFER);
+        let buffered = Arc::new(AtomicUsize::new(0));
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let mut subscribers = self.subscribers.lock().expect("tail hub lock");
         if self.closed.load(Ordering::Relaxed) {
             // Shutting down: the stream ends at once.
             drop(sender);
+        } else if subscribers.len() >= MAX_SUBSCRIBERS {
+            return None;
         } else {
             subscribers.push(Subscriber {
                 id,
                 predicate,
                 sender,
+                buffered: Arc::clone(&buffered),
             });
         }
         self.active.store(subscribers.len(), Ordering::Relaxed);
         drop(subscribers);
-        TailSubscription {
+        Some(TailSubscription {
             receiver,
+            buffered,
             id,
             hub: Arc::clone(self),
-        }
+        })
     }
 
     fn unsubscribe(&self, id: u64) {
@@ -133,12 +216,45 @@ impl TailHub {
         )
     }
 
-    /// Publish an admitted batch. Rows serialize lazily: the JSON line for an
-    /// entry is built at most once per batch regardless of subscriber count.
-    pub(crate) fn publish(&self, entries: &[LogEntry], timestamp_unit: TimestampUnit) {
-        if self.active.load(Ordering::Relaxed) == 0 {
+    /// Queue an applied batch for the fan-out thread, without blocking: a
+    /// batch that does not fit the queue is dropped (each entry counted
+    /// once as dropped).
+    pub(crate) fn publish(&self, entries: Vec<LogEntry>, timestamp_unit: TimestampUnit) {
+        if self.active.load(Ordering::Relaxed) == 0 || entries.is_empty() {
             return;
         }
+        let bytes = entries
+            .iter()
+            .map(crate::storage::queued_entry_bytes)
+            .sum::<usize>();
+        let count = entries.len() as u64;
+        let queued = self.fanout_bytes.fetch_add(bytes, Ordering::Relaxed);
+        let sent = queued.saturating_add(bytes) <= FANOUT_QUEUE_BYTES || queued == 0;
+        let sent = sent
+            && self
+                .fanout
+                .lock()
+                .expect("tail fan-out lock")
+                .as_ref()
+                .is_some_and(|fanout| {
+                    fanout
+                        .try_send(FanoutBatch {
+                            entries,
+                            bytes,
+                            timestamp_unit,
+                        })
+                        .is_ok()
+                });
+        if !sent {
+            self.fanout_bytes.fetch_sub(bytes, Ordering::Relaxed);
+            self.dropped.fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    /// Deliver a batch to the matching subscribers, on the fan-out thread.
+    /// Rows serialize lazily: the JSON line for an entry is built at most
+    /// once per batch regardless of subscriber count.
+    fn deliver(&self, entries: &[LogEntry], timestamp_unit: TimestampUnit) {
         let subscribers = self.subscribers.lock().expect("tail hub lock");
         if subscribers.is_empty() {
             return;
@@ -167,13 +283,14 @@ impl TailHub {
                     text.push('\n');
                     text
                 });
-                match subscriber.sender.try_send(line.clone()) {
-                    Ok(()) => {
-                        self.sent.fetch_add(1, Ordering::Relaxed);
-                    }
-                    Err(_) => {
-                        self.dropped.fetch_add(1, Ordering::Relaxed);
-                    }
+                let buffered = subscriber.buffered.load(Ordering::Relaxed);
+                let fits =
+                    buffered == 0 || buffered.saturating_add(line.len()) <= SUBSCRIBER_BUFFER_BYTES;
+                if fits && subscriber.sender.try_send(line.clone()).is_ok() {
+                    subscriber.buffered.fetch_add(line.len(), Ordering::Relaxed);
+                    self.sent.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    self.dropped.fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
@@ -204,15 +321,72 @@ mod tests {
     #[tokio::test]
     async fn close_ends_every_stream() {
         let hub = TailHub::new();
-        let mut open = hub.subscribe(None);
+        let mut open = hub.subscribe(None).unwrap();
         let heartbeat = hub
             .heartbeat_sender(TailHub::subscription_id(&open))
             .expect("live subscriber");
         hub.close();
         assert!(heartbeat.upgrade().is_none());
         assert_eq!(open.receiver.recv().await, None);
-        let mut late = hub.subscribe(None);
+        let mut late = hub.subscribe(None).unwrap();
         assert_eq!(late.receiver.recv().await, None);
         assert_eq!(hub.stats().0, 0);
+    }
+
+    fn entry(message: &str) -> LogEntry {
+        LogEntry {
+            ts: 1,
+            level: 1,
+            severity: "info".into(),
+            message: message.into(),
+            metadata_json: "{}".into(),
+        }
+    }
+
+    async fn next_line(subscription: &mut TailSubscription) -> Option<String> {
+        std::future::poll_fn(|cx| subscription.poll_line(cx)).await
+    }
+
+    /// Subscribers are capped, buffers are bounded by bytes, and delivery
+    /// happens off the publishing thread (#239).
+    #[tokio::test]
+    async fn subscribers_are_capped_and_buffers_bounded_by_bytes() {
+        let hub = TailHub::new();
+        let mut streams: Vec<_> = (0..MAX_SUBSCRIBERS)
+            .map(|_| hub.subscribe(None).expect("under the cap"))
+            .collect();
+        assert!(hub.subscribe(None).is_none());
+        streams.truncate(1);
+        assert!(hub.subscribe(None).is_some());
+        let mut stream = streams.pop().unwrap();
+
+        // Two ~1.5 MiB lines: the first fits the empty buffer, the second
+        // would pass the byte bound and is dropped.
+        let big = "x".repeat(1_500_000);
+        hub.publish(vec![entry(&big), entry(&big)], TimestampUnit::Microseconds);
+        // Let the fan-out thread finish the batch before reading anything.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while hub.stats().1 + hub.stats().2 < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("delivered off-thread");
+        let line = tokio::time::timeout(std::time::Duration::from_secs(5), next_line(&mut stream))
+            .await
+            .expect("delivered off-thread")
+            .unwrap();
+        assert!(line.len() > 1_500_000);
+        assert_eq!(stream.buffered.load(Ordering::Relaxed), 0);
+        let (_, sent, dropped) = hub.stats();
+        assert_eq!((sent, dropped), (1, 1));
+
+        // Once drained, the next line fits again.
+        hub.publish(vec![entry("small")], TimestampUnit::Microseconds);
+        let line = tokio::time::timeout(std::time::Duration::from_secs(5), next_line(&mut stream))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(line.contains("small"));
     }
 }

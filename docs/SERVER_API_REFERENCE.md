@@ -95,7 +95,7 @@ The "Required scope" column applies **only when auth is enabled**
 | `logs` | `GET, POST` | `/select/logsql/query` | `logs:read` | LogsQL compatibility grammar by GET (`query=`) or POST; native parameter query on GET otherwise. |
 | `logs` | `GET` | `/select/logsql/field_values` | `logs:read` | Bounded discovery for `service`, `host`, `path`, or `status`. |
 | `logs` | `GET` | `/select/logsql/stats` | `logs:stats` | Complete serialized `StorageStats`. |
-| `logs` | `GET, POST` | `/select/logsql/tail` | `logs:read` | Live tail: streams admitted entries matching one LogsQL filter expression as NDJSON; pipelines are rejected; slow consumers drop (counted in stats). |
+| `logs` | `GET, POST` | `/select/logsql/tail` | `logs:read` | Live tail: streams admitted entries matching one LogsQL filter expression as NDJSON; pipelines are rejected; slow consumers drop (counted in stats): each stream buffers at most 1,024 lines and 2 MiB. At most 128 streams are open at once; one more is refused with `503` `tail_subscribers_exhausted`. |
 | `logs` | `POST` | `/api/v1/flush` | `logs:maintenance` | Ordered writer completion and extension durability barrier. |
 | `logs` | `POST` | `/api/v1/backup` | `logs:maintenance` | Flush, optimize, checkpoint, and verified SQLite backup. |
 | `traces` | `GET` | `/live` | none | Process liveness only; does not touch SQLite. |

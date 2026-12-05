@@ -45,6 +45,12 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   `stats()` (behind the unauthenticated `/health` and `/metrics`) could wait
   indefinitely. Readers now take from one shared queue, as for metrics
   (#190), and `stats()` gives up after 5 seconds (#240).
+- Logs live tail decoded each row and ran every subscriber's filter on the
+  writer thread, so many tails or a costly regexp slowed ingest for everyone,
+  and each stream could buffer 1,024 lines of up to ~10 MiB. Fan-out now runs
+  on its own thread behind a bounded queue, each stream buffers at most 2 MiB,
+  and at most 128 streams are open at once; one more gets `503`
+  `tail_subscribers_exhausted` (#239).
 
 ## [0.11.6] — 2026-12-05
 

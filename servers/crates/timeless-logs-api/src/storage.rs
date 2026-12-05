@@ -1097,7 +1097,7 @@ const STATS_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Bytes one queued entry holds: the struct plus each string's heap block,
 /// rounded up as an allocator would, with a minimum per allocation (#223).
-fn queued_entry_bytes(entry: &LogEntry) -> usize {
+pub(crate) fn queued_entry_bytes(entry: &LogEntry) -> usize {
     fn heap(capacity: usize) -> usize {
         if capacity == 0 {
             0
@@ -1896,13 +1896,16 @@ fn writer_main(
                 if result.is_ok() {
                     // Publish only after the batch is applied: a live
                     // subscriber never sees an entry a search would not
-                    // return. An idle hub costs one atomic load.
-                    tail.publish(&entries, timestamp_unit);
+                    // return. The batch is handed to the hub's fan-out
+                    // thread, so filters never run here (#239); an idle
+                    // hub costs one atomic load.
+                    tail.publish(entries, timestamp_unit);
+                } else {
+                    drop(entries);
                 }
                 if let Err(error) = &result {
                     record_writer_error(&profile, error);
                 }
-                drop(entries);
                 drop(gate_permit);
                 if let Err(Err(error)) = reply.send(result) {
                     unreported_error.get_or_insert(error);
