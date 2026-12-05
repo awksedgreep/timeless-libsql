@@ -286,13 +286,22 @@ fn duration_millis_from_env(name: &str, default: Duration) -> Result<Duration, S
 }
 
 fn rollups_from_env(name: &str, default: Option<&str>) -> Result<Option<String>, String> {
-    let value = match std::env::var(name) {
-        Ok(value) => value,
-        Err(std::env::VarError::NotPresent) => return Ok(default.map(str::to_owned)),
-        Err(error) => return Err(format!("{name} is not valid Unicode: {error}")),
-    };
+    match std::env::var(name) {
+        Ok(value) => rollups_value(name, &value, default),
+        Err(std::env::VarError::NotPresent) => Ok(default.map(str::to_owned)),
+        Err(error) => Err(format!("{name} is not valid Unicode: {error}")),
+    }
+}
+
+fn rollups_value(name: &str, value: &str, default: Option<&str>) -> Result<Option<String>, String> {
     let value = value.trim();
-    if value.is_empty() || value.eq_ignore_ascii_case("none") {
+    // Empty is unset: `TIMELESS_METRICS_ROLLUPS=${UNSET}` in a compose file
+    // or unit used to mean `none`, which clears every stored rollup (#163).
+    // Only an explicit `none` disables rollups.
+    if value.is_empty() {
+        return Ok(default.map(str::to_owned));
+    }
+    if value.eq_ignore_ascii_case("none") {
         return Ok(Some("none".to_owned()));
     }
     if !value.chars().all(|character| {
@@ -309,6 +318,27 @@ fn rollups_from_env(name: &str, default: Option<&str>) -> Result<Option<String>,
 
 #[cfg(test)]
 mod tests {
+    /// An empty value is unset, so the stored ladder stays; only an
+    /// explicit `none` disables rollups (#163).
+    #[test]
+    fn an_empty_rollup_ladder_is_unset_not_none() {
+        let name = "TIMELESS_METRICS_ROLLUPS";
+        assert_eq!(super::rollups_value(name, "", None), Ok(None));
+        assert_eq!(super::rollups_value(name, "  ", None), Ok(None));
+        assert_eq!(
+            super::rollups_value(name, "", Some("60@7d")),
+            Ok(Some("60@7d".to_owned()))
+        );
+        assert_eq!(
+            super::rollups_value(name, "None", None),
+            Ok(Some("none".to_owned()))
+        );
+        assert_eq!(
+            super::rollups_value(name, "60@7d,3600@90d", None),
+            Ok(Some("60@7d,3600@90d".to_owned()))
+        );
+    }
+
     #[test]
     fn raw_retention_is_explicit_and_can_be_disabled() {
         assert_eq!(

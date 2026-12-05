@@ -95,6 +95,11 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   An RFC 3339 `start` on `admin/delete` therefore deleted from the epoch.
   They now accept Unix seconds (fractions rounded down), RFC 3339, `now`, and
   `-<duration>`, and any other value is a 400 (#162).
+- An empty `TIMELESS_METRICS_ROLLUPS` (for example `${UNSET_VAR}` in a
+  compose file) was read as `none`, and maintenance then deleted every stored
+  rollup without a word. Empty now means unset, so the stored ladder stays;
+  an explicit `none` still disables rollups and now logs the ladder it
+  disables (#163).
 
 ## [0.11.0] — 2026-12-04
 

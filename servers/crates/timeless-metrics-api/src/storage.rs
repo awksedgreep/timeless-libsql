@@ -1891,6 +1891,23 @@ fn open_connection_once(
             )?;
         }
         if let Some(rollups) = new_database_rollups {
+            if rollups.eq_ignore_ascii_case("none") {
+                let existing: Option<String> = conn
+                    .query_row(
+                        "SELECT value FROM timeless_stats(?1) WHERE key='rollup_tiers'",
+                        [table.name()],
+                        |row| row.get::<_, Option<String>>(0),
+                    )
+                    .ok()
+                    .flatten();
+                if let Some(existing) = existing.filter(|tiers| !tiers.trim().is_empty()) {
+                    eprintln!(
+                        "timeless-metrics-api: TIMELESS_METRICS_ROLLUPS=none disables the \
+                         stored rollup ladder {existing:?}; maintenance will delete its \
+                         rollup chunks"
+                    );
+                }
+            }
             run_command(
                 &conn,
                 table,
