@@ -91,7 +91,7 @@ The "Required scope" column applies **only when auth is enabled**
 | `logs` | `GET` | `/ready` | `logs:stats` | Constant-time process readiness plus build identity; does not scan storage. |
 | `logs` | `GET` | `/health` | `logs:stats` | Readiness plus storage and queue accounting. |
 | `logs` | `GET` | `/metrics` | none | Prometheus text exposition of the plane's own operational stats plus `timeless_build_info`; unauthenticated like the probe endpoints. |
-| `logs` | `POST` | `/insert/jsonline` | `logs:write` | NDJSON ingestion into one public rich-log batch per request. |
+| `logs` | `POST` | `/insert/jsonline` | `logs:write` | NDJSON ingestion, admitted in batches of at most 8,192 entries. |
 | `logs` | `GET, POST` | `/select/logsql/query` | `logs:read` | LogsQL compatibility grammar by GET (`query=`) or POST; native parameter query on GET otherwise. |
 | `logs` | `GET` | `/select/logsql/field_values` | `logs:read` | Bounded discovery for `service`, `host`, `path`, or `status`. |
 | `logs` | `GET` | `/select/logsql/stats` | `logs:stats` | Complete serialized `StorageStats`. |
@@ -450,6 +450,11 @@ field remains typed/nested metadata, and all eight severities remain exact.
 A fully valid request returns 204; a partially valid request returns 200 with
 accepted/error counts. That response means admission to the bounded writer
 queue, not durability; call the flush route for the ordered barrier.
+A request is parsed and admitted 8,192 entries at a time, each batch through
+the writer queue's byte gate, so one large body of small lines cannot hold
+millions of parsed entries at once. If admission fails partway (the server is
+shutting down, the writer has stopped), the batches already admitted stay
+admitted; the error response does not mean nothing was written.
 
 A `GET /select/logsql/query` that carries `query` is LogsQL, exactly as the
 `POST` form below. Any other native `GET /select/logsql/query` rejects unknown

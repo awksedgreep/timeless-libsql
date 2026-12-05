@@ -17327,7 +17327,11 @@ mod tests {
         assert!(result_error.contains("max_result_rows=3"), "{result_error}");
     }
 
-    fn run_pipe_over_rows(query: &str, rows: usize, max_state_bytes: usize) -> Result<usize, String> {
+    fn run_pipe_over_rows(
+        query: &str,
+        rows: usize,
+        max_state_bytes: usize,
+    ) -> Result<usize, String> {
         let plan = crate::logsql::parse_at(query, TimestampUnit::Microseconds, 0).unwrap();
         let message = "x".repeat(1_000);
         let rows = (0..rows)

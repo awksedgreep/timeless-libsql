@@ -43,6 +43,12 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   5,000 rows through `format "<_msg>"` ×100 peaked at 627 MB. Pipes that add
   values now charge one budget for the whole row set, and `replace` /
   `replace_regexp` charge the bytes their rewrites add (#222).
+- One 10 MiB `/insert/jsonline` request of tiny lines drove the logs server
+  to ~2.8 GB: the whole body was parsed before admission, and the queue gate
+  charged each entry a flat 96 bytes. A request is now parsed and admitted
+  8,192 entries at a time, each batch charged what its entries actually
+  hold; the same request peaks at ~150 MB. A request that fails partway
+  keeps the batches already admitted (#223).
 
 ## [0.11.5] — 2026-12-05
 

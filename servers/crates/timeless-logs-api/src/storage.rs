@@ -1084,6 +1084,22 @@ struct StorageInner {
 #[derive(Clone)]
 pub struct Storage(Arc<StorageInner>);
 
+/// Bytes one queued entry holds: the struct plus each string's heap block,
+/// rounded up as an allocator would, with a minimum per allocation (#223).
+fn queued_entry_bytes(entry: &LogEntry) -> usize {
+    fn heap(capacity: usize) -> usize {
+        if capacity == 0 {
+            0
+        } else {
+            capacity.max(16).next_multiple_of(16)
+        }
+    }
+    std::mem::size_of::<LogEntry>()
+        + heap(entry.severity.capacity())
+        + heap(entry.message.capacity())
+        + heap(entry.metadata_json.capacity())
+}
+
 impl Storage {
     /// Upper bound on payload bytes queued ahead of the writer. The
     /// default gate tightens the historical worst case
@@ -1297,13 +1313,11 @@ impl Storage {
             return Err("logs data plane is shutting down".into());
         }
         let count = entries.len();
-        // M5: bound queued payload bytes. Payload estimate per entry:
-        // ts + level + the two owned strings plus fixed overhead — the
-        // same bytes that sit in the channel until the writer applies.
-        let payload_bytes = entries
-            .iter()
-            .map(|entry| 96 + entry.message.len() + entry.metadata_json.len())
-            .sum::<usize>();
+        // M5: bound queued payload bytes: what each entry holds while it
+        // sits in the channel until the writer applies it, the struct and
+        // its three strings' heap blocks with allocator overhead. A flat
+        // 96 bytes undercharged tiny entries several times over (#223).
+        let payload_bytes = entries.iter().map(queued_entry_bytes).sum::<usize>();
         let gate_permit = self.0.gate.acquire(payload_bytes).await;
         let (reply_tx, reply_rx) = oneshot::channel();
         let permit = self
@@ -4727,6 +4741,29 @@ fn stat_text(conn: &Connection, key: &str) -> Result<Option<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The queue gate charges an entry what it holds, struct and heap,
+    /// so a body of tiny lines is no longer admitted at a fraction of its
+    /// real size (#223).
+    #[test]
+    fn queued_entry_bytes_counts_the_struct_and_its_strings() {
+        let tiny = LogEntry {
+            ts: 0,
+            level: 1,
+            severity: String::new(),
+            message: String::new(),
+            metadata_json: "{}".to_owned(),
+        };
+        assert_eq!(
+            queued_entry_bytes(&tiny),
+            std::mem::size_of::<LogEntry>() + 16
+        );
+        let big = LogEntry {
+            message: "x".repeat(1_000),
+            ..tiny
+        };
+        assert!(queued_entry_bytes(&big) >= std::mem::size_of::<LogEntry>() + 1_000 + 16);
+    }
     use std::cell::Cell;
 
     #[test]

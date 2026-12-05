@@ -295,11 +295,41 @@ async fn ingest(
 ) -> impl IntoResponse {
     let message_field = params.message_field.as_deref().unwrap_or("_msg");
     let time_field = params.time_field.as_deref().unwrap_or("_time");
-    let parse_started = Instant::now();
-    let (entries, errors) =
-        parse_ndjson(&body, message_field, time_field, storage.timestamp_unit());
-    storage.record_parse(parse_started.elapsed());
-    match storage.ingest(entries).await {
+    // Parse and admit at most INGEST_CHUNK_ENTRIES at a time, each through
+    // the queue gate, before parsing more: parsing a whole 10 MiB body of
+    // tiny lines first held millions of entries at once (~3 GB) and was
+    // charged to the gate as no more than the body (#223).
+    let mut lines = body.lines().filter(|line| !line.trim().is_empty());
+    let mut parse_time = Duration::ZERO;
+    let mut errors = 0usize;
+    let mut admitted = Ok(0usize);
+    loop {
+        let parse_started = Instant::now();
+        let (entries, chunk_errors) = parse_ndjson_lines(
+            &mut lines,
+            message_field,
+            time_field,
+            storage.timestamp_unit(),
+            INGEST_CHUNK_ENTRIES,
+        );
+        parse_time += parse_started.elapsed();
+        errors += chunk_errors;
+        let full = entries.len() == INGEST_CHUNK_ENTRIES;
+        if !entries.is_empty() {
+            match storage.ingest(entries).await {
+                Ok(count) => admitted = admitted.map(|total| total + count),
+                Err(error) => {
+                    admitted = Err(error);
+                    break;
+                }
+            }
+        }
+        if !full {
+            break;
+        }
+    }
+    storage.record_parse(parse_time);
+    match admitted {
         Ok(_count) if errors == 0 => StatusCode::NO_CONTENT.into_response(),
         Ok(count) => (
             StatusCode::OK,
@@ -1769,15 +1799,41 @@ fn metadata_filters(
         .collect()
 }
 
+/// Entries parsed and admitted at a time by one ingest request.
+const INGEST_CHUNK_ENTRIES: usize = 8_192;
+
+#[cfg(test)]
 fn parse_ndjson(
     body: &str,
     message_field: &str,
     time_field: &str,
     timestamp_unit: TimestampUnit,
 ) -> (Vec<LogEntry>, usize) {
+    let mut lines = body.lines().filter(|line| !line.trim().is_empty());
+    parse_ndjson_lines(
+        &mut lines,
+        message_field,
+        time_field,
+        timestamp_unit,
+        usize::MAX,
+    )
+}
+
+/// Parse up to `max_entries` entries from `lines`, counting the lines that
+/// fail; the iterator is left after the last line consumed.
+fn parse_ndjson_lines<'a>(
+    lines: &mut impl Iterator<Item = &'a str>,
+    message_field: &str,
+    time_field: &str,
+    timestamp_unit: TimestampUnit,
+    max_entries: usize,
+) -> (Vec<LogEntry>, usize) {
     let mut entries = Vec::new();
     let mut errors = 0;
-    for line in body.lines().filter(|line| !line.trim().is_empty()) {
+    while entries.len() < max_entries {
+        let Some(line) = lines.next() else {
+            break;
+        };
         match parse_line(line, message_field, time_field, timestamp_unit) {
             Ok(entry) => entries.push(entry),
             Err(()) => errors += 1,
@@ -2079,5 +2135,22 @@ mod tests {
             entries[0].metadata_json,
             "{\"context\":{\"retry\":true},\"status\":500}"
         );
+    }
+
+    /// Ingest parses a body a bounded chunk at a time, leaving the rest of
+    /// the lines for the next chunk (#223).
+    #[test]
+    fn ndjson_parses_in_bounded_chunks() {
+        let body = "{\"_msg\":\"a\"}\nnot json\n{\"_msg\":\"b\"}\n{\"_msg\":\"c\"}\n";
+        let mut lines = body.lines().filter(|line| !line.trim().is_empty());
+        let unit = TimestampUnit::Microseconds;
+        let (first, errors) = parse_ndjson_lines(&mut lines, "_msg", "_time", unit, 2);
+        assert_eq!((first.len(), errors), (2, 1));
+        assert_eq!(first[1].message, "b");
+        let (rest, errors) = parse_ndjson_lines(&mut lines, "_msg", "_time", unit, 2);
+        assert_eq!((rest.len(), errors), (1, 0));
+        assert_eq!(rest[0].message, "c");
+        let (none, _) = parse_ndjson_lines(&mut lines, "_msg", "_time", unit, 2);
+        assert!(none.is_empty());
     }
 }
