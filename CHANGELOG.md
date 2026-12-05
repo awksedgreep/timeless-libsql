@@ -82,6 +82,13 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   (outside strings and comments) are now refused with a 400 before parsing;
   the evaluator's nesting limit of 16 already refused every such query
   after parsing (#160).
+- A histogram bucket bound of NaN made the `histogram_quantile` /
+  `histogram_fraction` bucket sort panic once a group held more than 20
+  buckets, on both the PromQL and MetricsQL routes. The reader thread died
+  and was never replaced, so every later read routed to it was refused until
+  restart. A NaN bound now makes the histogram invalid (the result is NaN),
+  and a panicking read is reported to its caller as an internal error while
+  its reader keeps serving (#161).
 
 ## [0.11.0] — 2026-12-04
 

@@ -1607,10 +1607,12 @@ fn reader_main(
             ReadCommand::Stats(reply) => {
                 let started = Instant::now();
                 let mut retries = 0_u64;
-                let result = retry_read(
-                    || storage_stats(&conn, table),
-                    |_| retries = retries.saturating_add(1),
-                )
+                let result = contain_read_panic(|| {
+                    retry_read(
+                        || storage_stats(&conn, table),
+                        |_| retries = retries.saturating_add(1),
+                    )
+                })
                 .map(|stats| (stats, elapsed_ns(started), retries));
                 let _ = reply.send(result);
             }
@@ -1628,20 +1630,22 @@ fn reader_main(
                     )
                     .map_err(|error| format!("install query cancellation handler: {error}"))
                     .and_then(|()| {
-                        retry_read(
-                            || {
-                                query::execute(
-                                    &conn,
-                                    features,
-                                    request.as_ref().clone(),
-                                    &cancelled,
-                                )
-                            },
-                            |wait_ns| {
-                                attempts.retries = attempts.retries.saturating_add(1);
-                                attempts.wait_ns = attempts.wait_ns.saturating_add(wait_ns);
-                            },
-                        )
+                        contain_read_panic(|| {
+                            retry_read(
+                                || {
+                                    query::execute(
+                                        &conn,
+                                        features,
+                                        request.as_ref().clone(),
+                                        &cancelled,
+                                    )
+                                },
+                                |wait_ns| {
+                                    attempts.retries = attempts.retries.saturating_add(1);
+                                    attempts.wait_ns = attempts.wait_ns.saturating_add(wait_ns);
+                                },
+                            )
+                        })
                     });
                 let cleared = conn.progress_handler(0, None::<fn() -> bool>);
                 let result = match (result, cleared) {
@@ -1657,6 +1661,23 @@ fn reader_main(
         }
     }
     Ok(())
+}
+
+/// Run one read, turning a panic into that read's error. A reader thread
+/// serves every request routed to it for the life of the process, and none
+/// is started again: one panicking query used to leave its reader dead and
+/// every later read sent to it refused (#161). The statements a panic
+/// unwinds through are finalized as they drop, so the connection is fit for
+/// the next read.
+fn contain_read_panic<T>(read: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)).unwrap_or_else(|panic| {
+        let message = panic
+            .downcast_ref::<&str>()
+            .map(|message| (*message).to_string())
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "unknown panic".to_string());
+        Err(format!("internal error: metrics read panicked: {message}"))
+    })
 }
 
 /// Where the operator asked for the metrics index to be read from:
@@ -2734,6 +2755,14 @@ fn duration_ms(duration: Duration) -> u64 {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    /// A panicking read is that read's error; the reader lives on (#161).
+    #[test]
+    fn a_panicking_read_is_an_error_not_a_dead_reader() {
+        let error = contain_read_panic::<()>(|| panic!("comparator broke")).unwrap_err();
+        assert!(error.contains("comparator broke"), "{error}");
+        assert_eq!(contain_read_panic(|| Ok(7)), Ok(7));
+    }
 
     #[test]
     fn owner_lease_rejects_a_second_server_for_the_same_database() {

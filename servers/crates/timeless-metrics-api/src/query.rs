@@ -6435,15 +6435,12 @@ fn prometheus_classic_bucket_quantile(
     if quantile > 1.0 {
         return Ok(without_repair(f64::INFINITY));
     }
-    buckets.sort_by(|lhs, rhs| {
-        if lhs.upper_bound < rhs.upper_bound {
-            std::cmp::Ordering::Less
-        } else if rhs.upper_bound < lhs.upper_bound {
-            std::cmp::Ordering::Greater
-        } else {
-            std::cmp::Ordering::Equal
-        }
-    });
+    // A NaN bound orders against nothing: the histogram is invalid, and a
+    // comparator that is not a total order panics the sort (#161).
+    if buckets.iter().any(|bucket| bucket.upper_bound.is_nan()) {
+        return Ok(without_repair(f64::NAN));
+    }
+    buckets.sort_by(|lhs, rhs| lhs.upper_bound.total_cmp(&rhs.upper_bound));
     if !buckets
         .last()
         .is_some_and(|bucket| bucket.upper_bound == f64::INFINITY)
@@ -6544,15 +6541,11 @@ fn prometheus_classic_bucket_fraction(
     mut buckets: Vec<PromClassicBucket>,
     cancelled: &AtomicBool,
 ) -> Result<f64, String> {
-    buckets.sort_by(|lhs, rhs| {
-        if lhs.upper_bound < rhs.upper_bound {
-            std::cmp::Ordering::Less
-        } else if rhs.upper_bound < lhs.upper_bound {
-            std::cmp::Ordering::Greater
-        } else {
-            std::cmp::Ordering::Equal
-        }
-    });
+    // A NaN bound orders against nothing: the histogram is invalid (#161).
+    if buckets.iter().any(|bucket| bucket.upper_bound.is_nan()) {
+        return Ok(f64::NAN);
+    }
+    buckets.sort_by(|lhs, rhs| lhs.upper_bound.total_cmp(&rhs.upper_bound));
     if !buckets
         .last()
         .is_some_and(|bucket| bucket.upper_bound == f64::INFINITY)
@@ -9930,6 +9923,33 @@ fn comma(output: &mut Vec<u8>, index: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A NaN bucket bound made the classic-histogram sort panic once a group
+    /// held more than 20 buckets, killing the reader thread for good (#161).
+    #[test]
+    fn a_nan_bucket_bound_is_an_invalid_histogram_not_a_panic() {
+        let cancelled = AtomicBool::new(false);
+        let mut buckets: Vec<PromClassicBucket> = (0..30)
+            .map(|index| PromClassicBucket {
+                upper_bound: f64::from(index),
+                count: f64::from(index),
+            })
+            .collect();
+        buckets.push(PromClassicBucket {
+            upper_bound: f64::NAN,
+            count: 30.0,
+        });
+        buckets.push(PromClassicBucket {
+            upper_bound: f64::INFINITY,
+            count: 31.0,
+        });
+        buckets.reverse();
+        let quantile =
+            prometheus_classic_bucket_quantile(0.5, buckets.clone(), &cancelled).unwrap();
+        assert!(quantile.value.is_nan());
+        let fraction = prometheus_classic_bucket_fraction(0.0, 10.0, buckets, &cancelled).unwrap();
+        assert!(fraction.is_nan());
+    }
 
     /// Every lowering path refuses a query past the operator bound before
     /// recursing, and the largest query it accepts lowers on a stack no

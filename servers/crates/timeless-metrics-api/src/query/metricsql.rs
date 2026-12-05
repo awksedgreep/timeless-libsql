@@ -3434,11 +3434,7 @@ fn metricsql_vmrange_buckets_to_le(
 
     for (labels, mut ranges) in groups {
         check_cancelled(cancelled)?;
-        ranges.sort_by(|lhs, rhs| {
-            lhs.end
-                .partial_cmp(&rhs.end)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        ranges.sort_by(|lhs, rhs| lhs.end.total_cmp(&rhs.end));
         let mut converted: Vec<VmLeSeries> = Vec::with_capacity(ranges.len() + 2);
         let mut positions: BTreeMap<String, usize> = BTreeMap::new();
         let mut previous_end = 0.0;
@@ -3531,11 +3527,12 @@ fn metricsql_bucket_quantile(
     if quantile.is_nan() {
         return Ok(f64::NAN);
     }
-    buckets.sort_by(|lhs, rhs| {
-        lhs.upper_bound
-            .partial_cmp(&rhs.upper_bound)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    // A NaN bound orders against nothing: the histogram is invalid, and a
+    // comparator that is not a total order panics the sort (#161).
+    if buckets.iter().any(|bucket| bucket.upper_bound.is_nan()) {
+        return Ok(f64::NAN);
+    }
+    buckets.sort_by(|lhs, rhs| lhs.upper_bound.total_cmp(&rhs.upper_bound));
     let mut coalesced: Vec<MetricsHistogramBucket> = Vec::with_capacity(buckets.len());
     for bucket in buckets {
         check_cancelled(cancelled)?;
@@ -4453,6 +4450,32 @@ fn strip_nan_points(mut series: Vec<IntermediateSeries>) -> Vec<IntermediateSeri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// See the PromQL test: a NaN bound is an invalid histogram (#161).
+    #[test]
+    fn a_nan_bucket_bound_is_an_invalid_histogram_not_a_panic() {
+        let mut buckets: Vec<MetricsHistogramBucket> = (0..30)
+            .map(|index| MetricsHistogramBucket {
+                upper_bound: f64::from(index),
+                count: f64::from(index),
+            })
+            .collect();
+        buckets.push(MetricsHistogramBucket {
+            upper_bound: f64::NAN,
+            count: 30.0,
+        });
+        buckets.reverse();
+        let mut work = 0;
+        let value = metricsql_bucket_quantile(
+            0.5,
+            buckets,
+            &mut work,
+            PromQueryLimits::default(),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(value.is_nan());
+    }
 
     #[test]
     fn custom_binary_precedence_and_matching_are_separate_from_promql() {
