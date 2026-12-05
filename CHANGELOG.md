@@ -77,6 +77,11 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   written under a reused id. Every block change now advances a `block_gen`
   counter in `_meta`, and an engine reloads its index before a write when
   the counter has moved since its own last write (#216).
+- `timeless_log_buckets` counted an optimized block of rich rows (stored
+  with the template codec) from its metadata, labelling every row with its
+  storage level: 1,000 `critical` rows came back as `error`, and a
+  `critical` filter found none. Every rich codec is now decoded there, as
+  the other fast paths already did (#217).
 
 ## [0.11.4] — 2026-12-05
 

@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use super::codec::{
     block_message_feasible, decode_block, decode_block_filtered, decode_block_projected,
-    encode_block, is_raw_codec, LogProjection, CODEC_COLUMNAR_V2, CODEC_RAW, CODEC_RICH_COLUMNAR,
+    encode_block, is_raw_codec, is_rich_codec, LogProjection, CODEC_COLUMNAR_V2, CODEC_RAW,
     CODEC_RICH_RAW, CODEC_RICH_TEMPLATE,
 };
 use super::{
@@ -2782,11 +2782,7 @@ impl BlockEngine {
                         + u64::from(
                             stream.projection.metadata
                                 || stream.projection.metadata_pairs
-                                || (stream.projection.severity
-                                    && matches!(
-                                        block.meta.codec,
-                                        CODEC_RICH_RAW | CODEC_RICH_COLUMNAR | CODEC_RICH_TEMPLATE
-                                    )),
+                                || (stream.projection.severity && is_rich_codec(block.meta.codec)),
                         );
                     (entries, count, values)
                 };
@@ -3136,11 +3132,7 @@ impl BlockEngine {
                 // proven by their partition metadata. Rich codecs must decode
                 // because that same bucket can contain critical/alert/etc.
                 (Some(level), Some(severity))
-                    if severity == level_name(level)
-                        && !matches!(
-                            block.meta.codec,
-                            CODEC_RICH_RAW | CODEC_RICH_COLUMNAR | CODEC_RICH_TEMPLATE
-                        ) =>
+                    if severity == level_name(level) && !is_rich_codec(block.meta.codec) =>
                 {
                     block.partition == Some(level)
                 }
@@ -3423,7 +3415,7 @@ impl BlockEngine {
                 // Rich blocks partition on the four storage buckets but expose
                 // the product's complete severity vocabulary. Their payload is
                 // therefore authoritative for both grouping and exact filters.
-                if matches!(meta.codec, CODEC_RICH_RAW | CODEC_RICH_COLUMNAR) {
+                if is_rich_codec(meta.codec) {
                     decode.push(loc);
                     continue;
                 }

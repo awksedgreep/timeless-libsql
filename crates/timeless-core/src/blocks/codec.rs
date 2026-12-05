@@ -124,6 +124,16 @@ fn known_codec(codec: u8) -> bool {
         || codec == CODEC_RICH_TEMPLATE
 }
 
+/// A block whose entries carry rich fields (severity beyond the four
+/// storage levels, metadata JSON): every fast path that would answer from
+/// block metadata alone must decode these instead (#217).
+pub fn is_rich_codec(codec: u8) -> bool {
+    matches!(
+        codec,
+        CODEC_RICH_RAW | CODEC_RICH_COLUMNAR | CODEC_RICH_TEMPLATE
+    )
+}
+
 pub fn is_raw_codec(codec: u8) -> bool {
     codec == CODEC_RAW || codec == CODEC_RICH_RAW
 }

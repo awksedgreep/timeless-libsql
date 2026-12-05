@@ -3260,3 +3260,38 @@ fn an_engine_reloads_its_index_after_another_engine_writes() {
     assert_eq!(a.count(&full_range_query()).unwrap(), 2);
     assert_eq!(a.stats().0, 1, "a's index holds b's merged block");
 }
+
+/// Rich blocks optimize rewrites with the template codec are still decoded
+/// by the bucket fast path: it used to count them from block metadata and
+/// label them with their storage level, so `critical` came back as `error`
+/// (#217).
+#[test]
+fn bucket_counts_decode_optimized_rich_blocks() {
+    let engine = BlockEngine::new(Box::new(MemBlockStore::new()), config(&[])).unwrap();
+    for i in 0..1000 {
+        let message = format!("request {i} took {}ms", i % 7);
+        let mut e = entry(i, 3, &message, &[]);
+        e.severity = Some("critical".into());
+        engine.push(e).unwrap();
+    }
+    engine.flush().unwrap();
+    engine.optimize().unwrap();
+    let all = full_range_query();
+    let q = LogQuery {
+        ts_min: 0,
+        ts_max: 999,
+        ..all.clone()
+    };
+    assert_eq!(
+        engine.bucket_counts(&q, "level", 1000).unwrap(),
+        vec![(0, "critical".to_string(), 1000)]
+    );
+    let q = LogQuery {
+        severity: Some("critical".into()),
+        ..q
+    };
+    assert_eq!(
+        engine.bucket_counts(&q, "level", 1000).unwrap(),
+        vec![(0, "critical".to_string(), 1000)]
+    );
+}
