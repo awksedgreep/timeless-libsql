@@ -50,6 +50,11 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   `host != ""`. It now also matches a series without the label, as the
   documented "absent label is the empty string" rule and PromQL's `host=""`
   say (#181).
+- A query table function's argument columns read back as NULL, so a
+  constraint on one that the function did not take as its argument — a
+  second `=` such as `timeless_raw('m', ...) WHERE tbl = 'm'`, or
+  `WHERE start > 5` — made the result silently empty. Such a constraint is
+  now an error (#182).
 
 ## [0.11.2] — 2026-12-05
 

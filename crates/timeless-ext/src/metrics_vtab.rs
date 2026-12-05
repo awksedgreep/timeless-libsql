@@ -2500,6 +2500,39 @@ mod schema_tests {
         assert_eq!(latest, 2.0);
     }
 
+    /// A constraint on a TVF argument column that is not its one `=` value
+    /// is refused; it once returned no rows without an error (#182).
+    #[test]
+    fn unconsumed_argument_constraints_are_refused() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::register_telemetry(&db).unwrap();
+        db.execute_batch(
+            "CREATE VIRTUAL TABLE m USING timeless_metrics;
+             INSERT INTO m(name, ts, value, labels) VALUES ('cpu', 110, 1, '{}');
+             INSERT INTO m(m) VALUES ('flush');",
+        )
+        .unwrap();
+        for sql in [
+            "SELECT count(*) FROM timeless_raw('m', 'cpu', NULL, 100, 120) WHERE tbl = 'm'",
+            "SELECT count(*) FROM timeless_raw('m', 'cpu', NULL, 100, 120) WHERE start > 5",
+        ] {
+            let error = db
+                .query_row(sql, [], |row| row.get::<_, i64>(0))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("takes one '=' value"), "{sql}: {error}");
+        }
+        let named: i64 = db
+            .query_row(
+                "SELECT count(*) FROM timeless_raw WHERE tbl = 'm' AND metric = 'cpu'
+                   AND start = 100 AND stop = 120",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(named, 1);
+    }
+
     /// An empty-string equality matches a series without the label, in
     /// the TVFs as in PromQL (#181).
     #[test]

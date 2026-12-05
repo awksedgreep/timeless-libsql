@@ -988,7 +988,14 @@ fn best_index_args_with_series_id_options(
             idx_num |= bit;
             slots[(col - first_arg) as usize] = Some(i);
         } else {
-            bounded_safe = false;
+            // An argument column reads back as NULL, so a constraint left
+            // to SQLite — a second `=`, or `>`, `LIKE` and the like —
+            // silently made the result empty (#182). Refuse it.
+            return Err(module_err(format!(
+                "table-valued function argument {} takes one '=' value \
+                 (pass it as an argument or one `= value` constraint)",
+                col - first_arg + 1
+            )));
         }
     }
     // An arg constrained only unusably: reject this plan so the planner
