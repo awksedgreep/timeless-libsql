@@ -159,6 +159,8 @@ pub(crate) struct DynamicRollupPlan {
     pub(super) op: DynamicRollupOp,
     pub(super) selector: Selector,
     pub(super) max_lookback: i64,
+    /// An explicit `[window]`; `None` for the step-derived window.
+    pub(super) window: Option<i64>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -847,7 +849,9 @@ fn count_duration_marker(plan: &PromPlan, marker: i64) -> usize {
             .sum(),
         PromPlan::MetricsAlias(plan) => count_duration_marker(&plan.inner, marker),
         PromPlan::MetricsLabels(plan) => count_duration_marker(&plan.inner, marker),
-        PromPlan::MetricsDynamicRollup(plan) => timing(plan.selector.timing),
+        PromPlan::MetricsDynamicRollup(plan) => {
+            timing(plan.selector.timing) + usize::from(plan.window == Some(marker))
+        }
         PromPlan::MetricsRangeAggregate(plan) => count_duration_marker(&plan.inner, marker),
         PromPlan::MetricsBinary(plan) => {
             count_duration_marker(&plan.lhs, marker) + count_duration_marker(&plan.rhs, marker)
@@ -1029,7 +1033,12 @@ fn replace_duration_marker(
             offset_replacement,
             duration_replacement,
         ),
-        PromPlan::MetricsDynamicRollup(plan) => replace_timing(&mut plan.selector.timing),
+        PromPlan::MetricsDynamicRollup(plan) => {
+            replace_timing(&mut plan.selector.timing);
+            if plan.window == Some(marker) {
+                plan.window = Some(duration_replacement);
+            }
+        }
         PromPlan::MetricsRangeAggregate(plan) => replace_duration_marker(
             &mut plan.inner,
             marker,
@@ -1492,6 +1501,7 @@ fn lower_default_rollup(
                 op: DynamicRollupOp::Default,
                 selector,
                 max_lookback: context.max_lookback,
+                window: None,
             }))
         }
         PromPlan::RangeSelector { selector, window } => {
@@ -1501,6 +1511,7 @@ fn lower_default_rollup(
                     op: DynamicRollupOp::Default,
                     selector,
                     max_lookback: context.max_lookback,
+                    window: None,
                 }))
             } else {
                 Ok(PromPlan::RangeReduction(PromRangePlan {
@@ -1564,6 +1575,7 @@ fn lower_metricsql_rollup(
             op: dynamic,
             selector,
             max_lookback: context.max_lookback,
+            window: None,
         }),
         PromPlan::RangeSelector { selector, window } => {
             if window == context.zero_duration_marker {
@@ -1572,14 +1584,18 @@ fn lower_metricsql_rollup(
                     op: dynamic,
                     selector,
                     max_lookback: context.max_lookback,
+                    window: None,
                 })
             } else {
-                PromPlan::RangeReduction(PromRangePlan {
-                    op,
-                    input: PromRangeInput::Selector { selector, window },
-                    parameter: None,
-                    source: None,
-                    metricsql_dynamic: None,
+                // An explicit window takes MetricsQL's rollup semantics too
+                // (the previous sample, no extrapolation): it went to the
+                // PromQL kernel, so `rate(x[5m])` disagreed with `rate(x)`
+                // over the same five minutes (#195).
+                PromPlan::MetricsDynamicRollup(DynamicRollupPlan {
+                    op: dynamic,
+                    selector,
+                    max_lookback: context.max_lookback,
+                    window: Some(window),
                 })
             }
         }
@@ -2360,6 +2376,7 @@ fn apply_implicit_rollups(plan: &mut PromPlan, max_lookback: i64) -> Result<(), 
             op: DynamicRollupOp::Default,
             selector: selector.clone(),
             max_lookback,
+            window: None,
         });
         return Ok(());
     }
@@ -2369,6 +2386,7 @@ fn apply_implicit_rollups(plan: &mut PromPlan, max_lookback: i64) -> Result<(), 
                 op: DynamicRollupOp::Timestamp,
                 selector: selector.clone(),
                 max_lookback,
+                window: None,
             });
             return Ok(());
         }
@@ -3141,7 +3159,8 @@ pub(super) fn execute_dynamic_rollup(
             .saturating_add(step)
     } else {
         step
-    };
+    }
+    .saturating_add(plan.window.unwrap_or(0));
     let catalogs = prometheus_catalogs(conn, features.table, &plan.selector, limits, cancelled)?;
     let mut body = Vec::new();
     write_prometheus_prefix(&mut body, instant);
@@ -3198,6 +3217,8 @@ pub(super) fn execute_dynamic_rollup(
                 .collect::<Vec<_>>();
             let (window, max_previous) =
                 dynamic_rollup_window(plan.op, &timestamps, step, instant, plan.max_lookback);
+            // An explicit window is used as given, never adjusted.
+            let window = plan.window.unwrap_or(window);
             if plan.op.removes_counter_resets() {
                 correct_metricsql_counter_resets(&mut samples, plan.max_lookback);
             }
@@ -5151,15 +5172,13 @@ mod tests {
             }
         }
 
-        let PromPlan::RangeReduction(direct) =
+        // An explicit window is a MetricsQL rollup with that window (#195).
+        let PromPlan::MetricsDynamicRollup(direct) =
             lower("count_over_time(cpu[5i])", 300_000, 2_000).unwrap()
         else {
-            panic!("direct range reduction expected")
+            panic!("fixed-window rollup expected")
         };
-        assert!(matches!(
-            direct.input,
-            PromRangeInput::Selector { window: 10_000, .. }
-        ));
+        assert_eq!(direct.window, Some(10_000));
 
         let PromPlan::RangeReduction(zero) =
             lower("count_over_time(vector(time())[0i:1i])", 300_000, 1_500).unwrap()
@@ -5260,11 +5279,8 @@ mod tests {
         ));
         assert!(matches!(
             *collision.rhs,
-            PromPlan::RangeReduction(PromRangePlan {
-                input: PromRangeInput::Selector {
-                    window: 4_294_967_295,
-                    ..
-                },
+            PromPlan::MetricsDynamicRollup(DynamicRollupPlan {
+                window: Some(4_294_967_295),
                 ..
             })
         ));
@@ -5289,21 +5305,15 @@ mod tests {
             metricsql_step_duration_value("-999999999999999999999999999999i", 2_000).unwrap(),
             Some(i64::MIN)
         );
-        let PromPlan::RangeReduction(saturated_positive) = lower(
+        let PromPlan::MetricsDynamicRollup(saturated_positive) = lower(
             "count_over_time(cpu[999999999999999999999999999999i])",
             300_000,
             2_000,
         )
         .unwrap() else {
-            panic!("saturated positive-window reduction expected")
+            panic!("saturated positive-window rollup expected")
         };
-        assert!(matches!(
-            saturated_positive.input,
-            PromRangeInput::Selector {
-                window: i64::MAX,
-                ..
-            }
-        ));
+        assert_eq!(saturated_positive.window, Some(i64::MAX));
         let PromPlan::MetricsDynamicRollup(saturated_negative) = lower(
             "cpu offset -999999999999999999999999999999i",
             300_000,
@@ -5324,21 +5334,15 @@ mod tests {
         };
         assert!(matches!(
             *saturation_collision.lhs,
-            PromPlan::RangeReduction(PromRangePlan {
-                input: PromRangeInput::Selector {
-                    window: i64::MAX,
-                    ..
-                },
+            PromPlan::MetricsDynamicRollup(DynamicRollupPlan {
+                window: Some(i64::MAX),
                 ..
             })
         ));
         assert!(matches!(
             *saturation_collision.rhs,
-            PromPlan::RangeReduction(PromRangePlan {
-                input: PromRangeInput::Selector {
-                    window: 4_294_967_294,
-                    ..
-                },
+            PromPlan::MetricsDynamicRollup(DynamicRollupPlan {
+                window: Some(4_294_967_294),
                 ..
             })
         ));

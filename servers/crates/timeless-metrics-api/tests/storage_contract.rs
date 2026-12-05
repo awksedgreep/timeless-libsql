@@ -18218,3 +18218,47 @@ async fn export_and_import_round_trip_non_finite_samples() {
     drop(app);
     target.shutdown().await.unwrap();
 }
+
+/// A MetricsQL rollup with an explicit window takes the same rollup
+/// semantics as the windowless form (previous sample, no extrapolation):
+/// `rate(x[5m])` went to the PromQL kernel and disagreed with `rate(x)`
+/// over the same five minutes (#195).
+#[tokio::test]
+#[ignore = "requires a built timeless_ext shared library"]
+async fn metricsql_explicit_window_rate_matches_the_windowless_form() {
+    let extension = extension_path();
+    let directory = TempDir::new().unwrap();
+    let base = 1_700_990_000_i64;
+    let storage = Storage::start(
+        directory.path().join("mql_window_rate.db"),
+        extension,
+        1,
+        16,
+        DEFAULT_RAW_RETENTION,
+    )
+    .unwrap();
+    let app = router(storage.clone());
+    let fixture = format!(
+        "req_total 0 {}\nreq_total 6 {}\nreq_total 12 {}\n",
+        (base + 420) * 1_000,
+        (base + 480) * 1_000,
+        (base + 600) * 1_000
+    );
+    assert_no_content(post_body(&app, "/api/v1/import/prometheus", fixture.as_bytes()).await);
+    assert_eq!(post_json(&app, "/api/v1/flush").await.0, StatusCode::OK);
+    // (12 - 0) / (600 - 420) s; the PromQL kernel extrapolated to 12 / 300.
+    for query in ["rate(req_total)", "rate(req_total[5m])"] {
+        let (status, body) = mql_query(&app, query, base + 600).await;
+        assert_eq!(status, StatusCode::OK, "{query}: {body}");
+        assert_eq!(
+            body["data"]["result"][0]["value"][1], "0.06666666666666667",
+            "{query}: {body}"
+        );
+    }
+    // PromQL keeps its own extrapolated rate.
+    let (status, body) = prom_query(&app, "rate(req_total[5m])", base + 600).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["result"][0]["value"][1], "0.04", "{body}");
+    drop(app);
+    storage.shutdown().await.unwrap();
+}

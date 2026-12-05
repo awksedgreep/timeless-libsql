@@ -127,6 +127,11 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   ``{path=~`a\d*`}`` was "unknown escape sequence"; they are now raw. A
   numeric offset out of range panicked the parser and reset the
   connection; it is now a parse error.
+- On the MetricsQL route a rollup with an explicit window, such as
+  `rate(x[5m])`, ran PromQL's extrapolating kernel while `rate(x)` used
+  MetricsQL's previous-sample rule, so the two disagreed over the same
+  window. Explicit windows now take MetricsQL semantics too; PromQL routes
+  are unchanged (#195).
 
 ## [0.11.2] — 2026-12-05
 
