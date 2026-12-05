@@ -15,8 +15,8 @@ constants that enforce the handshake.
 
 | Contract key | Current value | Meaning |
 |---|---:|---|
-| `extension_workspace` | `0.11.7` | Current extension/core/dbhealth source line. |
-| `server_workspace` | `0.11.7` | Current metrics/logs/traces server source line. |
+| `extension_workspace` | `0.11.8` | Current extension/core/dbhealth source line. |
+| `server_workspace` | `0.11.8` | Current metrics/logs/traces server source line. |
 | `extension_data_abi` | `1` | Stored/public telemetry data compatibility generation. |
 | `sql_surface_version` | `1` | Advertised public SQL inventory generation. |
 | `extension_minimum_server` | `0.11.0` | Oldest server accepted by the current extension document. |
@@ -148,6 +148,7 @@ the [upgrade guide](UPGRADE.md).
 | Extension | Rust server | Verdict | Reason |
 |---|---|---|---|
 | current `0.11.x` | matching current `0.11.x` | supported when the full capability preflight passes | Both sides require data ABI 1 and the same release floor. |
+| `0.11.7` or older | `0.11.8` server | supported | The 0.11.8 extension fixes are absent: typed SQL values on logs filters and inserts are rejected, `level = 'warn'` returns nothing, read-gate conflicts are SQLITE_ERROR rather than SQLITE_BUSY, the query TVFs match table names case-sensitively and can return a stale query report, REAL and `ts =` bounds scan every block, LIKE pruning assumes the built-in LIKE, `message_contains IN (...)` repeats rows, an `OR` across columns of a traces or metrics table drops and repeats rows, and logs and traces lack `prune-after:`. The server uses none of these. |
 | `0.11.6` or older | `0.11.7` server | supported | The 0.11.7 logs extension fixes are absent: index-key and `level` equalities under a non-BINARY collation miss rows, an `OR` across columns drops and repeats rows, a `tg` index key is accepted, long zero-padded numbers are missed in optimized blocks, an unbounded `ORDER BY` holds every row in memory, `timeless_log_buckets` holds its read permit and lacks `max_work_entries`, and a same-connection write mid-scan fails the scan. The server does not use `timeless_log_buckets.max_work_entries`. |
 | `0.11.5` | `0.11.6` server | supported | 0.11.6 changes only the servers (LogsQL grouped filters, tail shutdown and auth streaming, pipe and ingest memory bounds); the 0.11.5 extension lacks nothing. |
 | `0.11.4` or older | `0.11.5` server | supported | The 0.11.5 logs and traces extension fixes are absent: savepoints opened before the table's first write are not honored, one far-future row lets retention delete everything else, a rolled-back `retention:` stays in force, a batch over 2^20 rows at one level flushes an unreadable block, `reindex:` leaves the live engine on the old keys, a second writer process can leave the block index stale, and optimized `critical`/`notice` rows are bucketed under their storage level. |
