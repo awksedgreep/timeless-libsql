@@ -687,7 +687,7 @@ advertised in `timeless_capabilities().query_surfaces`.
 |---|---|---|
 | `timeless_log_count` | `n` | `tbl` R; `filter`, `message_contains`, `start`, `stop`, `max_work_entries` O. |
 | `timeless_log_values` | `value` | `tbl` R, `key` R; `filter`, `message_contains`, `start`, `stop`, `max_values`, `max_work_entries` O. |
-| `timeless_log_buckets` | `bucket_ts, group_key, n` | `tbl` R, `group_by` R, `filter` O, `start` R, `stop` R, `step` R. |
+| `timeless_log_buckets` | `bucket_ts, group_key, n` | `tbl` R, `group_by` R, `filter` O, `start` R, `stop` R, `step` R, `max_work_entries` O. |
 | `timeless_log_query_stats` | sixteen INTEGER report columns | `tbl` R. Must immediately follow a fully consumed successful scan on the same connection; reading consumes the report. |
 | `timeless_trace_services` | `value` | `tbl` R. |
 | `timeless_trace_operations` | `value` | `tbl` R, `service` O. |

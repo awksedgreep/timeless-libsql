@@ -3389,3 +3389,43 @@ fn ordered_stream_matches_the_materialized_order_with_bounded_memory() {
         }
     }
 }
+
+/// Bucket counts release the caller's snapshot hook before counting, and
+/// honour a work cap (#231).
+#[test]
+fn bucket_counts_run_after_the_snapshot_under_a_work_cap() {
+    let engine = BlockEngine::new(Box::new(MemBlockStore::new()), config(&["host"])).unwrap();
+    for i in 0..300i64 {
+        engine
+            .push(LogEntry {
+                ts: i,
+                level: (i % 4) as u8,
+                severity: None,
+                message: format!("m {i}"),
+                metadata: vec![("host".into(), format!("h{}", i % 3))],
+                metadata_json: None,
+            })
+            .unwrap();
+        if i % 100 == 99 {
+            engine.flush().unwrap();
+        }
+    }
+    let q = LogQuery {
+        ts_min: 0,
+        ts_max: 299,
+        ..full_range_query()
+    };
+    for group_by in ["level", "host"] {
+        let released = std::cell::Cell::new(false);
+        let rows = engine
+            .bucket_counts_after_snapshot(&q, group_by, 100, None, || released.set(true))
+            .unwrap();
+        assert!(released.get());
+        assert_eq!(rows, engine.bucket_counts(&q, group_by, 100).unwrap());
+        assert_eq!(rows.iter().map(|row| row.2).sum::<u64>(), 300, "{group_by}");
+        let error = engine
+            .bucket_counts_after_snapshot(&q, group_by, 7, Some(50), || {})
+            .unwrap_err();
+        assert!(error.contains("max_work_entries"), "{group_by}: {error}");
+    }
+}

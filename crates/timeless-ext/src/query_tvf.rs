@@ -4203,7 +4203,15 @@ fn named_slots(
 /// stop, step) → (bucket_ts, group_key, n). The filter JSON holds
 /// index-key equalities; a "level" key filters by level. Entries missing
 /// the group key land in group ''.
-const LOG_BUCKETS_ARGS: &[&str] = &["tbl", "group_by", "filter", "start", "stop", "step"];
+const LOG_BUCKETS_ARGS: &[&str] = &[
+    "tbl",
+    "group_by",
+    "filter",
+    "start",
+    "stop",
+    "step",
+    "max_work_entries",
+];
 const LOG_BUCKETS_REQUIRED: c_int = 0b11_1011; // all but filter
 const LOG_BUCKETS_FIRST_ARG: c_int = 3;
 
@@ -4231,7 +4239,7 @@ unsafe impl<'vtab> VTab<'vtab> for LogBucketsTab {
             Cow::Borrowed(
                 c"CREATE TABLE x(bucket_ts INTEGER, group_key TEXT, n INTEGER, \
                             tbl HIDDEN, group_by HIDDEN, filter HIDDEN, start HIDDEN, \
-                            stop HIDDEN, step HIDDEN)",
+                            stop HIDDEN, step HIDDEN, max_work_entries HIDDEN)",
             ),
             LogBucketsTab {
                 base: ffi::sqlite3_vtab::default(),
@@ -4283,6 +4291,7 @@ unsafe impl VTabCursor for LogBucketsCursor<'_> {
             Some(s) => args.get(s)?,
         };
         let (start, stop, step) = (int(3, "start")?, int(4, "stop")?, int(5, "step")?);
+        let max_work_entries = optional_positive_usize(M, "max_work_entries", slots[6], args)?;
 
         let mut level = None;
         let mut severity = None;
@@ -4304,7 +4313,7 @@ unsafe impl VTabCursor for LogBucketsCursor<'_> {
         let _bind = DbGuard::bind(self.db);
         require_logs_table(M, &database, &table)?;
         let shared = LogsTab::shared_engine_for(self.db, &database, &table)?;
-        let _read = read_permit(&shared, self.db, &table)?;
+        let read = read_permit(&shared, self.db, &table)?;
         let q = timeless_core::LogQuery {
             ts_min: start,
             ts_max: stop,
@@ -4314,9 +4323,10 @@ unsafe impl VTabCursor for LogBucketsCursor<'_> {
             message_contains: None,
             message_like_prune: None,
         };
+        // The permit covers the snapshot only (#231).
         self.rows = shared
             .engine
-            .bucket_counts(&q, &group_by, step)
+            .bucket_counts_after_snapshot(&q, &group_by, step, max_work_entries, move || drop(read))
             .map_err(module_err)?;
         self.pos = 0;
         Ok(())

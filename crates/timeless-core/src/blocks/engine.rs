@@ -3473,8 +3473,31 @@ impl BlockEngine {
         group_by: &str,
         step: i64,
     ) -> Result<Vec<(i64, String, u64)>, String> {
+        self.bucket_counts_after_snapshot(filter, group_by, step, None, || {})
+    }
+
+    /// [`Self::bucket_counts`] over an owned snapshot: `after_snapshot`
+    /// runs once the snapshot is taken (the SQL layer releases its read
+    /// permit there, so a long count never holds writers off), blocks are
+    /// then counted one at a time without collecting rows, cancellation is
+    /// checked per block, and `max_work_entries` caps the rows examined
+    /// (#231).
+    pub fn bucket_counts_after_snapshot<F>(
+        &self,
+        filter: &LogQuery,
+        group_by: &str,
+        step: i64,
+        max_work_entries: Option<usize>,
+        after_snapshot: F,
+    ) -> Result<Vec<(i64, String, u64)>, String>
+    where
+        F: FnOnce(),
+    {
         if step <= 0 {
             return Err(format!("step must be positive, got {step}"));
+        }
+        if max_work_entries == Some(0) {
+            return Err("max_work_entries must be positive".into());
         }
         let index_keys = self.index_keys();
         if group_by != "level" && !index_keys.iter().any(|k| k == group_by) {
@@ -3496,6 +3519,13 @@ impl BlockEngine {
             let k = (ts as i128 - start as i128) / step as i128;
             (start as i128 + k * step as i128) as i64
         };
+        let group_of = |entry: &LogEntry| -> String {
+            if group_by == "level" {
+                entry.severity_name().to_string()
+            } else {
+                entry.meta_value(group_by).unwrap_or("").to_string()
+            }
+        };
 
         // FAST PATH (the whole reason this kernel beats GROUP BY): when
         // grouping by level with no metadata/message filters, a
@@ -3503,93 +3533,62 @@ impl BlockEngine {
         // entirely inside the range AND inside one bucket contributes
         // meta.entry_count WITHOUT decoding; pure blocks of a
         // filtered-out level are skipped without decoding. Only mixed
-        // and bucket-straddling blocks decode. Same guard/lock order as
-        // query(): transition → index (scoped) → store reads → buffer.
-        if group_by == "level" && filter.metadata_eq.is_empty() && filter.message_contains.is_none()
-        {
-            let _transition = self.transition_read();
-            let mut counts: std::collections::BTreeMap<(i64, String), u64> =
-                std::collections::BTreeMap::new();
-            let candidates: Vec<(BlockMeta, BlockLoc, Option<u8>)> = {
-                let index = self.index_lock();
-                index
-                    .iter()
-                    .filter(|e| e.meta.ts_min <= stop && e.meta.ts_max >= start)
-                    .map(|e| (e.meta, e.loc, e.partition))
-                    .collect()
-            };
-            let mut decode: Vec<BlockLoc> = Vec::new();
-            for (meta, loc, partition) in candidates {
-                // Rich blocks partition on the four storage buckets but expose
-                // the product's complete severity vocabulary. Their payload is
-                // therefore authoritative for both grouping and exact filters.
-                if is_rich_codec(meta.codec) {
-                    decode.push(loc);
-                    continue;
-                }
-                match partition {
-                    Some(level)
-                        if (filter.level.is_none() || filter.level == Some(level))
-                            && filter
-                                .severity
-                                .as_deref()
-                                .is_none_or(|severity| severity == level_name(level)) =>
-                    {
-                        let inside = meta.ts_min >= start && meta.ts_max <= stop;
-                        if inside && bucket_of(meta.ts_min) == bucket_of(meta.ts_max) {
-                            *counts
-                                .entry((bucket_of(meta.ts_min), level_name(level).to_string()))
-                                .or_insert(0) += meta.entry_count as u64;
-                        } else {
-                            decode.push(loc);
-                        }
-                    }
-                    Some(_) => {} // pure block of a filtered-out level: free skip
-                    None => decode.push(loc),
-                }
-            }
-            let mut bin = |e: &LogEntry| {
-                if e.ts < start || e.ts > stop {
-                    return;
-                }
-                if let Some(fl) = filter.level {
-                    if e.level != fl {
-                        return;
-                    }
-                }
-                if let Some(severity) = &filter.severity {
-                    if e.severity_name() != severity {
-                        return;
-                    }
-                }
-                *counts
-                    .entry((bucket_of(e.ts), e.severity_name().to_string()))
-                    .or_insert(0) += 1;
-            };
-            for loc in decode {
-                let bytes = self.store.read_block(&loc)?;
-                for entry in decode_block(&bytes)? {
-                    bin(&entry);
-                }
-            }
-            for entry in self.buffer_lock().iter() {
-                bin(entry);
-            }
-            return Ok(counts.into_iter().map(|((b, g), n)| (b, g, n)).collect());
-        }
+        // and bucket-straddling blocks decode.
+        let level_fast = group_by == "level"
+            && filter.metadata_eq.is_empty()
+            && filter.message_contains.is_none();
+        let snapshot = self.snapshot_query(filter, level_fast, max_work_entries)?;
+        after_snapshot();
 
-        let entries = self.query(filter)?;
         let mut counts: std::collections::BTreeMap<(i64, String), u64> =
             std::collections::BTreeMap::new();
-        for e in &entries {
-            let bucket_ts = bucket_of(e.ts);
-            let group = if group_by == "level" {
-                e.severity_name().to_string()
-            } else {
-                e.meta_value(group_by).unwrap_or("").to_string()
-            };
-            *counts.entry((bucket_ts, group)).or_insert(0) += 1;
+        for entry in &snapshot.buffered {
+            *counts
+                .entry((bucket_of(entry.ts), group_of(entry)))
+                .or_insert(0) += 1;
         }
+        let mut work_entries = snapshot.buffered_entries_considered;
+        for block in snapshot.blocks {
+            self.store.check_cancelled()?;
+            // Rich blocks partition on the four storage buckets but expose
+            // the product's complete severity vocabulary. Their payload is
+            // therefore authoritative for both grouping and exact filters.
+            if level_fast && !is_rich_codec(block.meta.codec) {
+                if let Some(level) = block.partition {
+                    let wanted = filter.level.is_none_or(|wanted| wanted == level)
+                        && filter
+                            .severity
+                            .as_deref()
+                            .is_none_or(|severity| severity == level_name(level));
+                    if !wanted {
+                        continue; // pure block of a filtered-out level
+                    }
+                    let meta = block.meta;
+                    let inside = meta.ts_min >= start && meta.ts_max <= stop;
+                    if inside && bucket_of(meta.ts_min) == bucket_of(meta.ts_max) {
+                        *counts
+                            .entry((bucket_of(meta.ts_min), level_name(level).to_string()))
+                            .or_insert(0) += meta.entry_count as u64;
+                        continue;
+                    }
+                }
+            }
+            work_entries = work_entries.saturating_add(block.meta.entry_count as usize);
+            Self::enforce_query_work_limit(work_entries, max_work_entries)?;
+            let bytes = match (block.payload, block.location) {
+                (Some(bytes), None) => bytes,
+                (None, Some(location)) => self.store.read_block(&location)?,
+                _ => return Err("invalid log query block snapshot".into()),
+            };
+            for entry in decode_block(&bytes)? {
+                if entry_matches(&entry, filter) {
+                    *counts
+                        .entry((bucket_of(entry.ts), group_of(&entry)))
+                        .or_insert(0) += 1;
+                }
+            }
+        }
+        self.store.check_cancelled()?;
         Ok(counts.into_iter().map(|((b, g), n)| (b, g, n)).collect())
     }
 

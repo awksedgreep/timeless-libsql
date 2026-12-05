@@ -154,6 +154,9 @@ fn document() -> &'static str {
                 "timeless_log_count": {
                     "max_work_entries": true
                 },
+                "timeless_log_buckets": {
+                    "max_work_entries": true
+                },
                 "timeless_log_values": {
                     "max_work_entries": true
                 },
