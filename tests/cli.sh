@@ -1291,7 +1291,7 @@ SELECT 'batch_dense', labels, hex(buckets)
   FROM timeless_window_batches('m', 'cpu', NULL, 100, 140, 20, 30, 'sum', 'null')
   ORDER BY labels;
 SELECT 'batch_limited', COUNT(*)
-  FROM timeless_window_batches('m', 'cpu', NULL, 100, 140, 20, 30, 'sum', NULL, 6);
+  FROM timeless_window_batches('m', 'cpu', NULL, 100, 140, 20, 30, 'sum', NULL, 7);
 SELECT 'window_stats',
   (SELECT value FROM timeless_stats('m') WHERE key='window_batch_query_count'),
   (SELECT value FROM timeless_stats('m') WHERE key='window_batch_query_series_considered'),
@@ -1331,6 +1331,8 @@ check_eq "packed dense window blobs mark empty grid points in the validity bitma
   "$(grep '^batch_dense|' <<<"$got")" \
 'batch_dense|{"host":"a"}|5457423103000000640000000000000078000000000000008C0000000000000007000000000000F03F00000000000008400000000000001C40
 batch_dense|{"host":"b"}|5457423103000000640000000000000078000000000000008C0000000000000006000000000000000000000000000025400000000000403440'
+# The limit counts window folds as well as decoded points (#183): this
+# query decodes 6 points and folds 7, so 7 is exactly enough.
 check_eq "packed window max_work_points is inclusive" \
   "$(grep '^batch_limited|' <<<"$got")" 'batch_limited|2'
 # P4: the ROW window TVF routes through the same batch primitive as the

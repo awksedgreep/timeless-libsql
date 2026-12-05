@@ -141,6 +141,21 @@ sends an explicit `step`, which is exact and anchored to `start`.
 `range_source=rollup` over a window a late raw write made stale are 400
 errors with no partial result.
 
+**0.11.3: scraped series gain `job` and `instance`.** Series written by the
+built-in scraper now carry `job` (the target's `job_name`) and `instance`
+(its address) unless the target's labels or the sample set them, so after
+the upgrade each scraped metric continues as a new series. Queries that
+select by name and other labels still match both; a dashboard that groups
+by every label sees the old and new series side by side until the old ones
+age out. To keep the old identity, set `job` and `instance` explicitly in
+the target's labels.
+
+**0.11.3: MetricsQL explicit windows and export infinities.** On the
+MetricsQL route `rate(x[5m])` and the other rollups with an explicit window
+now use MetricsQL's previous-sample, no-extrapolation rule, as the
+window-less forms already did; PromQL routes are unchanged. `/api/v1/export`
+writes +Inf and -Inf as `"Infinity"` and `"-Infinity"` rather than `null`.
+
 ## 0.10 behavior changes
 
 Five things change for an existing deployment, and none of them is done to
