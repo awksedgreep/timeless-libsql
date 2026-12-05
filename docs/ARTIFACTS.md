@@ -9,36 +9,37 @@ reachable from `main`.
 
 ## Current publication status
 
-[`v0.11.7`](https://github.com/awksedgreep/timeless-libsql/releases/tag/v0.11.7)
-was published on 2026-12-05 at 18:42:07 UTC from `main` commit
-`38fa429f1f13a27408a207b031856d5451f776bb`. A patch release on the 0.11
-line, the third logs-review milestone: logs-table collations, `OR` plans and
-multiple `message_contains` needles; ordered scans and buckets in bounded
-memory; scans that stay whole across same-connection writes; long numbers
-in template search; reserved index keys; and LogsQL legacy syntax, repeated
-filters, subquery cache scope, overlapping phrase hits, severity aliases,
-ingest backpressure, a shared reader queue and a bounded tail fan-out on
-the logs server. See the [changelog](../CHANGELOG.md).
+[`v0.11.8`](https://github.com/awksedgreep/timeless-libsql/releases/tag/v0.11.8)
+was published on 2026-12-05 at 19:42:52 UTC from `main` commit
+`c01e636fcdc06aceea6f213bb0e183d5f888161c`. A patch release on the 0.11
+line, the fourth and last logs-review milestone: SQL affinities and the
+`warn` alias on the logs table, SQLITE_BUSY read conflicts, case-insensitive
+TVF table names, REAL and `ts =` pruning, `message_contains IN` through
+`sqlite3_vtab_in`, exact `OR` across columns on traces and metrics, and
+`prune-after:` on logs and traces; plus LogsQL time-bound precision, tail
+subquery deadlines, VictoriaLogs ingest parameters and a non-blocking WAL
+checkpoint on the servers. Hosts must be SQLite 3.38 or newer, or current
+libSQL. See the [changelog](../CHANGELOG.md).
 
-The [release workflow](https://github.com/awksedgreep/timeless-libsql/actions/runs/47554385498)
+The [release workflow](https://github.com/awksedgreep/timeless-libsql/actions/runs/47560439592)
 built, identity-checked, and install/remove-drilled the three native
 Linux/macOS archives (Linux x86-64, Linux AArch64, macOS Apple Silicon),
 verified the complete outer `SHA256SUMS`, and published the three archives
 plus that checksum file as permanent release assets. All assets were
 downloaded and verified after publication, including outer and inner
-checksums and manifest source identities (version `0.11.7`, commit
-`38fa429` on every target). The complete post-bump local checklist in
+checksums and manifest source identities (version `0.11.8`, commit
+`c01e636` on every target). The complete post-bump local checklist in
 [RELEASING.md](RELEASING.md) passed before the tag.
 
-`v0.11.6` (commit `a1986e2`) and `v0.11.5` (commit `8722120`) were the
-second and first logs-review milestones;
+`v0.11.7` (commit `38fa429`), `v0.11.6` (commit `a1986e2`) and `v0.11.5`
+(commit `8722120`) were the earlier logs-review milestones;
 `v0.11.4` (commit `5d9b6c3`) restored selective regex query cost; `v0.11.3`
 (commit `e5011a0`), `v0.11.2` (commit `90ed468`) and `v0.11.1` (commit
 `637ae02`) were the three metrics-review milestones. All were published the
 same day and verified the same way.
 
 This is the current download channel. Complete published releases also exist
-for `v0.11.6`, `v0.11.5`, `v0.11.4`, `v0.11.3`, `v0.11.2`, `v0.11.1`, `v0.11.0`, `v0.10.0`, `v0.9.0`, `v0.8.17`, `v0.8.16`, `v0.8.15`, `v0.8.14`, `v0.8.13`, `v0.8.12`, `v0.8.11`, `v0.8.10`, `v0.8.9`, `v0.8.8`, `v0.8.7`, `v0.8.6`, `v0.8.5`, `v0.8.4`, `v0.8.3`, `v0.8.2`,
+for `v0.11.7`, `v0.11.6`, `v0.11.5`, `v0.11.4`, `v0.11.3`, `v0.11.2`, `v0.11.1`, `v0.11.0`, `v0.10.0`, `v0.9.0`, `v0.8.17`, `v0.8.16`, `v0.8.15`, `v0.8.14`, `v0.8.13`, `v0.8.12`, `v0.8.11`, `v0.8.10`, `v0.8.9`, `v0.8.8`, `v0.8.7`, `v0.8.6`, `v0.8.5`, `v0.8.4`, `v0.8.3`, `v0.8.2`,
 `v0.8.1`, `v0.8.0`,
 `v0.7.9`, `v0.7.8`, `v0.7.7`, `v0.7.6`, `v0.7.5` back through `v0.7.1`,
 `v0.6.4`, `v0.6.2`, `v0.6.1`, `v0.6.0`, `v0.5.0`, and `v0.4.2`.
