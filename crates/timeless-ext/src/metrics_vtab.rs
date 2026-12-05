@@ -2450,6 +2450,65 @@ mod schema_tests {
             .unwrap()
     }
 
+    /// A work counter read by key takes the in-memory fast path; it must
+    /// agree with the full stats, also when several are asked with `IN`
+    /// (#172).
+    #[test]
+    fn work_counters_by_key_match_the_full_stats() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::register_telemetry(&db).unwrap();
+        db.execute_batch(
+            "CREATE VIRTUAL TABLE m USING timeless_metrics;
+             INSERT INTO m(name, ts, value, labels) VALUES ('cpu', 100, 1, '{}');
+             INSERT INTO m(m) VALUES ('flush');
+             INSERT INTO m(name, ts, value, labels) VALUES ('cpu', 200, 2, '{}');
+             INSERT INTO m(m) VALUES ('flush');
+             INSERT INTO m(m) VALUES ('compact');",
+        )
+        .unwrap();
+        let read = |sql: &str| -> Vec<(String, i64)> {
+            let mut stmt = db.prepare(sql).unwrap();
+            let mut rows: Vec<(String, i64)> = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            rows.sort();
+            rows
+        };
+        let keys = "'compaction_raw_steps', 'compaction_raw_chunks', \
+                    'compaction_merge_steps', 'prometheus_ingest_errors'";
+        let full: Vec<(String, i64)> = db
+            .prepare("SELECT key, value FROM timeless_stats('m')")
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, rusqlite::types::Value>(1)?,
+                ))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .filter(|(key, _)| keys.contains(&format!("'{key}'")))
+            .map(|(key, value)| match value {
+                rusqlite::types::Value::Integer(value) => (key, value),
+                other => panic!("{key}: {other:?}"),
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+            .into_iter()
+            .collect();
+        let fast = read(&format!(
+            "SELECT key, value FROM timeless_stats('m') WHERE key IN ({keys})"
+        ));
+        assert_eq!(fast.len(), 4, "{fast:?}");
+        assert_eq!(fast, full);
+        assert!(
+            fast.iter()
+                .any(|(key, value)| key == "compaction_raw_steps" && *value > 0),
+            "{fast:?}"
+        );
+    }
+
     /// Setting commands rolled back with their savepoint or transaction
     /// stop applying: a rolled-back `retention:` was still enforced later
     /// in the transaction and deleted data, and a rolled-back

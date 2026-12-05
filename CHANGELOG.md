@@ -55,6 +55,14 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   `label_set(...){x="y"}` — was dropped, and the query answered for the
   current time and every series with a 200. These are now refused with a
   400; written inside the call's argument they work as before (#171).
+- Reading one work counter from `timeless_stats` — the `compaction_*` and
+  `prometheus_ingest_*` keys — refreshed the catalog and recomputed its
+  totals, a scan of every chunk after each write. The metrics server reads
+  them around every Prometheus-text ingest and, with telemetry on, every
+  compaction step, so their cost grew with the table: about 5 ms per
+  request at 400k chunks and 100–190 ms at 3.3M. A counter asked by key is
+  now an in-memory read (0.05 ms at 200k chunks, against 7 ms before), and
+  the server asks only for the counters it needs (#172).
 
 ## [0.11.1] — 2026-12-05
 

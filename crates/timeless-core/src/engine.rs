@@ -6990,6 +6990,56 @@ impl Engine {
     /// [`Self::info`] of what is stored, as the calling connection sees
     /// it. Buffered points are another connection's open transaction, or
     /// the caller's own, which it stores before it reads.
+    /// One of the engine's in-memory work counters by its stats key, or
+    /// `None` for any other key. Reading one needs none of the catalog
+    /// totals behind [`Self::info_stored`], which rescan the catalog after
+    /// every write (#172).
+    pub fn work_counter(&self, key: &str) -> Option<(&'static str, u64)> {
+        let (key, counter) = match key {
+            "compaction_raw_steps" => ("compaction_raw_steps", &self.compaction_raw_steps),
+            "compaction_raw_chunks" => ("compaction_raw_chunks", &self.compaction_raw_chunks),
+            "compaction_raw_points" => ("compaction_raw_points", &self.compaction_raw_points),
+            "compaction_raw_input_bytes" => (
+                "compaction_raw_input_bytes",
+                &self.compaction_raw_input_bytes,
+            ),
+            "compaction_raw_output_bytes" => (
+                "compaction_raw_output_bytes",
+                &self.compaction_raw_output_bytes,
+            ),
+            "compaction_raw_total_ns" => ("compaction_raw_total_ns", &self.compaction_raw_total_ns),
+            "compaction_merge_steps" => ("compaction_merge_steps", &self.compaction_merge_steps),
+            "compaction_merge_chunks" => ("compaction_merge_chunks", &self.compaction_merge_chunks),
+            "compaction_merge_points" => ("compaction_merge_points", &self.compaction_merge_points),
+            "compaction_merge_input_bytes" => (
+                "compaction_merge_input_bytes",
+                &self.compaction_merge_input_bytes,
+            ),
+            "compaction_merge_output_bytes" => (
+                "compaction_merge_output_bytes",
+                &self.compaction_merge_output_bytes,
+            ),
+            "compaction_merge_total_ns" => {
+                ("compaction_merge_total_ns", &self.compaction_merge_total_ns)
+            }
+            "prometheus_ingest_batches" => {
+                ("prometheus_ingest_batches", &self.prometheus_ingest_batches)
+            }
+            "prometheus_ingest_points" => {
+                ("prometheus_ingest_points", &self.prometheus_ingest_points)
+            }
+            "prometheus_ingest_errors" => {
+                ("prometheus_ingest_errors", &self.prometheus_ingest_errors)
+            }
+            "prometheus_ingest_total_ns" => (
+                "prometheus_ingest_total_ns",
+                &self.prometheus_ingest_total_ns,
+            ),
+            _ => return None,
+        };
+        Some((key, counter.load(Ordering::Relaxed)))
+    }
+
     pub fn info_stored(&self) -> EngineInfo {
         self.info_with(false)
     }

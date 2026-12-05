@@ -5451,6 +5451,19 @@ unsafe impl VTabCursor for StatsCursor<'_> {
         match module {
             TimelessModule::Metrics => {
                 let shared = MetricsTab::shared_engine_for(self.db, &database, &table)?;
+                // A single work counter is an in-memory atomic: answer it
+                // without the catalog refresh and totals, which rescan the
+                // catalog after each write. The server reads these around
+                // every ingest and maintenance step (#172).
+                if let Some((key, value)) = requested_key
+                    .as_deref()
+                    .and_then(|key| shared.engine.work_counter(key))
+                {
+                    rows.push((key, Value::Integer(value as i64)));
+                    self.rows = rows;
+                    self.pos = 0;
+                    return Ok(());
+                }
                 metrics_read(&shared, self.db, &table)?;
                 shared
                     .engine

@@ -2369,7 +2369,27 @@ fn stat_values(
 }
 
 fn compaction_work(conn: &Connection, table: MetricsTable) -> Result<CompactionWork, String> {
-    let values = stat_values(conn, table)?;
+    // Only the counters, each looked up by key: the full stats rescan the
+    // catalog after every write, and this runs twice per compaction step
+    // (#172).
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT key, value FROM timeless_stats(?1) WHERE key IN (
+               'compaction_raw_steps', 'compaction_raw_chunks',
+               'compaction_raw_points', 'compaction_raw_input_bytes',
+               'compaction_raw_output_bytes', 'compaction_raw_total_ns',
+               'compaction_merge_steps', 'compaction_merge_chunks',
+               'compaction_merge_points', 'compaction_merge_input_bytes',
+               'compaction_merge_output_bytes', 'compaction_merge_total_ns')",
+        )
+        .map_err(|error| format!("prepare compaction counters: {error}"))?;
+    let values = stmt
+        .query_map([table.name()], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, SqlValue>(1)?))
+        })
+        .map_err(|error| format!("read compaction counters: {error}"))?
+        .collect::<Result<HashMap<_, _>, _>>()
+        .map_err(|error| format!("read compaction counters: {error}"))?;
     let counter = |key: &str| -> u64 {
         match values.get(key) {
             Some(SqlValue::Integer(value)) => (*value).max(0) as u64,
