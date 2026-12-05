@@ -6985,6 +6985,13 @@ fn parse_value_list(
         }
         context.query_backed_lists += 1;
         context.query_backed_depth += 1;
+        // The plan depends on the inherited scope as well as the text: the
+        // same subquery under another time_offset or global_filter must not
+        // share a cache entry (#228).
+        let scope = format!(
+            "{}\u{0}{:?}",
+            context.inherited_time_offset_ns, context.inherited_global_filter
+        );
         let parsed = parse_with_context(source, context);
         context.query_backed_depth -= 1;
         let mut query = parsed.map_err(|error| match error.kind {
@@ -6995,7 +7002,7 @@ fn parse_value_list(
             )),
         })?;
         let output_path = finalize_query_backed_list(&mut query, function)?;
-        let cache_key = format!("{}\u{0}{}", source, output_path.join("."));
+        let cache_key = format!("{}\u{0}{}\u{0}{scope}", source, output_path.join("."));
         return Ok(Some(ParsedValueList::Query {
             query: Box::new(query),
             output_path,
@@ -15765,5 +15772,25 @@ mod tests {
             "_msg:range",
             serde_json::json!({"_msg": "range"})
         ));
+    }
+
+    /// The same subquery text under a different inherited scope gets its
+    /// own cache key (#228).
+    #[test]
+    fn subquery_cache_keys_include_the_inherited_scope() {
+        let plan = parse_at(
+            "x:in(_time:5m | fields x) AND y:in(options(time_offset=1d) z:in(_time:5m | fields x) | fields y)",
+            TimestampUnit::Microseconds,
+            1_000_000_000_000,
+        )
+        .unwrap();
+        let debug = format!("{plan:?}");
+        let keys: std::collections::BTreeSet<&str> =
+            regex::Regex::new(r#"cache_key: "(_time:5m \| fields x(?:[^"\\]|\\.)*)""#)
+                .unwrap()
+                .captures_iter(&debug)
+                .map(|captures| captures.get(1).unwrap().as_str())
+                .collect();
+        assert_eq!(keys.len(), 2, "{keys:?}");
     }
 }

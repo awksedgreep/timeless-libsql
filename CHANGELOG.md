@@ -51,6 +51,10 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   on its own thread behind a bounded queue, each stream buffers at most 2 MiB,
   and at most 128 streams are open at once; one more gets `503`
   `tail_subscribers_exhausted` (#239).
+- The same LogsQL `in(subquery)` text under a different inherited
+  `time_offset` or `global_filter` shared one cached value list, so the
+  second use got the first's values. The cache key now includes the
+  inherited scope (#228).
 
 ## [0.11.6] — 2026-12-05
 
