@@ -148,6 +148,7 @@ the [upgrade guide](UPGRADE.md).
 | Extension | Rust server | Verdict | Reason |
 |---|---|---|---|
 | current `0.11.x` | matching current `0.11.x` | supported when the full capability preflight passes | Both sides require data ABI 1 and the same release floor. |
+| `0.11.1` or older | `0.11.2` server | supported | Window functions answered by the window kernel (`*_over_time` on an exact metric name) count Prometheus stale markers as samples, unlike the raw path; the 0.11.2 extension skips them. |
 | `0.11.0` | `0.11.1` server | supported, without rollup tiers | The 0.11.1 server reads rollup tiers only through `timeless_rollup_plan`; without it, every native range is answered from raw samples and an explicit `range_source=rollup` is refused. |
 | tagged `v0.3.0` | `0.7.x` | unsupported | The tag predates `timeless_capabilities()` and the release-server query guards. |
 | tagged `0.4.x`–`0.10.x` | current `0.11.x` server | unsupported | The current servers declare a `0.11.0` extension floor, the release line they were verified against; they also expect a metrics write to be stored at commit and a read never refused; a pre-`0.5.0` extension additionally cannot decode codec-8 blocks a later optimize may already have written. |

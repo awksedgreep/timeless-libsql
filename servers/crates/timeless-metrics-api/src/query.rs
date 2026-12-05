@@ -8842,13 +8842,15 @@ fn execute_prometheus_range_selector(
                 if timestamp <= lower || timestamp > selection_time {
                     continue;
                 }
+                let value = series.value(raw.frame.as_deref(), index)?;
+                // A stale marker ends the series; Prometheus never returns
+                // it as a sample (#173).
+                if is_prometheus_stale_nan(value) {
+                    continue;
+                }
                 admit_prometheus_point(points.saturating_add(item_points), limits)?;
                 comma(&mut body, item_points as usize);
-                write_prometheus_sample(
-                    &mut body,
-                    timestamp,
-                    series.value(raw.frame.as_deref(), index)?,
-                )?;
+                write_prometheus_sample(&mut body, timestamp, value)?;
                 item_points += 1;
                 enforce_prometheus_output(&body, points.saturating_add(item_points), limits)?;
             }

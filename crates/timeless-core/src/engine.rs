@@ -28,6 +28,10 @@ pub type EngineResult<T> = Result<T, String>;
 
 const BATCH_CHUNK_SIZE: usize = 1000;
 
+/// The Prometheus stale-marker NaN payload, written by `StaleNaN` text
+/// ingest. Window reductions skip it; ordinary NaNs are values.
+const STALE_MARKER_BITS: u64 = 0x7ff0_0000_0000_0002;
+
 /// Chunks newer than this are never compacted: the recent window keeps
 /// small chunks so narrow dashboard queries stay cheap.
 const COMPACT_MIN_AGE_SECS: i64 = 3600;
@@ -5046,6 +5050,7 @@ impl Engine {
     }
 
     /// The window-operation walk over one series' ts-sorted samples.
+    /// Prometheus stale markers are skipped.
     /// Folds each (t - window, t] window fresh, left-to-right — that IS
     /// the bit-exactness contract, so no prefix-sum tricks.
     fn window_op_walk(
@@ -5056,6 +5061,25 @@ impl Engine {
         window: i64,
         op: WindowOp,
     ) -> Vec<(i64, f64)> {
+        // The Prometheus stale marker (`StaleNaN` in text ingest) says a
+        // series ended; it is not a sample, so no window reduction counts
+        // or folds it. Every other NaN, and every other payload, is a value
+        // as before. Counting it made the kernel path disagree with the raw
+        // path for the same query (#173).
+        let filtered;
+        let samples = if samples
+            .iter()
+            .any(|(_, value)| value.to_bits() == STALE_MARKER_BITS)
+        {
+            filtered = samples
+                .iter()
+                .copied()
+                .filter(|(_, value)| value.to_bits() != STALE_MARKER_BITS)
+                .collect::<Vec<_>>();
+            filtered.as_slice()
+        } else {
+            samples
+        };
         let n = samples.len();
         let mut points = Vec::new();
         let mut lo = 0usize; // first sample with ts > t - window

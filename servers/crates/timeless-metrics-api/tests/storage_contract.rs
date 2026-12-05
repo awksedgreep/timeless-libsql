@@ -1738,6 +1738,41 @@ async fn the_stale_marker_is_written_over_text_import_and_honored_by_promql() {
         "no point after the marker"
     );
 
+    // Window functions agree between the exact-name window kernel and the
+    // regex (raw) path: the marker is not a sample. Host "c" holds 9, the
+    // marker, then 3 (#173).
+    for (function, expected) in [
+        ("count_over_time", "2"),
+        ("sum_over_time", "12"),
+        ("avg_over_time", "6"),
+        ("max_over_time", "9"),
+        ("min_over_time", "3"),
+    ] {
+        for selector in [
+            "stale_test{host=\"c\"}",
+            "{__name__=~\"stale_test\",host=\"c\"}",
+        ] {
+            let query = format!("{function}({selector}[1m])");
+            let answer = prom_query(&app, &query, base).await;
+            assert_eq!(answer.0, StatusCode::OK, "{query}: {}", answer.1);
+            assert_eq!(
+                answer.1["data"]["result"][0]["value"][1],
+                serde_json::json!(expected),
+                "{query}: {}",
+                answer.1
+            );
+        }
+    }
+    // A range selector does not return the marker as a sample.
+    let matrix = prom_query(&app, "stale_test{host=\"c\"}[1m]", base).await;
+    assert_eq!(matrix.0, StatusCode::OK, "{}", matrix.1);
+    assert_eq!(
+        matrix.1["data"]["result"][0]["values"],
+        serde_json::json!([[base - 20, "9"], [base - 2, "3"]]),
+        "{}",
+        matrix.1
+    );
+
     // The marker round-trips through a restart.
     drop(app);
     storage.shutdown().await.unwrap();

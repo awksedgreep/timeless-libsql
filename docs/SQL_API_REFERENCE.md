@@ -635,7 +635,10 @@ Raw/aggregate/latest bounds are inclusive. Empty series emit no row.
 INTEGER. `timeless_window` supports `sum|min|max|count|avg|delta|increase|rate`,
 exact nearest-rank `pNN`, and `tavg:N`. These kernels are storage reductions,
 not complete PromQL; language lookback, staleness, extrapolation, labels, and
-result typing belong to the Rust metrics API.
+result typing belong to the Rust metrics API. `timeless_window` and
+`timeless_window_batches` skip a sample whose value is the Prometheus stale
+marker (NaN payload `0x7ff0000000000002`, written by `StaleNaN` text ingest);
+every other NaN is a value.
 
 Grid/window `fill` is `none` (default sparse) or `null` (dense grid points for
 series present on the grid). `max_work_points` must be a positive integer and

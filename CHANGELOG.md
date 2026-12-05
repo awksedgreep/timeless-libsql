@@ -63,6 +63,13 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   request at 400k chunks and 100–190 ms at 3.3M. A counter asked by key is
   now an in-memory read (0.05 ms at 200k chunks, against 7 ms before), and
   the server asks only for the counters it needs (#172).
+- The window kernels (`timeless_window`, `timeless_window_batches`) counted
+  and folded Prometheus stale markers as samples, so `count_over_time`,
+  `sum_over_time` and the other window functions on an exact metric name
+  disagreed with the same query through a regex selector: 3 against 2, NaN
+  against 3. The kernels now skip the exact stale-marker payload; ordinary
+  NaNs are unchanged. A range selector no longer returns the marker as a
+  `NaN` sample (#173).
 
 ## [0.11.1] — 2026-12-05
 
