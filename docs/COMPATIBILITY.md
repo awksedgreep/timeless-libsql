@@ -15,8 +15,8 @@ constants that enforce the handshake.
 
 | Contract key | Current value | Meaning |
 |---|---:|---|
-| `extension_workspace` | `0.11.9` | Current extension/core/dbhealth source line. |
-| `server_workspace` | `0.11.9` | Current metrics/logs/traces server source line. |
+| `extension_workspace` | `0.11.10` | Current extension/core/dbhealth source line. |
+| `server_workspace` | `0.11.10` | Current metrics/logs/traces server source line. |
 | `extension_data_abi` | `1` | Stored/public telemetry data compatibility generation. |
 | `sql_surface_version` | `1` | Advertised public SQL inventory generation. |
 | `extension_minimum_server` | `0.11.0` | Oldest server accepted by the current extension document. |
@@ -148,6 +148,8 @@ the [upgrade guide](UPGRADE.md).
 | Extension | Rust server | Verdict | Reason |
 |---|---|---|---|
 | current `0.11.x` | matching current `0.11.x` | supported when the full capability preflight passes | Both sides require data ABI 1 and the same release floor. |
+| `0.11.10` | `0.11.9` or older server | supported after `timeless_upgrade` | A logs or traces table from an older extension refuses to open until its block-size table exists. A 0.11.10 server adds it at startup, but an older server does not: run `SELECT timeless_upgrade('logs')` and `SELECT timeless_upgrade('traces')` on the database first (see the [upgrade guide](UPGRADE.md#block-size-table-in-01110)). |
+| `0.11.9` or older | `0.11.10` server | supported | The 0.11.10 extension fixes are absent. Optimize merges are bounded by entry count only. A collated text equality or a REAL/TEXT timestamp value can return wrong rows. An `OR` across projections can repeat rows. Unlimited ordered scans hold every row. A second `attribute_filter` is silently ignored. Schema names are case-sensitive and modules are guessed from shadow tables. `timeless_trace_buckets` has a grid cap rather than `max_work_entries`. Fixed-width columns inflate to the generic cap. The server's startup `timeless_upgrade` finds nothing to add. |
 | `0.11.8` or older | `0.11.9` server | supported | The 0.11.9 extension fixes are absent: a traces engine can plan writes against a span block index another engine on the same file has changed, a zero attribute filter misses `-0.0` through the bloom, empty-service spans vanish from search after flush and `timeless_trace_buckets` cannot select them, an over-65,535-byte span name or service is accepted, the span buffer flushes only by count, and a clean close discards committed, unflushed logs and traces rows. The server uses none of these: it refuses oversized names itself, and against an older extension only the span buffer's byte bound is missing. |
 | `0.11.7` or older | `0.11.8` server | supported | The 0.11.8 extension fixes are absent: typed SQL values on logs filters and inserts are rejected, `level = 'warn'` returns nothing, read-gate conflicts are SQLITE_ERROR rather than SQLITE_BUSY, the query TVFs match table names case-sensitively and can return a stale query report, REAL and `ts =` bounds scan every block, LIKE pruning assumes the built-in LIKE, `message_contains IN (...)` repeats rows, an `OR` across columns of a traces or metrics table drops and repeats rows, and logs and traces lack `prune-after:`. The server uses none of these. |
 | `0.11.6` or older | `0.11.7` server | supported | The 0.11.7 logs extension fixes are absent: index-key and `level` equalities under a non-BINARY collation miss rows, an `OR` across columns drops and repeats rows, a `tg` index key is accepted, long zero-padded numbers are missed in optimized blocks, an unbounded `ORDER BY` holds every row in memory, `timeless_log_buckets` holds its read permit and lacks `max_work_entries`, and a same-connection write mid-scan fails the scan. The server does not use `timeless_log_buckets.max_work_entries`. |
