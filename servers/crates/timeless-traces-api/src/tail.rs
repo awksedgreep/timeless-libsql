@@ -18,7 +18,7 @@
 //! per publish call.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::Deserialize;
@@ -201,6 +201,8 @@ pub(crate) struct TailHub {
     next_id: AtomicU64,
     sent: AtomicU64,
     dropped: AtomicU64,
+    /// Set at shutdown: every stream has ended and none may start.
+    closed: AtomicBool,
 }
 
 struct Subscriber {
@@ -229,14 +231,29 @@ impl TailHub {
             next_id: AtomicU64::new(1),
             sent: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
+            closed: AtomicBool::new(false),
         })
+    }
+
+    /// End every tail stream and refuse new ones, so graceful shutdown is
+    /// not held to its deadline by an endless stream (which then skipped
+    /// the final flush; logs #224).
+    pub(crate) fn close(&self) {
+        let mut subscribers = self.subscribers.lock().expect("tail hub lock");
+        self.closed.store(true, Ordering::Relaxed);
+        subscribers.clear();
+        self.active.store(0, Ordering::Relaxed);
     }
 
     pub(crate) fn subscribe(self: &Arc<Self>, filter: Option<SpanFilter>) -> TailSubscription {
         let (sender, receiver) = mpsc::channel(SUBSCRIBER_BUFFER);
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let mut subscribers = self.subscribers.lock().expect("tail hub lock");
-        subscribers.push(Subscriber { id, filter, sender });
+        if self.closed.load(Ordering::Relaxed) {
+            drop(sender);
+        } else {
+            subscribers.push(Subscriber { id, filter, sender });
+        }
         self.active.store(subscribers.len(), Ordering::Relaxed);
         drop(subscribers);
         TailSubscription {
@@ -252,13 +269,14 @@ impl TailHub {
         self.active.store(subscribers.len(), Ordering::Relaxed);
     }
 
-    /// A clone of a live subscriber's sender, for per-connection heartbeats.
-    pub(crate) fn heartbeat_sender(&self, id: u64) -> Option<mpsc::Sender<String>> {
+    /// A weak handle on a live subscriber's sender, for per-connection
+    /// heartbeats: it must not keep the stream open after close().
+    pub(crate) fn heartbeat_sender(&self, id: u64) -> Option<mpsc::WeakSender<String>> {
         let subscribers = self.subscribers.lock().expect("tail hub lock");
         subscribers
             .iter()
             .find(|subscriber| subscriber.id == id)
-            .map(|subscriber| subscriber.sender.clone())
+            .map(|subscriber| subscriber.sender.downgrade())
     }
 
     pub(crate) fn subscription_id(subscription: &TailSubscription) -> u64 {
@@ -524,5 +542,21 @@ mod tests {
 
         assert!(!filter.is_empty());
         assert!(filter.matches(&row()));
+    }
+
+    /// Closing the hub ends every stream, even one with a heartbeat, and a
+    /// stream opened afterwards ends at once.
+    #[tokio::test]
+    async fn close_ends_every_stream() {
+        let hub = TailHub::new();
+        let mut open = hub.subscribe(None);
+        let heartbeat = hub
+            .heartbeat_sender(TailHub::subscription_id(&open))
+            .expect("live subscriber");
+        hub.close();
+        assert!(heartbeat.upgrade().is_none());
+        assert_eq!(open.receiver.recv().await, None);
+        let mut late = hub.subscribe(None);
+        assert_eq!(late.receiver.recv().await, None);
     }
 }

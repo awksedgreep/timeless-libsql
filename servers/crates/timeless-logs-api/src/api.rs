@@ -530,10 +530,10 @@ async fn tail(storage: Storage, limits: LogsQueryLimits, form: QueryForm) -> Res
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(15)).await;
-                if heartbeat.is_closed() {
+                let Some(sender) = heartbeat.upgrade() else {
                     break;
-                }
-                let _ = heartbeat.try_send("\n".to_owned());
+                };
+                let _ = sender.try_send("\n".to_owned());
             }
         });
     }

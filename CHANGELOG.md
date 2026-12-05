@@ -28,6 +28,11 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   `week_range` (#220).
 - `-field:(a OR b)` searched a field literally named `-field` and dropped
   the negation; it now negates the group (#221).
+- An open live-tail connection (logs or traces) never ended, so graceful
+  shutdown waited out its 30-second deadline and then abandoned the drain:
+  no final flush, no WAL checkpoint, exit code 1, and rows buffered under a
+  long flush interval were lost. The shutdown signal now ends every tail
+  stream first (#224).
 
 ## [0.11.5] — 2026-12-05
 
