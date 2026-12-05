@@ -372,7 +372,8 @@ branches of an `OR` across columns); it is not a durable row identity.
 Creation arguments:
 
 - `index_keys=a,b,...`: metadata keys to index and expose as hidden columns;
-  the empty string means none.
+  the empty string means none. `tg` (the trigram index's namespace) and keys
+  containing `:` are refused here and by `reindex:`.
 - `retention=<n>[s|m|h|d]`: data-time retention in the persisted timestamp
   unit. The window is measured back from the newest stored timestamp, but
   never from more than a day past the wall clock, so a stray far-future row

@@ -433,6 +433,7 @@ impl LogsTab {
                 }
             }
             let keys = parse_index_keys_value(&table, keys_value.as_deref().unwrap_or(""))
+                .and_then(reject_reserved_index_keys)
                 .map_err(module_err)?;
             store
                 .save_meta("index_keys", keys.join(",").as_bytes())
@@ -787,6 +788,7 @@ impl LogsTab {
             // xConnect; callers that need columns for the new keys
             // reconnect after this returns.
             let parsed = parse_index_keys_value(&self.table_name, keys.trim())
+                .and_then(reject_reserved_index_keys)
                 .map_err(|e| module_err(format!("reindex: {e}")))?;
 
             let host = unsafe { Connection::from_handle(self.db) }?;
@@ -875,6 +877,22 @@ impl LogsTab {
             )));
         }
         Ok(0)
+    }
+}
+
+/// Refuse index keys whose postings would share another namespace: the
+/// trigram index owns every `tg:` term, so a key `tg` had its postings
+/// purged or read as trigram markers, and a key containing `:` can spell
+/// another key's posting (`a:b` = `c` and `a` = `b:c`). Checked when keys
+/// are chosen (create, reindex), not when a stored list is reloaded, so an
+/// existing table still opens (#233).
+fn reject_reserved_index_keys(keys: Vec<String>) -> std::result::Result<Vec<String>, String> {
+    match keys.iter().find(|key| *key == "tg" || key.contains(':')) {
+        Some(key) => Err(format!(
+            "index key {key:?} is reserved: `tg` is the trigram index's namespace, \
+             and a key may not contain ':'"
+        )),
+        None => Ok(keys),
     }
 }
 
@@ -2205,5 +2223,31 @@ mod schema_tests {
             .unwrap(),
             5
         );
+    }
+
+    /// `tg` and keys containing `:` are refused at create and reindex
+    /// (#233).
+    #[test]
+    fn reserved_index_keys_are_refused() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::register_telemetry(&db).unwrap();
+        for keys in ["tg", "service,tg", "a:b"] {
+            let error = db
+                .execute_batch(&format!(
+                    "CREATE VIRTUAL TABLE bad USING timeless_logs(index_keys='{keys}')"
+                ))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("reserved"), "{keys}: {error}");
+        }
+        db.execute_batch("CREATE VIRTUAL TABLE logs USING timeless_logs(index_keys='service')")
+            .unwrap();
+        let error = db
+            .execute_batch("INSERT INTO logs(logs) VALUES ('reindex:service,tg')")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("reserved"), "{error}");
+        db.execute_batch("INSERT INTO logs(logs) VALUES ('reindex:service,tgx')")
+            .unwrap();
     }
 }

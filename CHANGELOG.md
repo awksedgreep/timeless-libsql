@@ -64,6 +64,11 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   'error'`) dropped and duplicated rows, because SQLite merges its branches
   by rowid and the rowid was the scan position; it is now a hash of the
   fields the statement reads, stable within the statement (#230).
+- A logs index key named `tg` shared the trigram index's `tg:` postings, so
+  an optimize purged them (`tg = 'web'` found nothing) or a value was read
+  as a trigram marker. `tg` and keys containing `:` are now refused by
+  `CREATE VIRTUAL TABLE` and `reindex:`; an existing table keeps opening,
+  and should `reindex:` away from such a key (#233).
 
 ## [0.11.6] — 2026-12-05
 
