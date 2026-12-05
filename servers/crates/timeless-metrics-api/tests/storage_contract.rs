@@ -17942,3 +17942,179 @@ async fn a_new_database_is_created_with_incremental_auto_vacuum() {
         .unwrap();
     assert_eq!(mode, 2, "2 is INCREMENTAL");
 }
+
+/// Functions, unary minus and label rewrites that leave two series with
+/// one labelset report the error Prometheus does, instead of returning both
+/// (#192). Each path here returned two identical-label series.
+#[tokio::test]
+#[ignore = "requires a built timeless_ext shared library"]
+async fn duplicate_labelsets_after_dropping_names_or_rewriting_labels_error() {
+    let extension = extension_path();
+    assert!(extension.is_file(), "missing {}", extension.display());
+    let directory = TempDir::new().unwrap();
+    let base = 1_700_950_000_i64;
+    let storage = Storage::start(
+        directory.path().join("dup_labelsets.db"),
+        extension,
+        1,
+        16,
+        DEFAULT_RAW_RETENTION,
+    )
+    .unwrap();
+    let app = router(storage.clone());
+    let mut fixture = String::new();
+    for (index, offset) in [0_i64, 30, 60, 90, 120].iter().enumerate() {
+        let ms = (base + offset) * 1_000;
+        fixture.push_str(&format!(
+            "dupa_total{{job=\"x\",instance=\"a\"}} {index} {ms}\n\
+             dupb_total{{job=\"x\",instance=\"a\"}} {index} {ms}\n\
+             dupup{{job=\"x\",instance=\"a\"}} 1 {ms}\n\
+             dupup{{job=\"x\",instance=\"b\"}} 1 {ms}\n"
+        ));
+    }
+    assert_no_content(post_body(&app, "/api/v1/import/prometheus", fixture.as_bytes()).await);
+    assert_eq!(post_json(&app, "/api/v1/flush").await.0, StatusCode::OK);
+
+    for query in [
+        "rate({__name__=~\"dup[ab]_total\"}[1m])",
+        "abs({__name__=~\"dup[ab]_total\"})",
+        "-{__name__=~\"dup[ab]_total\"}",
+        "timestamp({__name__=~\"dup[ab]_total\"})",
+        "max_over_time({__name__=~\"dup[ab]_total\"}[1m:30s])",
+        "label_replace(dupup, \"instance\", \"x\", \"\", \"\")",
+        "label_join(dupup, \"instance\", \",\", \"job\")",
+    ] {
+        for (status, body) in [
+            prom_query(&app, query, base + 120).await,
+            prom_query_range(&app, query, base + 60, base + 120, 30).await,
+        ] {
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{query}: {body}");
+            assert!(
+                body["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("vector cannot contain metrics with the same labelset"),
+                "{query}: {body}"
+            );
+        }
+    }
+    // Keeping the name keeps them apart.
+    let (status, body) = prom_query(&app, "{__name__=~\"dup[ab]_total\"}", base + 120).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["result"].as_array().unwrap().len(), 2);
+    storage.shutdown().await.unwrap();
+}
+
+/// `max_storage_points` bounds the request, not each metric a regex or
+/// nameless selector matches (#193).
+#[tokio::test]
+#[ignore = "requires a built timeless_ext shared library"]
+async fn storage_points_are_one_allowance_across_matched_metrics() {
+    let extension = extension_path();
+    let directory = TempDir::new().unwrap();
+    let base = 1_700_960_000_i64;
+    let storage = Storage::start(
+        directory.path().join("storage_allowance.db"),
+        extension,
+        1,
+        16,
+        DEFAULT_RAW_RETENTION,
+    )
+    .unwrap();
+    let app = router(storage.clone());
+    let mut fixture = String::new();
+    for metric in ["alloc_a", "alloc_b", "alloc_c"] {
+        for offset in 0..4_i64 {
+            fixture.push_str(&format!("{metric} 1 {}\n", (base + offset * 10) * 1_000));
+        }
+    }
+    assert_no_content(post_body(&app, "/api/v1/import/prometheus", fixture.as_bytes()).await);
+    assert_eq!(post_json(&app, "/api/v1/flush").await.0, StatusCode::OK);
+    // Each metric alone fits in 5 points; the three together do not.
+    let limited = router_with_limits(
+        storage.clone(),
+        PromQueryLimits {
+            max_storage_points: 5,
+            ..PromQueryLimits::default()
+        },
+    );
+    let one = prom_query_range(&limited, "alloc_a", base, base + 30, 10).await;
+    assert_eq!(one.0, StatusCode::OK, "{}", one.1);
+    for query in [
+        "{__name__=~\"alloc_.\"}",
+        "count_over_time({__name__=~\"alloc_.\"}[1m])",
+    ] {
+        let (status, body) = prom_query_range(&limited, query, base, base + 30, 10).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{query}: {body}");
+    }
+    drop(limited);
+    drop(app);
+    storage.shutdown().await.unwrap();
+}
+
+/// The label routes take `start`, `end` and `limit`, and the query routes
+/// take `timeout` and `nocache`, as Prometheus clients send them (#194).
+#[tokio::test]
+#[ignore = "requires a built timeless_ext shared library"]
+async fn label_and_query_routes_take_client_parameters() {
+    let extension = extension_path();
+    let directory = TempDir::new().unwrap();
+    let base = 1_700_970_000_i64;
+    let storage = Storage::start(
+        directory.path().join("client_params.db"),
+        extension,
+        1,
+        16,
+        DEFAULT_RAW_RETENTION,
+    )
+    .unwrap();
+    let app = router(storage.clone());
+    let fixture = format!(
+        "early{{zone=\"a\"}} 1 {}\nlate{{rack=\"b\"}} 1 {}\nlate{{rack=\"c\"}} 1 {}\n",
+        base * 1_000,
+        (base + 1_000) * 1_000,
+        (base + 1_000) * 1_000,
+    );
+    assert_no_content(post_body(&app, "/api/v1/import/prometheus", fixture.as_bytes()).await);
+    assert_eq!(post_json(&app, "/api/v1/flush").await.0, StatusCode::OK);
+    for prefix in ["/api/v1", "/prometheus/api/v1"] {
+        let window = format!("start={}&end={}", base + 500, base + 2_000);
+        let (status, body) = get_json(&app, &format!("{prefix}/labels?{window}")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["data"], serde_json::json!(["__name__", "rack"]));
+        let (status, body) =
+            get_json(&app, &format!("{prefix}/label/__name__/values?{window}")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["data"], serde_json::json!(["late"]));
+        let (status, body) = get_json(&app, &format!("{prefix}/label/rack/values?limit=1")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["data"], serde_json::json!(["b"]));
+        let (status, body) = get_json(&app, &format!("{prefix}/labels?limit=0")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["data"],
+            serde_json::json!(["__name__", "rack", "zone"])
+        );
+    }
+    let (status, body) = get_json(
+        &app,
+        &format!(
+            "/prometheus/api/v1/query?query=late&time={}&timeout=5s&nocache=1&limit=0",
+            base + 1_000
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["result"].as_array().unwrap().len(), 2);
+    let (status, body) = get_json(
+        &app,
+        &format!(
+            "/prometheus/api/v1/query?query=late&time={}&limit=1",
+            base + 1_000
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    drop(app);
+    storage.shutdown().await.unwrap();
+}

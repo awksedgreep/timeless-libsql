@@ -99,6 +99,19 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   also latched and returned by whichever flush, barrier or backup came
   next, failing an unrelated caller. Only an error no caller received is
   latched now (#191).
+- PromQL functions, unary minus, `label_replace`, `label_join`, subqueries
+  and `timestamp()` could return two series with one labelset (two metrics
+  with the same labels, once `__name__` is dropped). They now merge, or are
+  the "vector cannot contain metrics with the same labelset" error
+  Prometheus reports when the two share a timestamp (#192).
+- `max_storage_points` was applied to each metric a regex or nameless
+  selector matched, so `{__name__=~".+"}` could read the full allowance
+  once per metric. It now bounds the whole request (#193).
+- The label routes refused `start`, `end` and `limit`, and the query
+  routes refused `timeout` and `nocache`, so Grafana's label lookups
+  failed with 400. Label names and values now honour `start`/`end` (only
+  series with samples in the window) and `limit`; the query routes accept
+  `timeout`, `nocache` and `limit=0` and refuse a positive `limit` (#194).
 
 ## [0.11.2] — 2026-12-05
 

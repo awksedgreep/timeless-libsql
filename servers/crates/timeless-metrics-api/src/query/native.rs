@@ -61,11 +61,15 @@ pub(crate) enum NativeRequest {
     },
     Labels {
         selectors: Vec<Selector>,
+        window: Option<(i64, i64)>,
+        limit: Option<usize>,
     },
     LabelValues {
         name: String,
         metric: Option<String>,
         selectors: Vec<Selector>,
+        window: Option<(i64, i64)>,
+        limit: Option<usize>,
     },
     Series {
         metric: Option<String>,
@@ -904,6 +908,14 @@ impl Context<'_> {
     }
 }
 
+/// The first `limit` of `values`, in order.
+fn limited(values: BTreeSet<String>, limit: Option<usize>) -> BTreeSet<String> {
+    match limit {
+        Some(limit) if values.len() > limit => values.into_iter().take(limit).collect(),
+        _ => values,
+    }
+}
+
 pub(super) fn execute(
     conn: &Connection,
     features: QueryFeatures,
@@ -958,9 +970,11 @@ pub(super) fn execute(
             aggregate,
             source,
         ),
-        NativeRequest::Labels { selectors }
-            if selectors.is_empty() && context.features.label_index =>
-        {
+        NativeRequest::Labels {
+            selectors,
+            window: None,
+            limit,
+        } if selectors.is_empty() && context.features.label_index => {
             let names = context.label_index_rows(
                 &format!(
                     "SELECT name FROM timeless_label_names('{}')",
@@ -968,9 +982,32 @@ pub(super) fn execute(
                 ),
                 rusqlite::params![],
             )?;
-            context.strings(names, 0)
+            context.strings(limited(names, limit), 0)
         }
-        NativeRequest::Labels { selectors } => {
+        NativeRequest::Labels {
+            selectors,
+            window: Some((start, stop)),
+            limit,
+        } => {
+            let catalog = context.selected(None, &selectors, None)?;
+            let catalog = context.series_in_window(catalog, start, stop)?;
+            let mut names = BTreeSet::new();
+            if !catalog.is_empty() {
+                names.insert("__name__".to_string());
+            }
+            for meta in &catalog {
+                for name in meta.labels.keys() {
+                    names.insert(name.clone());
+                    context.result_points(names.len() as u128)?;
+                }
+            }
+            context.strings(limited(names, limit), catalog.len())
+        }
+        NativeRequest::Labels {
+            selectors,
+            window: None,
+            limit,
+        } => {
             let mut names = BTreeSet::from(["__name__".to_string()]);
             let count = context.for_each_selected(None, &selectors, |meta| {
                 for name in meta.labels.keys() {
@@ -979,12 +1016,14 @@ pub(super) fn execute(
                 }
                 Ok(())
             })?;
-            context.strings(names, count)
+            context.strings(limited(names, limit), count)
         }
         NativeRequest::LabelValues {
             name,
             metric,
             selectors,
+            window: None,
+            limit,
         } if selectors.is_empty() && context.features.label_index => {
             let values = context.label_index_rows(
                 &format!(
@@ -993,12 +1032,36 @@ pub(super) fn execute(
                 ),
                 rusqlite::params![metric, name],
             )?;
-            context.strings(values, 0)
+            context.strings(limited(values, limit), 0)
         }
         NativeRequest::LabelValues {
             name,
             metric,
             selectors,
+            window: Some((start, stop)),
+            limit,
+        } => {
+            let catalog = context.selected(metric.as_deref(), &selectors, None)?;
+            let catalog = context.series_in_window(catalog, start, stop)?;
+            let mut values = BTreeSet::new();
+            for meta in &catalog {
+                if let Some(value) = if name == "__name__" {
+                    Some(&meta.metric)
+                } else {
+                    meta.labels.get(&name)
+                } {
+                    values.insert(value.clone());
+                    context.result_points(values.len() as u128)?;
+                }
+            }
+            context.strings(limited(values, limit), catalog.len())
+        }
+        NativeRequest::LabelValues {
+            name,
+            metric,
+            selectors,
+            window: None,
+            limit,
         } => {
             let mut values = BTreeSet::new();
             let count = context.for_each_selected(metric.as_deref(), &selectors, |meta| {
@@ -1012,7 +1075,10 @@ pub(super) fn execute(
                 }
                 Ok(())
             })?;
-            context.strings(values, if selectors.is_empty() { 0 } else { count })
+            context.strings(
+                limited(values, limit),
+                if selectors.is_empty() { 0 } else { count },
+            )
         }
         NativeRequest::Series {
             metric,

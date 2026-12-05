@@ -3113,6 +3113,7 @@ pub(super) fn execute_dynamic_rollup(
     let mut points = 0_u64;
     let mut frame_bytes = 0_usize;
     let mut remaining_work = limits.max_work_points;
+    let mut storage_used = 0_usize;
     for (metric, catalog) in catalogs {
         check_cancelled(cancelled)?;
         if remaining_work == 0 {
@@ -3128,8 +3129,11 @@ pub(super) fn execute_dynamic_rollup(
             &plan.selector.filter,
             storage_seconds_floor(read_start.saturating_sub(history)),
             storage_seconds_floor(read_stop),
-            Some(limits.max_storage_points),
+            // One storage allowance for the request, not one per
+            // matched metric (#193).
+            Some(storage_allowance(storage_used, limits)?),
         )?;
+        storage_used = storage_used.saturating_add(raw.series.iter().map(RawSeries::len).sum());
         let work_points = raw.series.iter().map(RawSeries::len).sum();
         consume_prometheus_work(&mut remaining_work, work_points, limits)?;
         frame_bytes = frame_bytes.saturating_add(raw.frame_bytes);

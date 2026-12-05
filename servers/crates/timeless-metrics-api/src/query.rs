@@ -97,11 +97,24 @@ impl Params {
         }
     }
 
+    /// The query routes also take, and do not act on, the parameters
+    /// Prometheus and VictoriaMetrics clients send: `timeout` (the server's
+    /// own deadline applies), `nocache` (nothing is cached), and `limit`
+    /// when it is 0 (no limit). A positive `limit` is refused, since
+    /// returning more series than asked would mislead (#194).
     fn ensure_prometheus_only(&self, allowed: &[&str]) -> Result<(), String> {
+        if let Some(limit) = self.get("limit") {
+            if limit.trim() != "0" {
+                return Err(format!(
+                    "invalid parameter \"limit\": a series limit is not supported on query routes (got {limit:?}; pass 0 or omit it)"
+                ));
+            }
+        }
         let unknown = self
             .pairs
             .iter()
             .map(|(key, _)| key.as_str())
+            .filter(|key| !matches!(*key, "timeout" | "nocache" | "limit"))
             .find(|key| !allowed.contains(key));
         match unknown {
             Some(key) => Err(format!(
@@ -3332,20 +3345,69 @@ fn promql_expression_name(expression: &promql::Expr) -> &'static str {
     }
 }
 
+// The label routes take `start`/`end` (only series with samples in the
+// window count, as on the series route) and `limit` (at most that many
+// names or values, in order; 0 means none), which Grafana and other
+// Prometheus clients send; refusing them failed those clients (#194).
 pub(crate) fn labels_request(params: &Params) -> Result<ReadRequest, String> {
-    params.ensure_only(&["match[]", "match"])?;
+    params.ensure_only(&["match[]", "match", "start", "end", "limit"])?;
     Ok(ReadRequest::native(NativeRequest::Labels {
         selectors: parse_selectors(params)?,
+        window: series_window(params)?,
+        limit: result_limit(params)?,
     }))
 }
 
 pub(crate) fn label_values_request(params: &Params, name: String) -> Result<ReadRequest, String> {
-    params.ensure_only(&["metric", "match[]", "match"])?;
+    params.ensure_only(&["metric", "match[]", "match", "start", "end", "limit"])?;
     Ok(ReadRequest::native(NativeRequest::LabelValues {
         name,
         metric: params.get("metric").map(ToOwned::to_owned),
         selectors: parse_selectors(params)?,
+        window: series_window(params)?,
+        limit: result_limit(params)?,
     }))
+}
+
+/// A label route's `limit`: `None` when absent or 0.
+fn result_limit(params: &Params) -> Result<Option<usize>, String> {
+    match params.get("limit") {
+        None => Ok(None),
+        Some(value) => match value.parse::<usize>() {
+            Ok(0) => Ok(None),
+            Ok(limit) => Ok(Some(limit)),
+            Err(_) => Err(format!(
+                "limit: expected a non-negative integer, got {value:?}"
+            )),
+        },
+    }
+}
+
+/// The `start`/`end` window of the series and label routes, as inclusive
+/// whole storage seconds, or `None` when neither is given.
+fn series_window(params: &Params) -> Result<Option<(i64, i64)>, String> {
+    if params.get("start").is_none() && params.get("end").is_none() {
+        return Ok(None);
+    }
+    let start = parse_prom_time(params.get("start"), i64::MIN)?;
+    let stop = parse_prom_time(params.get("end"), i64::MAX)?;
+    if start > stop {
+        return Err("end must not be before start".into());
+    }
+    // Storage timestamps are whole seconds; keep only samples inside the
+    // inclusive millisecond window, including negative/fractional bounds.
+    Ok(Some((
+        if params.get("start").is_none() {
+            i64::MIN
+        } else {
+            start.div_euclid(1000) + i64::from(start.rem_euclid(1000) != 0)
+        },
+        if params.get("end").is_none() {
+            i64::MAX
+        } else {
+            stop.div_euclid(1000)
+        },
+    )))
 }
 
 pub(crate) fn series_request(
@@ -3360,29 +3422,7 @@ pub(crate) fn series_request(
         "end",
         "after_series_id",
     ])?;
-    let window = if params.get("start").is_some() || params.get("end").is_some() {
-        let start = parse_prom_time(params.get("start"), i64::MIN)?;
-        let stop = parse_prom_time(params.get("end"), i64::MAX)?;
-        if start > stop {
-            return Err("end must not be before start".into());
-        }
-        // Storage timestamps are whole seconds; keep only samples inside the
-        // inclusive millisecond window, including negative/fractional bounds.
-        Some((
-            if params.get("start").is_none() {
-                i64::MIN
-            } else {
-                start.div_euclid(1000) + i64::from(start.rem_euclid(1000) != 0)
-            },
-            if params.get("end").is_none() {
-                i64::MAX
-            } else {
-                stop.div_euclid(1000)
-            },
-        ))
-    } else {
-        None
-    };
+    let window = series_window(params)?;
     let selectors = parse_selectors(params)?;
     let metric = params.get("metric").map(ToOwned::to_owned);
     if prometheus_alias && selectors.is_empty() {
@@ -7820,6 +7860,86 @@ fn vector_result_labels(
     labels
 }
 
+/// The duplicate-labelset check for streamed outputs, which write each
+/// series as they go and cannot merge two that come out with one labelset
+/// (after `__name__` is dropped, say). Two such series sharing a timestamp
+/// are the error Prometheus reports; series that never share one stay
+/// apart. Tracks nothing when the output cannot repeat a labelset (#192).
+struct LabelsetGuard {
+    enabled: bool,
+    seen: HashMap<Vec<u8>, Vec<i64>>,
+    key: Vec<u8>,
+    current: Vec<i64>,
+}
+
+impl LabelsetGuard {
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            seen: HashMap::new(),
+            key: Vec::new(),
+            current: Vec::new(),
+        }
+    }
+
+    /// Start a series: `prefix` is what its item prefix wrote.
+    fn begin(&mut self, prefix: &[u8]) {
+        if self.enabled {
+            self.key.clear();
+            self.key.extend_from_slice(prefix);
+            self.current.clear();
+        }
+    }
+
+    fn point(&mut self, timestamp: i64) {
+        if self.enabled {
+            self.current.push(timestamp);
+        }
+    }
+
+    /// End a series that emitted its points (in ascending time).
+    fn finish(&mut self, cancelled: &AtomicBool) -> Result<(), String> {
+        if !self.enabled || self.current.is_empty() {
+            return Ok(());
+        }
+        let current = std::mem::take(&mut self.current);
+        match self.seen.get_mut(&self.key) {
+            None => {
+                self.seen.insert(std::mem::take(&mut self.key), current);
+            }
+            Some(existing) => {
+                let mut merged = Vec::with_capacity(existing.len() + current.len());
+                let (mut i, mut j) = (0, 0);
+                while i < existing.len() || j < current.len() {
+                    check_cancelled(cancelled)?;
+                    match (existing.get(i), current.get(j)) {
+                        (Some(a), Some(b)) if a == b => {
+                            return Err(
+                                "vector cannot contain metrics with the same labelset".into()
+                            );
+                        }
+                        (Some(a), Some(b)) if a < b => {
+                            merged.push(*a);
+                            i += 1;
+                        }
+                        (_, Some(b)) => {
+                            merged.push(*b);
+                            j += 1;
+                        }
+                        (Some(a), None) => {
+                            merged.push(*a);
+                            i += 1;
+                        }
+                        (None, None) => break,
+                    }
+                }
+                *existing = merged;
+            }
+        }
+        Ok(())
+    }
+}
+
 fn normalize_prometheus_vector(
     series: Vec<IntermediateSeries>,
     cancelled: &AtomicBool,
@@ -7869,6 +7989,18 @@ fn merge_prometheus_points(
     }
     *existing = merged;
     Ok(())
+}
+
+/// What is left of a request's storage-point allowance once `used` points
+/// have been read for earlier metrics.
+fn storage_allowance(used: usize, limits: PromQueryLimits) -> Result<usize, String> {
+    match limits.max_storage_points.saturating_sub(used) {
+        0 => Err(format!(
+            "query exceeded the maximum storage-point limit of {} points",
+            limits.max_storage_points
+        )),
+        remaining => Ok(remaining),
+    }
 }
 
 fn enforce_intermediate_work(points: u64, limits: PromQueryLimits) -> Result<(), String> {
@@ -8011,6 +8143,10 @@ fn encode_prometheus_intermediate(
             (1, points.len() as u64)
         }
         IntermediateValue::Vector(series) => {
+            // Functions, unary minus and label rewrites can leave two
+            // series with one labelset; they merge, or are the error
+            // Prometheus reports when they share a timestamp (#192).
+            let series = normalize_prometheus_vector(series, cancelled)?;
             write_prometheus_prefix(&mut body, instant);
             let mut emitted = 0_u64;
             let mut points = 0_u64;
@@ -8176,6 +8312,7 @@ fn execute_prometheus_range_subquery(
     write_prometheus_prefix(&mut body, instant);
     enforce_prometheus_output(&body, 0, limits)?;
     let mut emitted = 0_usize;
+    let mut labelsets = LabelsetGuard::new(true);
     let mut result_points = 0_u64;
 
     for mut series in intermediate {
@@ -8201,7 +8338,9 @@ fn execute_prometheus_range_subquery(
         };
         let item_start = body.len();
         comma(&mut body, emitted);
+        let prefix_start = body.len();
         write_prometheus_item_prefix(&mut body, None, &series.labels, instant, limits)?;
+        labelsets.begin(&body[prefix_start..]);
         let mut lo = 0_usize;
         let mut hi = 0_usize;
         let mut item_points = 0_u64;
@@ -8247,6 +8386,7 @@ fn execute_prometheus_range_subquery(
                     comma(&mut body, item_points as usize);
                 }
                 write_prometheus_sample(&mut body, outer, value)?;
+                labelsets.point(outer);
                 item_points += 1;
                 enforce_prometheus_output(
                     &body,
@@ -8275,6 +8415,7 @@ fn execute_prometheus_range_subquery(
                     annotations.possible_non_counter(metric, annotation_position);
                 }
             }
+            labelsets.finish(cancelled)?;
             write_prometheus_item_suffix(&mut body, instant);
             emitted += 1;
             result_points = result_points.saturating_add(item_points);
@@ -8804,6 +8945,7 @@ fn execute_prometheus_range_selector(
     let mut points = 0_u64;
     let mut frame_bytes = 0_usize;
     let mut remaining_work = limits.max_work_points;
+    let mut storage_used = 0_usize;
     for (metric, catalog) in catalogs {
         check_cancelled(cancelled)?;
         if remaining_work == 0 {
@@ -8819,8 +8961,11 @@ fn execute_prometheus_range_selector(
             &selector.filter,
             storage_seconds_floor(lower),
             storage_seconds_floor(selection_time),
-            Some(limits.max_storage_points),
+            // One storage allowance for the request, not one per
+            // matched metric (#193).
+            Some(storage_allowance(storage_used, limits)?),
         )?;
+        storage_used = storage_used.saturating_add(raw.series.iter().map(RawSeries::len).sum());
         let work_points = raw.series.iter().map(RawSeries::len).sum();
         consume_prometheus_work(&mut remaining_work, work_points, limits)?;
         frame_bytes = frame_bytes.saturating_add(raw.frame_bytes);
@@ -8942,9 +9087,11 @@ fn execute_prometheus_selector_value(
     write_prometheus_prefix(&mut body, instant);
     enforce_prometheus_output(&body, 0, limits)?;
     let mut emitted = 0_usize;
+    let mut labelsets = LabelsetGuard::new(source_timestamp && !keep_metric_name);
     let mut points = 0_u64;
     let mut frame_bytes = 0_usize;
     let mut remaining_work = limits.max_work_points;
+    let mut storage_used = 0_usize;
     for (metric, catalog) in catalogs {
         check_cancelled(cancelled)?;
         if remaining_work == 0 {
@@ -8960,8 +9107,11 @@ fn execute_prometheus_selector_value(
             &selector.filter,
             storage_seconds_floor(read_start.saturating_sub(lookback)),
             storage_seconds_floor(read_stop),
-            Some(limits.max_storage_points),
+            // One storage allowance for the request, not one per
+            // matched metric (#193).
+            Some(storage_allowance(storage_used, limits)?),
         )?;
+        storage_used = storage_used.saturating_add(raw.series.iter().map(RawSeries::len).sum());
         // An instant selector keeps the last sample of each series within the
         // lookback: one point a series. The storage bound above still covers
         // what is decoded to find it, and `max_work_points` no longer
@@ -8985,6 +9135,7 @@ fn execute_prometheus_selector_value(
             };
             let item_start = body.len();
             comma(&mut body, emitted);
+            let prefix_start = body.len();
             write_prometheus_item_prefix(
                 &mut body,
                 (!source_timestamp || keep_metric_name).then_some(metric.as_str()),
@@ -8992,6 +9143,7 @@ fn execute_prometheus_selector_value(
                 instant,
                 limits,
             )?;
+            labelsets.begin(&body[prefix_start..]);
             enforce_prometheus_output(&body, points, limits)?;
             let mut lo = 0_usize;
             let mut hi = 0_usize;
@@ -9030,6 +9182,7 @@ fn execute_prometheus_selector_value(
                             value
                         };
                         write_prometheus_sample(&mut body, t, value)?;
+                        labelsets.point(t);
                         item_points += 1;
                         enforce_prometheus_output(
                             &body,
@@ -9049,6 +9202,7 @@ fn execute_prometheus_selector_value(
             if item_points == 0 {
                 body.truncate(item_start);
             } else {
+                labelsets.finish(cancelled)?;
                 write_prometheus_item_suffix(&mut body, instant);
                 emitted += 1;
                 points = points.saturating_add(item_points);
@@ -9214,10 +9368,12 @@ fn execute_prometheus_range_raw(
     write_prometheus_prefix(&mut body, instant);
     enforce_prometheus_output(&body, 0, limits)?;
     let mut emitted = 0_usize;
+    let mut labelsets = LabelsetGuard::new(!(keep_metric_names || op.retains_metric_name()));
     let mut points = 0_u64;
     let mut frame_bytes = 0_usize;
     let mut remaining_work = limits.max_work_points;
     let parameters: BTreeMap<i64, f64> = parameters.unwrap_or_default().iter().copied().collect();
+    let mut storage_used = 0_usize;
     for (metric, catalog) in catalogs {
         check_cancelled(cancelled)?;
         if remaining_work == 0 {
@@ -9233,8 +9389,11 @@ fn execute_prometheus_range_raw(
             &selector.filter,
             storage_seconds_floor(read_start.saturating_sub(window)),
             storage_seconds_floor(read_stop),
-            Some(limits.max_storage_points),
+            // One storage allowance for the request, not one per
+            // matched metric (#193).
+            Some(storage_allowance(storage_used, limits)?),
         )?;
+        storage_used = storage_used.saturating_add(raw.series.iter().map(RawSeries::len).sum());
         let work_points = raw.series.iter().map(RawSeries::len).sum();
         consume_prometheus_work(&mut remaining_work, work_points, limits)?;
         frame_bytes = frame_bytes.saturating_add(raw.frame_bytes);
@@ -9250,6 +9409,7 @@ fn execute_prometheus_range_raw(
             };
             let item_start = body.len();
             comma(&mut body, emitted);
+            let prefix_start = body.len();
             write_prometheus_item_prefix(
                 &mut body,
                 (keep_metric_names || op.retains_metric_name()).then_some(metric.as_str()),
@@ -9257,6 +9417,7 @@ fn execute_prometheus_range_raw(
                 instant,
                 limits,
             )?;
+            labelsets.begin(&body[prefix_start..]);
             enforce_prometheus_output(&body, points, limits)?;
             let mut lo = 0_usize;
             let mut hi = 0_usize;
@@ -9390,6 +9551,7 @@ fn execute_prometheus_range_raw(
                             comma(&mut body, item_points as usize);
                         }
                         write_prometheus_sample(&mut body, t, value)?;
+                        labelsets.point(t);
                         item_points += 1;
                         enforce_prometheus_output(
                             &body,
@@ -9414,6 +9576,7 @@ fn execute_prometheus_range_raw(
                 {
                     annotations.possible_non_counter(&metric, annotation_position);
                 }
+                labelsets.finish(cancelled)?;
                 write_prometheus_item_suffix(&mut body, instant);
                 emitted += 1;
                 points = points.saturating_add(item_points);
@@ -10574,8 +10737,11 @@ mod tests {
         let instant = Params::parse(Some("query=cpu&silently_ignored=true"), b"");
         assert!(prometheus_instant_request(&instant).is_err());
 
-        let labels = Params::parse(Some("start=1700000000"), b"");
+        let labels = Params::parse(Some("step=10"), b"");
         assert!(labels_request(&labels).is_err());
+        // start/end/limit are taken (#194).
+        let labels = Params::parse(Some("start=1700000000&limit=5"), b"");
+        assert!(labels_request(&labels).is_ok());
 
         let range = Params::parse(
             Some("metric=cpu&start=1&end=2&step=1&aggregate=median"),
