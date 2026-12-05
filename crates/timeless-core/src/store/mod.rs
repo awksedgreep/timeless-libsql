@@ -96,6 +96,18 @@ pub struct ChunkMeta {
     pub encoding: u8,
 }
 
+impl ChunkMeta {
+    /// Where this chunk falls in write order: its row id, which a store
+    /// assigns past every existing row. Duplicate timestamps across chunks
+    /// resolve to the highest (#204).
+    pub fn write_sequence(&self) -> i64 {
+        match self.loc {
+            ChunkLoc::Row { rowid } => rowid,
+            ChunkLoc::File { .. } => 0,
+        }
+    }
+}
+
 /// A fully-encoded chunk ready to persist (what the engine's flush path
 /// produces), plus its series identity.
 pub struct EncodedChunk {

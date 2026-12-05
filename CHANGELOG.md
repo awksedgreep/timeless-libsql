@@ -70,6 +70,14 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   against 3. The kernels now skip the exact stale-marker payload; ordinary
   NaNs are unchanged. A range selector no longer returns the marker as a
   `NaN` sample (#173).
+- A timestamp written twice kept the value from the chunk that started
+  later rather than the one written later: write `{100, 200}`, then
+  `{50, 200}`, and every read returned the first value at 200. Duplicates
+  now resolve by write order (chunk row id) in range, batch, latest,
+  aggregate and window reads. Compaction could also bring an overwritten
+  value back, because its merged chunk is written last and so won over a
+  newer overlapping chunk left out of the merge; a merge that would do so
+  is now skipped until the overlapping chunks can merge together (#204).
 
 ## [0.11.1] — 2026-12-05
 

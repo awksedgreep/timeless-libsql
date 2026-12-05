@@ -2450,6 +2450,38 @@ mod schema_tests {
             .unwrap()
     }
 
+    /// The newest write of a timestamp wins even when its chunk starts
+    /// earlier than the older chunk holding the same timestamp (#204).
+    #[test]
+    fn a_newer_chunk_that_starts_earlier_wins_a_duplicate() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::register_telemetry(&db).unwrap();
+        db.execute_batch(
+            "CREATE VIRTUAL TABLE m USING timeless_metrics;
+             INSERT INTO m(name, ts, value, labels) VALUES ('g', 100, 1, '{}'), ('g', 200, 1, '{}');
+             INSERT INTO m(m) VALUES ('flush');
+             INSERT INTO m(name, ts, value, labels) VALUES ('g', 50, 9, '{}'), ('g', 200, 2, '{}');
+             INSERT INTO m(m) VALUES ('flush');",
+        )
+        .unwrap();
+        let at_200: f64 = db
+            .query_row(
+                "SELECT value FROM m WHERE name = 'g' AND ts = 200",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(at_200, 2.0);
+        let latest: f64 = db
+            .query_row(
+                "SELECT value FROM timeless_latest('m', 'g', NULL, 0, 1000)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(latest, 2.0);
+    }
+
     /// A work counter read by key takes the in-memory fast path; it must
     /// agree with the full stats, also when several are asked with `IN`
     /// (#172).

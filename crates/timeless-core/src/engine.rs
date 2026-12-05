@@ -3431,6 +3431,12 @@ impl Engine {
             if !self.store.chunks_present(&chunks).unwrap_or(false) {
                 selected.retain(|group| self.sources_present(group));
             }
+            // A merged chunk is written after every chunk it replaces, so it
+            // wins every duplicate timestamp it holds. If a chunk outside
+            // the group overlaps it and was written after one of its
+            // sources, merging would put that source's older value back
+            // over the newer write (#204). Leave such a group as it is.
+            selected.retain(|group| !self.newer_write_overlaps(group));
         }
 
         // Phase 1: re-encode every replacement chunk in memory — nothing
@@ -3480,6 +3486,7 @@ impl Engine {
             });
             let mut points: Vec<(i64, f64)> = Vec::with_capacity(expected_points);
             let mut input_bytes = 0u64;
+            let mut decoded = Vec::with_capacity(group.sources.len());
             for (_, meta) in &group.sources {
                 let bytes = source_payloads
                     .next()
@@ -3487,8 +3494,12 @@ impl Engine {
                 input_bytes = input_bytes
                     .saturating_add(bytes.ts().len() as u64)
                     .saturating_add(bytes.val().len() as u64);
-                points.extend(Self::decode_chunk_data(meta, &bytes, i64::MIN, i64::MAX)?);
+                decoded.push((
+                    meta.write_sequence(),
+                    Self::decode_chunk_data(meta, &bytes, i64::MIN, i64::MAX)?,
+                ));
             }
+            Self::join_in_write_order(&mut points, decoded);
             if points.is_empty() {
                 continue;
             }
@@ -3678,6 +3689,42 @@ impl Engine {
 
     /// Whether every chunk a planned group was made of is still there.
     /// Chunks are immutable, so one that is there is as it was planned.
+    /// Whether a chunk outside `group`, written after its oldest source,
+    /// overlaps the group's time span. An unreadable index answers yes:
+    /// the group is then left for a later step.
+    fn newer_write_overlaps(&self, group: &MetricsCompactionGroup) -> bool {
+        let Some(min_ts) = group.sources.iter().map(|(_, meta)| meta.min_ts).min() else {
+            return false;
+        };
+        let max_ts = group
+            .sources
+            .iter()
+            .map(|(_, meta)| meta.max_ts)
+            .max()
+            .unwrap_or(min_ts);
+        let oldest = group
+            .sources
+            .iter()
+            .map(|(_, meta)| meta.write_sequence())
+            .min()
+            .unwrap_or(i64::MIN);
+        let sources: HashSet<i64> = group
+            .sources
+            .iter()
+            .map(|(_, meta)| meta.write_sequence())
+            .collect();
+        match self.chunk_metas(group.key.series_id, min_ts, max_ts) {
+            Ok(metas) => metas.iter().any(|meta| {
+                let sequence = meta.write_sequence();
+                !sources.contains(&sequence)
+                    && sequence > oldest
+                    && meta.min_ts <= max_ts
+                    && meta.max_ts >= min_ts
+            }),
+            Err(_) => true,
+        }
+    }
+
     fn sources_present(&self, group: &MetricsCompactionGroup) -> bool {
         let chunks: Vec<ChunkIdentity> = Self::group_identities(group).collect();
         self.store.chunks_present(&chunks).unwrap_or(false)
@@ -4047,6 +4094,17 @@ impl Engine {
     /// equal timestamps is preserved and the later write survives. Used for
     /// the merge paths and the encode path so every consumer sees the same
     /// stable, deduplicated stream.
+    /// Join one series' decoded chunks in write order, so the stable sort
+    /// in [`Self::sort_and_dedupe_last_write`] keeps the newest write of a
+    /// duplicated timestamp. Chunk position — `(min_ts, rowid)` — is not
+    /// write order: a newer chunk that starts earlier lost (#204).
+    fn join_in_write_order(points: &mut Vec<(i64, f64)>, mut decoded: Vec<(i64, Vec<(i64, f64)>)>) {
+        decoded.sort_by_key(|(sequence, _)| *sequence);
+        for (_, chunk) in decoded {
+            points.extend(chunk);
+        }
+    }
+
     pub(crate) fn sort_and_dedupe_last_write(points: &mut Vec<(i64, f64)>) {
         if points.len() < 2 {
             return;
@@ -4246,12 +4304,17 @@ impl Engine {
                     .map(|meta| meta.point_count as usize)
                     .sum::<usize>(),
             );
+            let mut decoded = Vec::with_capacity(chunks.len());
             for meta in chunks {
                 let bytes = payloads
                     .next()
                     .ok_or_else(|| "batch chunk payload order underflow".to_string())?;
-                points.extend(Self::decode_chunk_data(&meta, &bytes, t_start, t_end)?);
+                decoded.push((
+                    meta.write_sequence(),
+                    Self::decode_chunk_data(&meta, &bytes, t_start, t_end)?,
+                ));
             }
+            Self::join_in_write_order(&mut points, decoded);
 
             Self::sort_and_dedupe_last_write(&mut points);
             returned_points = returned_points.saturating_add(points.len() as u64);
@@ -4331,9 +4394,14 @@ impl Engine {
             ));
         }
         let mut results = Vec::new();
+        let mut decoded = Vec::with_capacity(matching.len());
         for (meta, bytes) in matching.iter().zip(chunk_bytes.iter()) {
-            results.extend(Self::decode_chunk_data(meta, bytes, t_start, t_end)?);
+            decoded.push((
+                meta.write_sequence(),
+                Self::decode_chunk_data(meta, bytes, t_start, t_end)?,
+            ));
         }
+        Self::join_in_write_order(&mut results, decoded);
 
         Self::sort_and_dedupe_last_write(&mut results);
         Ok(results)
@@ -4400,11 +4468,16 @@ impl Engine {
             return Ok(series_ids.iter().map(|&sid| (sid, None)).collect());
         }
 
-        let matching: Vec<Vec<(usize, ChunkMeta)>> = self
+        let matching: Vec<Vec<(i64, ChunkMeta)>> = self
             .chunk_metas_batch(series_ids, t_start, t_end)?
             .into_iter()
             .map(|metas| {
-                let mut chunks: Vec<_> = metas.into_iter().enumerate().collect();
+                // Rank by write order: an equal-timestamp tie goes to the
+                // newest write (#204).
+                let mut chunks: Vec<_> = metas
+                    .into_iter()
+                    .map(|meta| (meta.write_sequence(), meta))
+                    .collect();
                 chunks.sort_by(|(rank_a, a), (rank_b, b)| {
                     b.max_ts
                         .min(t_end)
@@ -4419,7 +4492,7 @@ impl Engine {
         // only chunks whose maximum lies beyond the upper bound or whose
         // persisted newest-value metadata is absent (legacy databases).
         let mut locs = Vec::new();
-        let work: Vec<Vec<(usize, ChunkMeta, Option<usize>)>> = matching
+        let work: Vec<Vec<(i64, ChunkMeta, Option<usize>)>> = matching
             .into_iter()
             .map(|chunks| {
                 chunks
@@ -4465,7 +4538,7 @@ impl Engine {
         let mut result = Vec::with_capacity(series_ids.len());
         for (&series_id, chunks) in series_ids.iter().zip(work) {
             // Buffered points follow persisted chunks in stable raw order.
-            let mut best: Option<(i64, f64, usize)> = None;
+            let mut best: Option<(i64, f64, i64)> = None;
 
             for (rank, meta, decode_index) in chunks {
                 let possible_ts = meta.max_ts.min(t_end);
@@ -4524,13 +4597,13 @@ impl Engine {
     ) -> EngineResult<Option<(i64, f64)>> {
         let pk = PartitionKey { series_id };
 
-        // Preserve each chunk's position in query_range_by_id's pre-sort
-        // stream. We may read chunks newest-first, but this rank resolves an
-        // equal-timestamp tie exactly as the stable range sort does.
-        let mut chunks: Vec<(usize, ChunkMeta)> = self
+        // Rank each chunk by write order, as query_range_by_id joins them:
+        // we may read chunks newest-first, but this rank resolves an
+        // equal-timestamp tie to the newest write (#204).
+        let mut chunks: Vec<(i64, ChunkMeta)> = self
             .chunk_metas(pk.series_id, t_start, t_end)?
             .into_iter()
-            .enumerate()
+            .map(|meta| (meta.write_sequence(), meta))
             .collect();
 
         // Highest possible in-range timestamp first. The stable secondary rank
@@ -4542,9 +4615,8 @@ impl Engine {
                 .then_with(|| rank_a.cmp(rank_b))
         });
 
-        // (timestamp, value, source rank). Buffered points follow every chunk
-        // in query_range_by_id, so usize::MAX is their source rank.
-        let mut best: Option<(i64, f64, usize)> = None;
+        // (timestamp, value, source rank).
+        let mut best: Option<(i64, f64, i64)> = None;
 
         for (rank, meta) in chunks {
             let possible_ts = meta.max_ts.min(t_end);
@@ -4704,15 +4776,15 @@ impl Engine {
                 // Decode and dedupe every chunk, so the summary counts each
                 // timestamp once — the last write for it survives.
                 let mut points: Vec<(i64, f64)> = Vec::new();
+                let mut decoded = Vec::with_capacity(chunks.len());
                 for (meta, decode_index) in &chunks {
                     let index = decode_index.expect("overlapping series decode every chunk");
-                    points.extend(Self::decode_chunk_data(
-                        meta,
-                        &payloads[index],
-                        t_start,
-                        t_end,
-                    )?);
+                    decoded.push((
+                        meta.write_sequence(),
+                        Self::decode_chunk_data(meta, &payloads[index], t_start, t_end)?,
+                    ));
                 }
+                Self::join_in_write_order(&mut points, decoded);
                 Self::sort_and_dedupe_last_write(&mut points);
                 for (_, value) in points {
                     total_count += 1;
@@ -4792,9 +4864,14 @@ impl Engine {
 
         if overlapping {
             let mut points: Vec<(i64, f64)> = Vec::new();
+            let mut decoded = Vec::with_capacity(chunks.len());
             for meta in &chunks {
-                points.extend(self.read_chunk_data(meta, t_start, t_end)?);
+                decoded.push((
+                    meta.write_sequence(),
+                    self.read_chunk_data(meta, t_start, t_end)?,
+                ));
             }
+            Self::join_in_write_order(&mut points, decoded);
             Self::sort_and_dedupe_last_write(&mut points);
             for (_, val) in points {
                 total_count += 1;
@@ -5318,12 +5395,17 @@ impl Engine {
         let mut returned_points = 0_u64;
         for (&sid, chunks) in series_ids.iter().zip(matching) {
             let mut samples = Vec::new();
+            let mut decoded = Vec::with_capacity(chunks.len());
             for meta in chunks {
                 let bytes = payloads
                     .next()
                     .ok_or_else(|| "batch chunk payload order underflow".to_string())?;
-                samples.extend(Self::decode_chunk_data(&meta, &bytes, range_start, stop)?);
+                decoded.push((
+                    meta.write_sequence(),
+                    Self::decode_chunk_data(&meta, &bytes, range_start, stop)?,
+                ));
             }
+            Self::join_in_write_order(&mut samples, decoded);
 
             Self::sort_and_dedupe_last_write(&mut samples);
             let points = Self::window_op_walk(&samples, start, stop, step, window, op);

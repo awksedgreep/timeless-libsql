@@ -117,3 +117,89 @@ fn a_limited_read_is_a_prefix_of_the_full_answer() {
         assert_eq!(prefix, full[..limit.min(full.len())], "LIMIT {limit}");
     }
 }
+
+/// Every read path agrees on (200, 2.0): the newest write of a timestamp.
+fn assert_newest_wins(e: &Engine, sid: i64, ts: i64, value: f64) {
+    let range = e.query_range_by_id(sid, 0, 1_000).unwrap();
+    assert_eq!(
+        range.iter().find(|(t, _)| *t == ts).map(|(_, v)| *v),
+        Some(value),
+        "range {range:?}"
+    );
+    let batch = e.query_range_batch_by_id(&[sid], 0, 1_000).unwrap();
+    assert_eq!(batch[0].1, range, "batch range");
+    assert_eq!(
+        e.query_latest_by_id(sid, 0, ts).unwrap(),
+        Some((ts, value)),
+        "latest"
+    );
+    assert_eq!(
+        e.query_latest_batch_by_id(&[sid], 0, ts).unwrap()[0].1,
+        Some((ts, value)),
+        "latest batch"
+    );
+    let window = e
+        .query_window_op_by_id(
+            sid,
+            ts,
+            ts,
+            1,
+            1,
+            timeless_core::WindowOp::Agg(timeless_core::AggFn::Max),
+        )
+        .unwrap();
+    assert_eq!(window, vec![(ts, value)], "window");
+    let summary = e
+        .query_aggregate_summary_by_id(sid, ts, ts)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (summary.count(), summary.value(timeless_core::AggFn::Sum)),
+        (1, value),
+        "aggregate"
+    );
+}
+
+/// A newer chunk that starts earlier still wins a duplicated timestamp:
+/// duplicates were ranked by chunk position, `(min_ts, rowid)`, and the
+/// older chunk with the later start kept its value (#204).
+#[test]
+fn a_newer_chunk_that_starts_earlier_wins_a_duplicate() {
+    let dir = temp_dir("newer_starts_earlier");
+    let e = engine(&dir);
+    let sid = e.resolve_cached("g", &HashMap::new()).unwrap();
+    e.write_point(sid, 100, 1.0);
+    e.write_point(sid, 200, 1.0);
+    e.flush_all().unwrap();
+    e.write_point(sid, 50, 9.0);
+    e.write_point(sid, 200, 2.0);
+    e.flush_all().unwrap();
+    assert_newest_wins(&e, sid, 200, 2.0);
+    e.shutdown().unwrap();
+}
+
+/// Compaction does not bring back an overwritten value: a merged chunk is
+/// written last, so merging an older chunk while a newer overlapping one
+/// stays outside the merge put the older value back on top (#204).
+#[test]
+fn compaction_does_not_resurrect_an_overwritten_value() {
+    for defer in [true, false] {
+        let dir = temp_dir(&format!("compaction_resurrects_{defer}"));
+        let e = Engine::in_memory(&dir, 100, 1, 8, usize::MAX, defer).unwrap();
+        let sid = e.resolve_cached("g", &HashMap::new()).unwrap();
+        e.write_point(sid, 100, 1.0);
+        e.flush_all().unwrap();
+        e.write_point(sid, 100, 99.0);
+        for ts in 101..=200 {
+            e.write_point(sid, ts, 0.0);
+        }
+        e.flush_all().unwrap();
+        assert_newest_wins(&e, sid, 100, 99.0);
+        e.compact_partitions(150).unwrap();
+        assert_newest_wins(&e, sid, 100, 99.0);
+        // Once both are eligible they merge together, newest write kept.
+        e.compact_partitions(i64::MAX).unwrap();
+        assert_newest_wins(&e, sid, 100, 99.0);
+        e.shutdown().unwrap();
+    }
+}
