@@ -369,6 +369,7 @@ enum ReadCommand {
     Stats(oneshot::Sender<Result<(StorageStats, u64, u64), String>>),
     Query {
         request: ReadRequest,
+        max_bytes: usize,
         cancelled: Arc<AtomicBool>,
         interrupt: Arc<StdMutex<Option<Arc<rusqlite::InterruptHandle>>>>,
         reply: oneshot::Sender<Result<(ReadOutput, u64, u64), String>>,
@@ -968,7 +969,13 @@ impl Storage {
         Ok(stats)
     }
 
-    pub(crate) async fn read(&self, request: ReadRequest) -> Result<ReadOutput, String> {
+    /// Run a read whose response may be at most `max_bytes`; past that it
+    /// fails with [`query::RESPONSE_TOO_LARGE`] as soon as that is certain.
+    pub(crate) async fn read(
+        &self,
+        request: ReadRequest,
+        max_bytes: usize,
+    ) -> Result<ReadOutput, String> {
         let started = Instant::now();
         let kind = request.kind();
         {
@@ -1004,6 +1011,7 @@ impl Storage {
             .reader()
             .send(ReadCommand::Query {
                 request,
+                max_bytes,
                 cancelled,
                 interrupt,
                 reply: reply_tx,
@@ -1440,6 +1448,7 @@ fn reader_main(
             }
             ReadCommand::Query {
                 request,
+                max_bytes,
                 cancelled,
                 interrupt,
                 reply,
@@ -1460,7 +1469,7 @@ fn reader_main(
                     .map_err(|error| format!("install query cancellation handler: {error}"))
                     .and_then(|()| {
                         retry_read(
-                            || query::execute(&conn, request.clone(), &cancelled),
+                            || query::execute(&conn, request.clone(), &cancelled, max_bytes),
                             || retries = retries.saturating_add(1),
                         )
                     });
@@ -2053,7 +2062,12 @@ fn record_read_completion(
             profile.read_result_traces = profile.read_result_traces.saturating_add(output.traces);
             profile.read_result_spans = profile.read_result_spans.saturating_add(output.spans);
         }
-        Err(error) if error == "query cancelled" || error.contains("interrupted") => {}
+        // Neither is a server fault: a cancelled read, or one whose
+        // response passed the client-facing cap (#269).
+        Err(error)
+            if error == "query cancelled"
+                || error.contains("interrupted")
+                || error == query::RESPONSE_TOO_LARGE => {}
         Err(error) => {
             profile.read_errors = profile.read_errors.saturating_add(1);
             profile.last_error = Some(error.clone());

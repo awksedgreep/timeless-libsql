@@ -63,6 +63,18 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   - each stream buffers at most 2 MiB as well as 1,024 lines;
   - at most 128 streams can be open, and one more gets `503`
     `tail_subscribers_exhausted` (#268).
+- Traces reads: a Jaeger search built every row's parsed JSON, a JSON tree of
+  the whole response and the response bytes before checking
+  `max_response_bytes`. A 94 MB response took the server to 1.89 GB, and six
+  at once to 4.56 GB. Now:
+  - a read stops with the response-limit error as soon as the stored bytes it
+    will render pass the cap;
+  - responses are encoded one trace or span at a time;
+  - JSON columns stay text until rendered, and each distinct resource or
+    scope text is held once.
+
+  The same reads now peak at 506 MB and 1.31 GB, with byte-identical
+  responses (#269).
 
 ## [0.11.8] — 2026-12-05
 

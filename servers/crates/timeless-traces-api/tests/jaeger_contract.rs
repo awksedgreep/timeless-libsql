@@ -565,3 +565,70 @@ async fn jaeger_search_honors_the_read_deadline() {
     assert_eq!(body["status"], "error");
     storage.shutdown().await.unwrap();
 }
+
+/// The response cap is exact, whether the read stops early on stored bytes
+/// or the rendered response passes it (#269).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_response_cap_is_exact_for_jaeger_and_dashboard_reads() {
+    let extension = required_extension();
+    let directory = TempDir::new().unwrap();
+    let storage = Storage::start(directory.path().join("cap.db"), extension, 2, 16, None).unwrap();
+    let seeded = router(storage.clone());
+    let fixture = std::fs::read(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rich_trace.otlp.json"),
+    )
+    .unwrap();
+    for _ in 0..30 {
+        assert_eq!(post_otlp(&seeded, &fixture).await.0, StatusCode::OK);
+    }
+    storage.flush().await.unwrap();
+
+    for (uri, limited) in [
+        (
+            "/select/jaeger/api/traces?service=contract-svc",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/select/timeless/api/spans?limit=100",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        let size = body_len(&seeded, uri).await;
+        assert!(size > 1_000, "{uri}: {size}");
+        for (max, expected) in [
+            (size, StatusCode::OK),
+            (size - 1, limited),
+            (size / 10, limited),
+        ] {
+            let app = router_with_limits(
+                storage.clone(),
+                TracesQueryLimits {
+                    max_response_bytes: max,
+                    ..TracesQueryLimits::default()
+                },
+            );
+            let (status, body) = get_json(&app, uri).await;
+            assert_eq!(status, expected, "{uri} with a {max}-byte cap: {body}");
+        }
+    }
+    let stats = storage.stats().await.unwrap();
+    assert_eq!(
+        stats.api_read_errors, 0,
+        "a capped read is not a server error"
+    );
+    storage.shutdown().await.unwrap();
+}
+
+async fn body_len(app: &axum::Router, uri: &str) -> usize {
+    let response = app
+        .clone()
+        .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    body.len()
+}

@@ -1,7 +1,9 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
-use rusqlite::types::Value as SqlValue;
+use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{params_from_iter, Connection};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -197,12 +199,107 @@ impl ReadRequest {
     }
 }
 
+/// The read error for a response past `max_response_bytes`: the read stops
+/// as soon as that is certain, instead of building the whole response first
+/// (#269).
+pub(crate) const RESPONSE_TOO_LARGE: &str = "response exceeds max_response_bytes";
+
+/// The stored span columns a Jaeger span renders, each at least as large in
+/// the response as in storage: ids, name, attributes, status description and
+/// events. Resources are merged into the trace's processes, so they are not
+/// charged per span.
+const JAEGER_CHARGED_COLUMNS: &[usize] = &[0, 1, 2, 3, 9, 10, 11];
+
+/// Every stored span column, as the dashboard renders them all.
+const DASHBOARD_CHARGED_COLUMNS: &[usize] =
+    &[0, 1, 2, 3, 4, 5, 6, 9, 10, 11, 12, 13, 14, 15, 20, 21];
+
+/// Stops a read once its response certainly passes the byte cap: rows are
+/// charged their stored bytes, a lower bound on what they render to (#269).
+struct ResponseBudget {
+    max_bytes: usize,
+    charged: Cell<usize>,
+}
+
+impl ResponseBudget {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            charged: Cell::new(0),
+        }
+    }
+
+    fn charge(&self, row: &rusqlite::Row<'_>, columns: &[usize]) -> Result<(), String> {
+        let bytes = columns
+            .iter()
+            .map(|&index| match row.get_ref(index) {
+                Ok(ValueRef::Text(bytes) | ValueRef::Blob(bytes)) => bytes.len(),
+                _ => 0,
+            })
+            .sum::<usize>();
+        let charged = self.charged.get().saturating_add(bytes);
+        self.charged.set(charged);
+        if charged > self.max_bytes {
+            Err(RESPONSE_TOO_LARGE.into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// A JSON response written item by item, so each rendered item is dropped
+/// as soon as it is encoded, and the cap is enforced as it grows (#269).
+struct ResponseWriter {
+    body: Vec<u8>,
+    max_bytes: usize,
+    empty: bool,
+}
+
+impl ResponseWriter {
+    /// `prefix` opens the response through the items' array, e.g.
+    /// `{"data":[`. Its keys must sort first, as `json!` sorts them.
+    fn new(prefix: &str, max_bytes: usize) -> Self {
+        Self {
+            body: prefix.as_bytes().to_vec(),
+            max_bytes,
+            empty: true,
+        }
+    }
+
+    fn push(&mut self, item: &impl serde::Serialize) -> Result<(), String> {
+        if !self.empty {
+            self.body.push(b',');
+        }
+        self.empty = false;
+        serde_json::to_writer(&mut self.body, item)
+            .map_err(|error| format!("encode response item: {error}"))?;
+        self.check()
+    }
+
+    /// `suffix` closes the array and the response.
+    fn finish(mut self, suffix: &str) -> Result<Vec<u8>, String> {
+        self.body.extend_from_slice(suffix.as_bytes());
+        self.check()?;
+        Ok(self.body)
+    }
+
+    fn check(&self) -> Result<(), String> {
+        if self.body.len() > self.max_bytes {
+            Err(RESPONSE_TOO_LARGE.into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
 pub(crate) fn execute(
     conn: &Connection,
     request: ReadRequest,
     cancelled: &AtomicBool,
+    max_bytes: usize,
 ) -> Result<ReadOutput, String> {
     check_cancelled(cancelled)?;
+    let budget = ResponseBudget::new(max_bytes);
     match request {
         ReadRequest::Services => string_list(
             conn,
@@ -224,11 +321,20 @@ pub(crate) fn execute(
                    FROM traces WHERE trace_id=?1 ORDER BY start_ts,span_id",
                 vec![SqlValue::Text(trace_id.clone())],
                 cancelled,
+                &budget,
+                JAEGER_CHARGED_COLUMNS,
             )?;
-            let trace = jaeger_trace(&trace_id, &spans, cancelled)?;
-            envelope(vec![trace], 1, 1, spans.len() as u64)
+            let mut writer = ResponseWriter::new(r#"{"data":["#, max_bytes);
+            writer.push(&jaeger_trace(&trace_id, &spans, cancelled)?)?;
+            let body = writer.finish(&envelope_suffix(1))?;
+            Ok(ReadOutput {
+                body,
+                traces: 1,
+                spans: spans.len() as u64,
+                rows: 1,
+            })
         }
-        ReadRequest::Search(search) => execute_search(conn, &search, cancelled),
+        ReadRequest::Search(search) => execute_search(conn, &search, cancelled, &budget),
         ReadRequest::DashboardTrace { trace_id } => {
             let spans = query_spans(
                 conn,
@@ -237,10 +343,14 @@ pub(crate) fn execute(
                    FROM traces WHERE trace_id=?1 ORDER BY start_ts,span_id",
                 vec![SqlValue::Text(trace_id)],
                 cancelled,
+                &budget,
+                DASHBOARD_CHARGED_COLUMNS,
             )?;
-            dashboard_trace_envelope(spans)
+            dashboard_trace_envelope(spans, max_bytes)
         }
-        ReadRequest::DashboardSearch(search) => execute_dashboard_search(conn, &search, cancelled),
+        ReadRequest::DashboardSearch(search) => {
+            execute_dashboard_search(conn, &search, cancelled, &budget)
+        }
     }
 }
 
@@ -278,6 +388,7 @@ fn execute_search(
     conn: &Connection,
     search: &SearchQuery,
     cancelled: &AtomicBool,
+    budget: &ResponseBudget,
 ) -> Result<ReadOutput, String> {
     let mut sql = String::from(
         "SELECT trace_id,span_id,parent_span_id,name,service,kind,status,start_ts,\
@@ -319,26 +430,46 @@ fn execute_search(
     // not relabeled as a Jaeger trace limit.
     sql.push_str(" ORDER BY start_ts DESC,span_id DESC LIMIT ?");
     values.push(SqlValue::Integer(search.limit));
-    let spans = query_spans(conn, &sql, values, cancelled)?;
+    let spans = query_spans(
+        conn,
+        &sql,
+        values,
+        cancelled,
+        budget,
+        JAEGER_CHARGED_COLUMNS,
+    )?;
     let mut grouped: BTreeMap<String, Vec<SpanRow>> = BTreeMap::new();
     for span in spans {
         check_cancelled(cancelled)?;
         grouped.entry(span.trace_id.clone()).or_default().push(span);
     }
     let span_count = grouped.values().map(Vec::len).sum::<usize>() as u64;
-    let mut traces = Vec::with_capacity(grouped.len());
+    let trace_count = grouped.len() as u64;
+    // Each trace is rendered, encoded and dropped in turn, with its rows.
+    let mut writer = ResponseWriter::new(r#"{"data":["#, budget.max_bytes);
     for (trace_id, mut spans) in grouped {
         spans.sort_by(|a, b| (a.start_ts, &a.span_id).cmp(&(b.start_ts, &b.span_id)));
-        traces.push(jaeger_trace(&trace_id, &spans, cancelled)?);
+        writer.push(&jaeger_trace(&trace_id, &spans, cancelled)?)?;
     }
-    let trace_count = traces.len() as u64;
-    envelope(traces, trace_count, trace_count, span_count)
+    Ok(ReadOutput {
+        body: writer.finish(&envelope_suffix(trace_count))?,
+        traces: trace_count,
+        spans: span_count,
+        rows: trace_count,
+    })
+}
+
+/// Closes a `{"data":[` Jaeger envelope: the keys after `data`, sorted as
+/// `json!` sorts them.
+fn envelope_suffix(total: u64) -> String {
+    format!(r#"],"errors":null,"limit":0,"offset":0,"total":{total}}}"#)
 }
 
 fn execute_dashboard_search(
     conn: &Connection,
     search: &DashboardSearchQuery,
     cancelled: &AtomicBool,
+    budget: &ResponseBudget,
 ) -> Result<ReadOutput, String> {
     let mut sql = String::from(
         "SELECT trace_id,span_id,parent_span_id,name,service,kind,status,start_ts,\
@@ -395,17 +526,21 @@ fn execute_dashboard_search(
         .query(params_from_iter(values))
         .map_err(|error| format!("execute dashboard spans query: {error}"))?;
     let mut matched = Vec::new();
+    let mut interner = TextInterner::default();
     while let Some(row) = rows
         .next()
         .map_err(|error| format!("read dashboard span row: {error}"))?
     {
         check_cancelled(cancelled)?;
-        let span = decode_span_row(row)?;
-        if search
-            .name
-            .as_deref()
-            .is_none_or(|pattern| dashboard_name_matches(&span, pattern))
-        {
+        let span = decode_span_row(row, &mut interner)?;
+        let keep = match search.name.as_deref() {
+            None => true,
+            Some(pattern) => dashboard_name_matches(&span, pattern)?,
+        };
+        if keep {
+            // Only kept rows are charged; a name-filtered scan may pass
+            // over far more.
+            budget.charge(row, DASHBOARD_CHARGED_COLUMNS)?;
             matched.push(span);
             if search.name.is_some() && matched.len() as i64 >= needed {
                 break;
@@ -430,7 +565,13 @@ fn execute_dashboard_search(
             has_more,
         )
     };
-    dashboard_search_envelope(page, search.limit, search.offset, has_more)
+    dashboard_search_envelope(
+        page,
+        search.limit,
+        search.offset,
+        has_more,
+        budget.max_bytes,
+    )
 }
 
 #[derive(Clone)]
@@ -444,13 +585,15 @@ struct SpanRow {
     status: String,
     start_ts: i64,
     duration_ns: i64,
-    attributes: Map<String, Value>,
+    // The JSON columns stay stored text until a span is rendered (#269):
+    // parsed maps cost several times their text. Resources and scopes are
+    // shared by the spans of one group, so each distinct text is held once.
+    attributes: String,
     status_description: String,
-    events: Vec<Value>,
-    resource: Map<String, Value>,
-    #[allow(dead_code)]
-    instrumentation_scope: Map<String, Value>,
-    links: Vec<Value>,
+    events: String,
+    resource: Arc<str>,
+    instrumentation_scope: Arc<str>,
+    links: String,
     trace_state: String,
     trace_flags: i64,
     dropped_attributes_count: i64,
@@ -467,6 +610,8 @@ fn query_spans(
     sql: &str,
     values: Vec<SqlValue>,
     cancelled: &AtomicBool,
+    budget: &ResponseBudget,
+    charged_columns: &[usize],
 ) -> Result<Vec<SpanRow>, String> {
     let mut statement = conn
         .prepare(sql)
@@ -475,28 +620,50 @@ fn query_spans(
         .query(params_from_iter(values))
         .map_err(|error| format!("execute Jaeger spans query: {error}"))?;
     let mut output = Vec::new();
+    let mut interner = TextInterner::default();
     while let Some(row) = rows
         .next()
         .map_err(|error| format!("read Jaeger span row: {error}"))?
     {
         check_cancelled(cancelled)?;
-        output.push(decode_span_row(row)?);
+        budget.charge(row, charged_columns)?;
+        output.push(decode_span_row(row, &mut interner)?);
     }
     Ok(output)
 }
 
-fn decode_span_row(row: &rusqlite::Row<'_>) -> Result<SpanRow, String> {
+/// One copy of each distinct resource or scope text in a read.
+#[derive(Default)]
+struct TextInterner(HashSet<Arc<str>>);
+
+impl TextInterner {
+    fn intern(&mut self, text: &str) -> Arc<str> {
+        if let Some(shared) = self.0.get(text) {
+            return Arc::clone(shared);
+        }
+        let shared: Arc<str> = Arc::from(text);
+        self.0.insert(Arc::clone(&shared));
+        shared
+    }
+}
+
+fn decode_span_row(
+    row: &rusqlite::Row<'_>,
+    interner: &mut TextInterner,
+) -> Result<SpanRow, String> {
     macro_rules! column {
         ($index:expr) => {
             row.get($index)
                 .map_err(|error| format!("decode traces span column {}: {error}", $index))?
         };
     }
-    let attributes = json_object(column!(9), "attributes")?;
-    let events = json_array(column!(11), "events")?;
-    let resource = json_object(column!(12), "resource")?;
-    let instrumentation_scope = json_object(column!(13), "instrumentation_scope")?;
-    let links = json_array(column!(14), "links")?;
+    let attributes = column!(9);
+    let events = column!(11);
+    let resource: String = column!(12);
+    let resource = interner.intern(&resource);
+    let instrumentation_scope: String = column!(13);
+    let instrumentation_scope = interner.intern(&instrumentation_scope);
+    let links = column!(14);
     let parent_span_id: Option<Vec<u8>> = column!(2);
     let service: String = column!(4);
     Ok(SpanRow {
@@ -533,17 +700,29 @@ fn decode_span_row(row: &rusqlite::Row<'_>) -> Result<SpanRow, String> {
     })
 }
 
+/// A service's merged resource, and the resource text merged last.
+type MergedResource = (Map<String, Value>, Option<Arc<str>>);
+
 fn jaeger_trace(
     trace_id: &str,
     spans: &[SpanRow],
     cancelled: &AtomicBool,
 ) -> Result<Value, String> {
-    let mut service_resources: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
+    // Each service's resources merge in span order, later keys winning. A
+    // resource equal to the one merged last for its service changes nothing,
+    // so the spans of one group parse it once.
+    let mut service_resources: BTreeMap<String, MergedResource> = BTreeMap::new();
     for span in spans {
         check_cancelled(cancelled)?;
-        let resource = service_resources.entry(span.service.clone()).or_default();
-        resource.extend(span.resource.clone());
+        let (resource, last) = service_resources.entry(span.service.clone()).or_default();
+        if last.as_deref() != Some(&*span.resource) {
+            resource.extend(json_object(&span.resource, "resource")?);
+            *last = Some(Arc::clone(&span.resource));
+        }
     }
+    let service_resources = service_resources
+        .into_iter()
+        .map(|(service, (resource, _))| (service, resource));
     let mut process_ids = BTreeMap::new();
     let mut processes = Map::new();
     for (index, (service, resource)) in service_resources.into_iter().enumerate() {
@@ -566,7 +745,7 @@ fn jaeger_trace(
             .map_or_else(Vec::new, |parent| {
                 vec![json!({"refType":"CHILD_OF", "traceID":trace_id, "spanID":parent})]
             });
-        for link in &span.links {
+        for link in &json_array(&span.links, "links")? {
             let link = link
                 .as_object()
                 .ok_or_else(|| "stored link is not a JSON object".to_string())?;
@@ -586,13 +765,11 @@ fn jaeger_trace(
             tags.push(json!({"key":"otel.status_description", "type":"string", "value":span.status_description}));
         }
         tags.extend(
-            span.attributes
-                .clone()
+            json_object(&span.attributes, "attributes")?
                 .into_iter()
                 .map(|(key, value)| jaeger_tag(key, value)),
         );
-        let logs = span
-            .events
+        let logs = json_array(&span.events, "events")?
             .iter()
             .map(jaeger_log)
             .collect::<Result<Vec<_>, _>>()?;
@@ -664,15 +841,14 @@ fn jaeger_tag(key: String, value: Value) -> Value {
     }
 }
 
-fn dashboard_trace_envelope(spans: Vec<SpanRow>) -> Result<ReadOutput, String> {
+fn dashboard_trace_envelope(spans: Vec<SpanRow>, max_bytes: usize) -> Result<ReadOutput, String> {
     let span_count = spans.len() as u64;
     let traces = u64::from(!spans.is_empty());
-    let spans = spans
-        .into_iter()
-        .map(dashboard_span)
-        .collect::<Result<Vec<_>, _>>()?;
-    let body = serde_json::to_vec(&json!({"spans": spans}))
-        .map_err(|error| format!("encode dashboard trace response: {error}"))?;
+    let mut writer = ResponseWriter::new(r#"{"spans":["#, max_bytes);
+    for span in spans {
+        writer.push(&dashboard_span(span)?)?;
+    }
+    let body = writer.finish("]}")?;
     Ok(ReadOutput {
         body,
         traces,
@@ -686,6 +862,7 @@ fn dashboard_search_envelope(
     limit: i64,
     offset: i64,
     has_more: bool,
+    max_bytes: usize,
 ) -> Result<ReadOutput, String> {
     let span_count = spans.len() as u64;
     let trace_count = spans
@@ -696,18 +873,14 @@ fn dashboard_search_envelope(
     let total = offset
         .saturating_add(spans.len() as i64)
         .saturating_add(i64::from(has_more));
-    let entries = spans
-        .into_iter()
-        .map(dashboard_span)
-        .collect::<Result<Vec<_>, _>>()?;
-    let body = serde_json::to_vec(&json!({
-        "entries": entries,
-        "total": total,
-        "limit": limit,
-        "offset": offset,
-        "has_more": has_more
-    }))
-    .map_err(|error| format!("encode dashboard search response: {error}"))?;
+    // `entries` sorts first; the other keys follow in `json!`'s order.
+    let mut writer = ResponseWriter::new(r#"{"entries":["#, max_bytes);
+    for span in spans {
+        writer.push(&dashboard_span(span)?)?;
+    }
+    let body = writer.finish(&format!(
+        r#"],"has_more":{has_more},"limit":{limit},"offset":{offset},"total":{total}}}"#
+    ))?;
     Ok(ReadOutput {
         body,
         traces: trace_count,
@@ -737,11 +910,11 @@ fn dashboard_span(span: SpanRow) -> Result<Value, String> {
         "duration_ns": span.duration_ns,
         "status": span.status,
         "status_message": status_message,
-        "attributes": span.attributes,
-        "events": span.events,
-        "resource": span.resource,
-        "instrumentation_scope": span.instrumentation_scope,
-        "links": span.links,
+        "attributes": json_object(&span.attributes, "attributes")?,
+        "events": json_array(&span.events, "events")?,
+        "resource": json_object(&span.resource, "resource")?,
+        "instrumentation_scope": json_object(&span.instrumentation_scope, "instrumentation_scope")?,
+        "links": json_array(&span.links, "links")?,
         "trace_state": span.trace_state,
         "trace_flags": span.trace_flags,
         "dropped_attributes_count": span.dropped_attributes_count,
@@ -754,14 +927,18 @@ fn dashboard_span(span: SpanRow) -> Result<Value, String> {
     }))
 }
 
-fn dashboard_name_matches(span: &SpanRow, pattern: &str) -> bool {
+fn dashboard_name_matches(span: &SpanRow, pattern: &str) -> Result<bool, String> {
     let pattern = pattern.to_lowercase();
-    span.name.to_lowercase().contains(&pattern)
-        || span.attributes.values().any(|value| {
+    if span.name.to_lowercase().contains(&pattern) {
+        return Ok(true);
+    }
+    Ok(json_object(&span.attributes, "attributes")?
+        .values()
+        .any(|value| {
             value
                 .as_str()
                 .is_some_and(|value| value.to_lowercase().contains(&pattern))
-        })
+        }))
 }
 
 fn envelope(
@@ -770,8 +947,6 @@ fn envelope(
     traces: u64,
     spans: u64,
 ) -> Result<ReadOutput, String> {
-    let data =
-        serde_json::to_value(data).map_err(|error| format!("encode Jaeger data: {error}"))?;
     let body = serde_json::to_vec(&json!({
         "data": data,
         "errors": Value::Null,
@@ -833,16 +1008,16 @@ fn nonempty(value: Option<String>) -> Option<String> {
     value.filter(|value| !value.is_empty())
 }
 
-fn json_object(text: String, field: &str) -> Result<Map<String, Value>, String> {
-    serde_json::from_str::<Value>(&text)
+fn json_object(text: &str, field: &str) -> Result<Map<String, Value>, String> {
+    serde_json::from_str::<Value>(text)
         .map_err(|error| format!("decode stored {field}: {error}"))?
         .as_object()
         .cloned()
         .ok_or_else(|| format!("stored {field} is not a JSON object"))
 }
 
-fn json_array(text: String, field: &str) -> Result<Vec<Value>, String> {
-    serde_json::from_str::<Value>(&text)
+fn json_array(text: &str, field: &str) -> Result<Vec<Value>, String> {
+    serde_json::from_str::<Value>(text)
         .map_err(|error| format!("decode stored {field}: {error}"))?
         .as_array()
         .cloned()
@@ -879,6 +1054,46 @@ fn check_cancelled(cancelled: &AtomicBool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The streamed envelopes are byte for byte what `json!` built before
+    /// #269, keys in the same order.
+    #[test]
+    fn streamed_envelopes_match_the_json_macro() {
+        let items = [json!({"b": 1, "a": "x"}), json!({"c": [1, 2]})];
+        let streamed = |prefix: &str, suffix: &str| {
+            let mut writer = ResponseWriter::new(prefix, usize::MAX);
+            for item in &items {
+                writer.push(item).unwrap();
+            }
+            writer.finish(suffix).unwrap()
+        };
+        assert_eq!(
+            streamed(r#"{"data":["#, &envelope_suffix(7)),
+            serde_json::to_vec(&json!({
+                "data": items, "errors": Value::Null, "limit": 0, "offset": 0, "total": 7
+            }))
+            .unwrap()
+        );
+        assert_eq!(
+            streamed(
+                r#"{"entries":["#,
+                r#"],"has_more":true,"limit":2,"offset":5,"total":8}"#
+            ),
+            serde_json::to_vec(&json!({
+                "entries": items, "total": 8, "limit": 2, "offset": 5, "has_more": true
+            }))
+            .unwrap()
+        );
+        let mut empty = ResponseWriter::new(r#"{"spans":["#, usize::MAX);
+        assert!(empty.check().is_ok());
+        empty.empty = true;
+        assert_eq!(
+            empty.finish("]}").unwrap(),
+            serde_json::to_vec(&json!({"spans": []})).unwrap()
+        );
+        let mut small = ResponseWriter::new("[", 10);
+        assert_eq!(small.push(&items[0]).unwrap_err(), RESPONSE_TOO_LARGE);
+    }
 
     #[test]
     fn established_duration_and_integer_rules_are_pinned() {

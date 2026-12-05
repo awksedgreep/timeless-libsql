@@ -399,8 +399,16 @@ async fn read_response(
     // The reader actor has no notion of a deadline: bound every search
     // at the HTTP layer so one unbounded request cannot pin a reader
     // (and its SQLite connection) indefinitely.
-    let output = match tokio::time::timeout(limits.deadline, storage.read(request)).await {
+    let output = match tokio::time::timeout(
+        limits.deadline,
+        storage.read(request, limits.max_response_bytes),
+    )
+    .await
+    {
         Err(_) => return read_timeout(protocol, limits.deadline),
+        Ok(Err(error)) if error == crate::query::RESPONSE_TOO_LARGE => {
+            return read_limit_error(protocol, limits.max_response_bytes);
+        }
         Ok(Err(error)) => {
             return read_server_error(protocol, error);
         }

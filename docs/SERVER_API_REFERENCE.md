@@ -539,6 +539,13 @@ It returns the stored status description, typed attributes, events, resource,
 and instrumentation scope rather than blanking fields for a lower-fidelity
 wire format.
 
+A traces read whose response would pass the tenant's `max_response_bytes`
+(256 MiB by default) fails with the response-limit error (Jaeger 400, native
+422) as soon as that is certain: the server counts the stored bytes of the
+rows it will render while reading them, and the response itself as it is
+written. Responses are encoded one trace or span at a time, and the spans of
+one resource or scope group share its stored text while a read runs.
+
 ## Runtime environment
 
 The marked inventory below is checked against production source before its
