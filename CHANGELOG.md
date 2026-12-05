@@ -54,6 +54,11 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   in a millisecond table, deleted every other row at the next flush. As for
   metrics (#159), the high water is now held to a day past the wall clock;
   such a row outlives retention instead (#212).
+- A `retention:` command on a logs or traces table that was rolled back
+  (with its transaction or a savepoint) left the new window in force on
+  the live engine, so the next flush pruned with it. The window, and the
+  retention floor a rolled-back prune advanced, are now restored on
+  rollback, as for metrics (#166) (#213).
 
 ## [0.11.4] — 2026-12-05
 

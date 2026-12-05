@@ -800,7 +800,7 @@ impl TracesTab {
                 &native.to_string(),
             )
             .map_err(module_err)?;
-            self.shared.engine.set_retention(Some(native));
+            self.shared.engine.set_retention_transactional(Some(native));
         } else if let Some(value) = cmd.strip_prefix("auto_optimize:") {
             // Turn the FLUSH-PATH compaction pass off (or retune it) and
             // persist the choice. A host that already schedules
@@ -2012,6 +2012,51 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(names, ["x1", "x2", "z"]);
+        drop(db);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    /// A `retention:` command rolled back with its transaction, or with a
+    /// savepoint, is not enforced afterwards (#213).
+    #[test]
+    fn a_rolled_back_retention_command_is_not_enforced() {
+        let path = std::env::temp_dir().join(format!(
+            "timeless-trace-retention-rollback-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db = Connection::open(&path).unwrap();
+        crate::register_telemetry(&db).unwrap();
+        db.execute_batch("CREATE VIRTUAL TABLE traces USING timeless_traces;")
+            .unwrap();
+        let insert = |span: &str, ts: i64| {
+            format!(
+                "INSERT INTO traces (trace_id, span_id, name, service, kind, status, start_ts, duration_ns) \
+                 VALUES ('4bf92f3577b34da6a3ce929d0e0e4736', '{span}', 'op', 'svc', 'server', 'ok', {ts}, 1000);"
+            )
+        };
+        db.execute_batch(&format!(
+            "{} INSERT INTO traces(traces) VALUES ('flush'); {}",
+            insert("0000000000000001", 1_000_000_000),
+            insert("0000000000000002", 10_000_000_000)
+        ))
+        .unwrap();
+        db.execute_batch(
+            "BEGIN; INSERT INTO traces(traces) VALUES ('retention:1s'); ROLLBACK;
+             BEGIN; SAVEPOINT a; INSERT INTO traces(traces) VALUES ('retention:1s');
+             ROLLBACK TO a; RELEASE a; COMMIT;
+             INSERT INTO traces(traces) VALUES ('flush');",
+        )
+        .unwrap();
+        let count: i64 = db
+            .query_row("SELECT count(*) FROM traces", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 2);
         drop(db);
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));

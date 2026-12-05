@@ -613,6 +613,14 @@ struct TxnFrame {
     saved: Vec<LogEntry>,
     added: HashSet<i64>,
     removed: Vec<IndexEntry>,
+    /// Retention window before the first change in this frame: the
+    /// `_meta` row that records it rolls back with the host, and so must
+    /// the live value, or a rolled-back window is still enforced (#213).
+    retention_before: Option<i64>,
+    /// Retention floor before the first prune in this frame, so a
+    /// rolled-back prune does not leave the floor ahead of the data the
+    /// rollback brought back.
+    retention_floor_before: Option<i64>,
 }
 
 #[derive(Default)]
@@ -935,10 +943,18 @@ impl BlockEngine {
         frame.saved.clear();
         frame.added.clear();
         frame.removed.clear();
+        frame.retention_before = None;
+        frame.retention_floor_before = None;
         frame
     }
 
     fn rollback_txn_frame(&self, frame: &mut TxnFrame) {
+        if let Some(retention) = frame.retention_before.take() {
+            self.retention_native.store(retention, Ordering::Relaxed);
+        }
+        if let Some(floor) = frame.retention_floor_before.take() {
+            self.retention_floor.store(floor, Ordering::Relaxed);
+        }
         let TxnFrame {
             buffer_mark,
             saved,
@@ -972,6 +988,12 @@ impl BlockEngine {
             }
         }
         parent.added.extend(child.added.drain());
+        if parent.retention_before.is_none() {
+            parent.retention_before = child.retention_before.take();
+        }
+        if parent.retention_floor_before.is_none() {
+            parent.retention_floor_before = child.retention_floor_before.take();
+        }
     }
 
     /// Append one entry to the buffer. Validates the level, sorts the
@@ -2061,6 +2083,19 @@ impl BlockEngine {
         Ok(())
     }
 
+    /// [`Self::set_retention`] inside the host's transaction: a rollback
+    /// (outer or to a savepoint) puts the previous window back, as it puts
+    /// back the `_meta` row that records it (#213).
+    pub fn set_retention_transactional(&self, native: Option<i64>) {
+        let mut journal = self.txn_guard();
+        if let Some(journal) = journal.as_deref_mut() {
+            let before = self.retention_native.load(Ordering::Relaxed);
+            journal.retention_before.get_or_insert(before);
+        }
+        drop(journal);
+        self.set_retention(native);
+    }
+
     pub fn set_retention(&self, native: Option<i64>) {
         self.retention_native
             .store(native.unwrap_or(0).max(0), Ordering::Relaxed);
@@ -2072,7 +2107,7 @@ impl BlockEngine {
     pub fn set_retention_persistent(&self, native: i64) -> Result<(), String> {
         self.store
             .save_meta("retention", native.to_string().as_bytes())?;
-        self.set_retention(Some(native));
+        self.set_retention_transactional(Some(native));
         Ok(())
     }
 
@@ -2098,7 +2133,11 @@ impl BlockEngine {
             return Ok(0);
         }
         let pruned = self.prune(cutoff)?;
-        self.retention_floor.store(cutoff, Ordering::Relaxed);
+        let mut journal = self.txn_guard();
+        let before = self.retention_floor.swap(cutoff, Ordering::Relaxed);
+        if let Some(journal) = journal.as_deref_mut() {
+            journal.retention_floor_before.get_or_insert(before);
+        }
         Ok(pruned)
     }
 

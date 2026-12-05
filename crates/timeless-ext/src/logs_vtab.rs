@@ -1945,4 +1945,44 @@ mod schema_tests {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }
     }
+
+    /// A `retention:` command rolled back with its transaction, or with a
+    /// savepoint, is not enforced afterwards (#213).
+    #[test]
+    fn a_rolled_back_retention_command_is_not_enforced() {
+        let path = std::env::temp_dir().join(format!(
+            "timeless-log-retention-rollback-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db = Connection::open(&path).unwrap();
+        crate::register_telemetry(&db).unwrap();
+        db.execute_batch("CREATE VIRTUAL TABLE logs USING timeless_logs;")
+            .unwrap();
+        db.execute_batch(
+            "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 99)
+             INSERT INTO logs(ts, level, message) SELECT 1000 + i, 'info', 'old' FROM n;
+             INSERT INTO logs(logs) VALUES ('flush');
+             INSERT INTO logs(ts, level, message) VALUES (10000, 'info', 'new');",
+        )
+        .unwrap();
+        db.execute_batch(
+            "BEGIN; INSERT INTO logs(logs) VALUES ('retention:1s'); ROLLBACK;
+             BEGIN; SAVEPOINT a; INSERT INTO logs(logs) VALUES ('retention:1s');
+             ROLLBACK TO a; RELEASE a; COMMIT;
+             INSERT INTO logs(logs) VALUES ('flush');",
+        )
+        .unwrap();
+        let count: i64 = db
+            .query_row("SELECT count(*) FROM logs", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 101);
+        drop(db);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
 }
