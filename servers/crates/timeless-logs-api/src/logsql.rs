@@ -11583,18 +11583,18 @@ fn apply_time_filter(
         let (start, end) = inner.split_once(',').ok_or_else(|| {
             LogsqlError::malformed(format!("LogsQL time range requires two bounds: {value:?}"))
         })?;
-        let mut start = parse_absolute_time(start.trim(), timestamp_unit)?;
-        let mut end = parse_absolute_time(end.trim(), timestamp_unit)?;
-        if !start_inclusive {
-            start = start.checked_add(1).ok_or_else(|| {
-                LogsqlError::malformed("exclusive LogsQL lower time bound overflows")
-            })?;
-        }
-        if !end_inclusive {
-            end = end.checked_sub(1).ok_or_else(|| {
-                LogsqlError::malformed("exclusive LogsQL upper time bound underflows")
-            })?;
-        }
+        let start = native_time_bound(
+            parse_absolute_time_ns(start.trim())?,
+            timestamp_unit,
+            true,
+            start_inclusive,
+        )?;
+        let end = native_time_bound(
+            parse_absolute_time_ns(end.trim())?,
+            timestamp_unit,
+            false,
+            end_inclusive,
+        )?;
         tighten_time_bounds(spec, Some(start), Some(end))?;
         return Ok(());
     }
@@ -11608,18 +11608,12 @@ fn apply_time_filter(
         let Some(bound) = value.strip_prefix(operator) else {
             continue;
         };
-        let mut bound = parse_absolute_time(bound.trim(), timestamp_unit)?;
-        if !inclusive {
-            bound = if lower {
-                bound.checked_add(1).ok_or_else(|| {
-                    LogsqlError::malformed("exclusive LogsQL lower time bound overflows")
-                })?
-            } else {
-                bound.checked_sub(1).ok_or_else(|| {
-                    LogsqlError::malformed("exclusive LogsQL upper time bound underflows")
-                })?
-            };
-        }
+        let bound = native_time_bound(
+            parse_absolute_time_ns(bound.trim())?,
+            timestamp_unit,
+            lower,
+            inclusive,
+        )?;
         return tighten_time_bounds(spec, lower.then_some(bound), (!lower).then_some(bound));
     }
 
@@ -11662,34 +11656,68 @@ fn split_time_offset(value: &str) -> Result<Option<(&str, i64)>, LogsqlError> {
     Ok(Some((window.trim_end(), offset)))
 }
 
-fn parse_absolute_time(value: &str, timestamp_unit: TimestampUnit) -> Result<i64, LogsqlError> {
+/// An absolute time bound as exact nanoseconds since the epoch: a bare
+/// integer in seconds, milliseconds, microseconds or nanoseconds (by
+/// magnitude, as for ingest), or an RFC 3339 time.
+fn parse_absolute_time_ns(value: &str) -> Result<i128, LogsqlError> {
     if value.is_empty() {
         return Err(LogsqlError::malformed(
             "LogsQL absolute time bound must not be empty",
         ));
     }
     if let Ok(value) = value.parse::<i64>() {
-        return Ok(normalize_integer_time(value, timestamp_unit));
+        let magnitude = value.unsigned_abs();
+        let scale: i128 = if magnitude < 100_000_000_000 {
+            1_000_000_000
+        } else if magnitude < 100_000_000_000_000 {
+            1_000_000
+        } else if magnitude < 100_000_000_000_000_000 {
+            1_000
+        } else {
+            1
+        };
+        return Ok(i128::from(value) * scale);
     }
     DateTime::parse_from_rfc3339(value)
-        .map(|datetime| micros_to_native(datetime.timestamp_micros(), timestamp_unit))
+        .map(|datetime| {
+            i128::from(datetime.timestamp()) * 1_000_000_000
+                + i128::from(datetime.timestamp_subsec_nanos())
+        })
         .map_err(|error| {
             LogsqlError::malformed(format!("invalid LogsQL absolute time {value:?}: {error}"))
         })
 }
 
-fn normalize_integer_time(timestamp: i64, timestamp_unit: TimestampUnit) -> i64 {
-    let magnitude = timestamp.unsigned_abs();
-    let micros = if magnitude < 100_000_000_000 {
-        timestamp.saturating_mul(1_000_000)
-    } else if magnitude < 100_000_000_000_000 {
-        timestamp.saturating_mul(1_000)
-    } else if magnitude < 100_000_000_000_000_000 {
-        timestamp
-    } else {
-        timestamp / 1_000
+/// The inclusive stored-unit bound for a comparison with an exact instant
+/// (#252): a lower bound rounds up and an upper bound down, so a bound
+/// between two stored ticks keeps exactly the rows on its side, before 1970
+/// as after; an exclusive bound on a tick steps past it.
+fn native_time_bound(
+    ns: i128,
+    timestamp_unit: TimestampUnit,
+    lower: bool,
+    inclusive: bool,
+) -> Result<i64, LogsqlError> {
+    let unit: i128 = match timestamp_unit {
+        TimestampUnit::Milliseconds => 1_000_000,
+        TimestampUnit::Microseconds => 1_000,
     };
-    micros_to_native(micros, timestamp_unit)
+    let floor = ns.div_euclid(unit);
+    let exact = ns.rem_euclid(unit) == 0;
+    let ceil = if exact { floor } else { floor + 1 };
+    let bound = match (lower, inclusive) {
+        (true, true) => ceil,
+        (true, false) => floor + 1,
+        (false, true) => floor,
+        (false, false) => ceil - 1,
+    };
+    i64::try_from(bound).map_err(|_| {
+        LogsqlError::malformed(if lower {
+            "LogsQL lower time bound is out of range"
+        } else {
+            "LogsQL upper time bound is out of range"
+        })
+    })
 }
 
 fn tighten_time_bounds(
@@ -12560,6 +12588,40 @@ mod tests {
         let milliseconds =
             parse_at("_time:>=1800000001000000", TimestampUnit::Milliseconds, 0).unwrap();
         assert_eq!(milliseconds.spec.ts_min, Some(1_800_000_001_000));
+    }
+
+    /// A bound between two stored ticks keeps exactly the rows on its side,
+    /// on millisecond tables and before 1970 (#252).
+    #[test]
+    fn sub_unit_bounds_round_toward_their_side() {
+        let range = |query: &str, unit| {
+            let plan = parse_at(query, unit, 0).unwrap();
+            (plan.spec.ts_min, plan.spec.ts_max)
+        };
+        let ms = TimestampUnit::Milliseconds;
+        // 1970-01-01T00:00:00.0005Z is 500 µs: between ticks 0 and 1 ms.
+        assert_eq!(range("_time:>=1970-01-01T00:00:00.0005Z", ms).0, Some(1));
+        assert_eq!(range("_time:>1970-01-01T00:00:00.0005Z", ms).0, Some(1));
+        assert_eq!(range("_time:<=1970-01-01T00:00:00.0005Z", ms).1, Some(0));
+        assert_eq!(range("_time:<1970-01-01T00:00:00.0005Z", ms).1, Some(0));
+        assert_eq!(
+            range(
+                "_time:[1970-01-01T00:00:00.0005Z, 1970-01-01T00:00:00.0025Z)",
+                ms
+            ),
+            (Some(1), Some(2))
+        );
+        // On a tick, exclusive bounds step past it.
+        assert_eq!(range("_time:>1970-01-01T00:00:00.001Z", ms).0, Some(2));
+        assert_eq!(range("_time:<1970-01-01T00:00:00.001Z", ms).1, Some(0));
+        // Before 1970: -0.5 ms lies between ticks -1 and 0.
+        assert_eq!(range("_time:>=1969-12-31T23:59:59.9995Z", ms).0, Some(0));
+        assert_eq!(range("_time:<=1969-12-31T23:59:59.9995Z", ms).1, Some(-1));
+        // Nanosecond integers keep their sub-microsecond part.
+        assert_eq!(
+            range("_time:>1800000001000000500", TimestampUnit::Microseconds).0,
+            Some(1_800_000_001_000_001)
+        );
     }
 
     #[test]

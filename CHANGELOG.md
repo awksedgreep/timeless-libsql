@@ -58,6 +58,11 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   server in a workspace build. The logs server now enables it itself. The
   classes are Unicode-aware, unlike RE2's ASCII ones; the LogsQL feature
   matrix says so (#251).
+- LogsQL absolute time bounds finer than a table's unit (`…:00.0005Z` on a
+  millisecond table) were truncated before the open/closed adjustment,
+  toward zero before 1970, so a bound could drop a row on its side or keep
+  one past it. Bounds are now rounded toward their side from the exact
+  instant, nanosecond integers included (#252).
 ## [0.11.7] — 2026-12-05
 
 ### Fixed
