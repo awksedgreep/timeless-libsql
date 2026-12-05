@@ -211,7 +211,11 @@ pub(crate) struct ShadowSpanStore {
     stats_counter_sql: String,
     stats_fallback_sql: String,
     initialize_stats_sql: String,
+    /// Every block insert or delete goes through `adjust_stats_sql`, which
+    /// also advances `block_gen` in `_meta`: the generation other engines
+    /// on this table compare to notice the change (#263).
     adjust_stats_sql: String,
+    generation_sql: String,
     stats_fallback: Mutex<Option<SpanStorageStats>>,
     save_meta_sql: String,
     load_meta_sql: String,
@@ -336,8 +340,11 @@ impl ShadowSpanStore {
                  ('stats_optimize_source_entries',?3),('stats_optimize_source_bytes',?4), \
                  ('stats_duration_bounded_blocks',?5),('stats_term_rows',?6), \
                  ('stats_trace_index_rows',?7),('stats_attribute_bloom_rows',?8), \
-                 ('stats_attribute_bloom_bytes',?9) \
+                 ('stats_attribute_bloom_bytes',?9),('block_gen',1) \
                  ON CONFLICT(k) DO UPDATE SET v=CAST(v AS INTEGER)+excluded.v"
+            ),
+            generation_sql: format!(
+                "SELECT COALESCE((SELECT CAST(v AS INTEGER) FROM {meta} WHERE k='block_gen'), 0)"
             ),
             stats_fallback: Mutex::new(None),
             save_meta_sql: format!("INSERT OR REPLACE INTO {meta} (k, v) VALUES (?1, ?2)"),
@@ -1210,5 +1217,19 @@ impl SpanBlockStore for ShadowSpanStore {
         stmt.query_row([key], |r| r.get::<_, Vec<u8>>(0))
             .optional()
             .map_err(|e| format!("meta load ({key:?}) failed: {e}"))
+    }
+
+    fn rolls_back_with_host(&self) -> bool {
+        true
+    }
+
+    fn generation(&self) -> Result<Option<i64>, String> {
+        let conn = Self::conn()?;
+        let generation = conn
+            .prepare_cached(&self.generation_sql)
+            .map_err(|e| format!("prepare span block generation read failed: {e}"))?
+            .query_row([], |row| row.get(0))
+            .map_err(|e| format!("span block generation read failed: {e}"))?;
+        Ok(Some(generation))
     }
 }

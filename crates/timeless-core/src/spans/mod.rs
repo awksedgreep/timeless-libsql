@@ -440,4 +440,23 @@ pub trait SpanBlockStore: Send + Sync {
     /// Small key/value config persistence (ts unit, schema version).
     fn save_meta(&self, key: &str, value: &[u8]) -> Result<(), String>;
     fn load_meta(&self, key: &str) -> Result<Option<Vec<u8>>, String>;
+
+    /// A counter every block change advances, shared by every engine on
+    /// the same storage. An engine plans flush, optimize, prune and
+    /// retention from an in-memory index; when this has moved since its own
+    /// last write, another process (or attachment) changed the blocks and
+    /// the engine reloads the index before planning (#263, the spans twin
+    /// of #216). `None`, the default, means the store is private to one
+    /// engine.
+    fn generation(&self) -> Result<Option<i64>, String> {
+        Ok(None)
+    }
+
+    /// True when this store's writes, and so its generation, roll back
+    /// with a host transaction (the SQLite shadow stores). After a
+    /// rollback the engine then forgets the generation it recorded, which
+    /// another writer could reach again with a different change (#263).
+    fn rolls_back_with_host(&self) -> bool {
+        false
+    }
 }

@@ -353,6 +353,14 @@ pub trait BlockStore: Send + Sync {
     fn generation(&self) -> Result<Option<i64>, String> {
         Ok(None)
     }
+
+    /// True when this store's writes, and so its generation, roll back
+    /// with a host transaction (the SQLite shadow stores). After a
+    /// rollback the engine then forgets the generation it recorded, which
+    /// another writer could reach again with a different change (#263).
+    fn rolls_back_with_host(&self) -> bool {
+        false
+    }
 }
 
 /// The furthest ahead a retention high water may sit: a day past the wall

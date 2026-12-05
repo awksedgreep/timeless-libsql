@@ -530,6 +530,10 @@ pub struct SpanBlockEngine {
     /// In-memory metadata index of every persisted block; optimize()
     /// and prune() plan from this, the query path asks the store.
     index: Mutex<Vec<IndexEntry>>,
+    /// The store generation `index` matches (see
+    /// [`SpanBlockStore::generation`]); `None` forces a reload at the next
+    /// planned write.
+    index_generation: Mutex<Option<i64>>,
     /// True between txn_begin and txn_commit/txn_rollback; an atomic
     /// so the no-transaction fast path costs one load.
     txn_active: AtomicBool,
@@ -558,6 +562,30 @@ impl SpanBlockEngine {
     /// xCreate/xConnect — the calling thread already holds the host
     /// connection.
     pub fn new(store: Box<dyn SpanBlockStore>, config: SpanEngineConfig) -> Result<Self, String> {
+        let index = Self::load_index(store.as_ref())?;
+        let generation = store.generation()?;
+
+        let auto_optimize_seed = config.auto_optimize_interval_flushes;
+        Ok(SpanBlockEngine {
+            store,
+            config,
+            transition: RwLock::new(()),
+            buffer: Mutex::new(Vec::new()),
+            index: Mutex::new(index),
+            index_generation: Mutex::new(generation),
+            txn_active: AtomicBool::new(false),
+            txn: Mutex::new(TxnJournal::default()),
+            retention_native: AtomicI64::new(0),
+            retention_floor: AtomicI64::new(i64::MIN),
+            flushes_since_auto_optimize: AtomicUsize::new(0),
+            auto_optimize_interval: AtomicUsize::new(auto_optimize_seed),
+            query_profile: SpanQueryProfile::default(),
+            optimize_profile: SpanOptimizeProfile::default(),
+        })
+    }
+
+    /// Every persisted block's index entry, with its status partition.
+    fn load_index(store: &dyn SpanBlockStore) -> Result<Vec<IndexEntry>, String> {
         let scanned = store.scan()?;
 
         // Partition derivation: which blocks carry each of the three
@@ -574,7 +602,7 @@ impl SpanBlockEngine {
                 e.1 = st;
             }
         }
-        let index = scanned
+        Ok(scanned
             .into_iter()
             .map(|(meta, loc)| IndexEntry {
                 meta,
@@ -584,24 +612,50 @@ impl SpanBlockEngine {
                     _ => None,
                 },
             })
-            .collect();
+            .collect())
+    }
 
-        let auto_optimize_seed = config.auto_optimize_interval_flushes;
-        Ok(SpanBlockEngine {
-            store,
-            config,
-            transition: RwLock::new(()),
-            buffer: Mutex::new(Vec::new()),
-            index: Mutex::new(index),
-            txn_active: AtomicBool::new(false),
-            txn: Mutex::new(TxnJournal::default()),
-            retention_native: AtomicI64::new(0),
-            retention_floor: AtomicI64::new(i64::MIN),
-            flushes_since_auto_optimize: AtomicUsize::new(0),
-            auto_optimize_interval: AtomicUsize::new(auto_optimize_seed),
-            query_profile: SpanQueryProfile::default(),
-            optimize_profile: SpanOptimizeProfile::default(),
-        })
+    /// Reload the index if another engine changed the stored blocks since
+    /// this one last looked. Call with the transition lock held, before
+    /// planning any write: planning from a stale index deleted blocks
+    /// another process had just written (reusing a pruned id) and failed
+    /// optimize on blocks it had already removed (#263).
+    fn refresh_index_if_stale(&self) -> Result<(), String> {
+        let Some(current) = self.store.generation()? else {
+            return Ok(());
+        };
+        let mut seen = self
+            .index_generation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if *seen == Some(current) {
+            return Ok(());
+        }
+        let index = Self::load_index(self.store.as_ref())?;
+        *self.index_lock() = index;
+        *seen = Some(current);
+        Ok(())
+    }
+
+    /// Record that the index matches the store after this engine's own
+    /// write, so it does not reload for a change it made itself.
+    fn note_own_write(&self) -> Result<(), String> {
+        let current = self.store.generation()?;
+        *self
+            .index_generation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = current;
+        Ok(())
+    }
+
+    /// A host rollback also rolls the stored generation back, and another
+    /// writer could then advance it to the number this engine last
+    /// recorded; forget it so the next planned write reloads.
+    fn forget_index_generation(&self) {
+        *self
+            .index_generation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     pub fn config(&self) -> &SpanEngineConfig {
@@ -805,6 +859,9 @@ impl SpanBlockEngine {
     }
 
     fn rollback_txn_frame(&self, frame: &mut TxnFrame) {
+        if self.store.rolls_back_with_host() {
+            self.forget_index_generation();
+        }
         if let Some(retention) = frame.retention_before.take() {
             self.retention_native.store(retention, Ordering::Relaxed);
         }
@@ -964,6 +1021,7 @@ impl SpanBlockEngine {
 
     fn flush_inner(&self) -> Result<usize, String> {
         let _transition = self.transition_write();
+        self.refresh_index_if_stale()?;
         // Transition is already exclusive; journal before buffer/index, then hold
         // the buffer lock for the whole flush (single-threaded in
         // the vtab anyway; correctness is free). The buffer stays
@@ -1043,6 +1101,9 @@ impl SpanBlockEngine {
         }
         let n = buf.len();
         buf.clear();
+        drop(buf);
+        drop(j);
+        self.note_own_write()?;
         Ok(n)
     }
 
@@ -1173,6 +1234,7 @@ impl SpanBlockEngine {
         max_entries: Option<usize>,
     ) -> Result<SpanDurationBackfillOutcome, String> {
         let _transition = self.transition_write();
+        self.refresh_index_if_stale()?;
         let candidates = self.store.blocks_missing_duration_bounds()?;
         if candidates.is_empty() {
             return Ok(SpanDurationBackfillOutcome::default());
@@ -1213,6 +1275,7 @@ impl SpanBlockEngine {
             updates.push((*location, span_duration_bounds(&entries)?));
         }
         self.store.update_duration_bounds(&updates)?;
+        self.note_own_write()?;
 
         Ok(SpanDurationBackfillOutcome {
             blocks: updates.len() as u64,
@@ -1448,6 +1511,7 @@ impl SpanBlockEngine {
 
     fn optimize_inner(&self, max_entries: Option<usize>) -> Result<SpanOptimizeOutcome, String> {
         let _transition = self.transition_write();
+        self.refresh_index_if_stale()?;
         let candidates: Vec<IndexEntry> = self
             .index_lock()
             .iter()
@@ -1593,6 +1657,7 @@ impl SpanBlockEngine {
             },
         )?;
         drop(j);
+        self.note_own_write()?;
         self.persist_compression_totals(
             outcome.raw_input_bytes,
             outcome.raw_output_bytes,
@@ -1727,6 +1792,12 @@ impl SpanBlockEngine {
         if retention == 0 {
             return Ok(0);
         }
+        // The high water comes from the index: bring it up to date first
+        // (prune refreshes again under the same rule).
+        {
+            let _transition = self.transition_write();
+            self.refresh_index_if_stale()?;
+        }
         let Some(high_water) = self.ts_range().1 else {
             return Ok(0); // empty
         };
@@ -1750,6 +1821,7 @@ impl SpanBlockEngine {
 
     pub fn prune(&self, cutoff: i64) -> Result<usize, String> {
         let _transition = self.transition_write();
+        self.refresh_index_if_stale()?;
         // Transition is already exclusive; journal before buffer/index. Same
         // prefix-snapshot trick as flush: the buffer retain may drop
         // PRE-txn spans and shifts positions, so preserve
@@ -1792,6 +1864,8 @@ impl SpanBlockEngine {
             }
             index.retain(|e| e.meta.ts_max >= cutoff);
         }
+        drop(j);
+        self.note_own_write()?;
         Ok(victims.len())
     }
 
@@ -1803,6 +1877,7 @@ impl SpanBlockEngine {
     /// number of spans removed from blocks.
     pub fn prune_after(&self, cutoff: i64) -> Result<usize, String> {
         let _transition = self.transition_write();
+        self.refresh_index_if_stale()?;
         let mut j = self.txn_guard();
         {
             let mut buf = self.buffer_lock();
@@ -1885,6 +1960,7 @@ impl SpanBlockEngine {
             },
         )?;
         drop(j);
+        self.note_own_write()?;
         Ok(removed_spans)
     }
 

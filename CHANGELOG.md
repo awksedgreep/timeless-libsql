@@ -14,6 +14,18 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
 
 ## [Unreleased]
 
+### Fixed
+
+- Traces: another process or ATTACH alias that flushed, pruned or optimized
+  the same table left this connection's block index stale. Block ids are
+  reused, so a later `prune:`, or retention after a flush, deleted the other
+  writer's fresh spans, and optimize failed reading blocks it had already
+  removed. The span store now keeps a block generation in `_meta`, as logs
+  has since #216. The engine reloads its index before planning when the
+  generation has moved. Logs and traces also stop trusting the generation
+  they recorded inside a rolled-back transaction, which another writer could
+  reach again (#263).
+
 ## [0.11.8] — 2026-12-05
 
 ### Changed

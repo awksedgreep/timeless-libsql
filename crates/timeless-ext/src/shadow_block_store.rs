@@ -661,6 +661,10 @@ impl BlockStore for ShadowBlockStore {
         Ok(())
     }
 
+    fn rolls_back_with_host(&self) -> bool {
+        true
+    }
+
     fn generation(&self) -> Result<Option<i64>, String> {
         let conn = Self::conn()?;
         let generation = conn

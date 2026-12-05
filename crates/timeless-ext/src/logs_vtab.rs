@@ -2751,4 +2751,52 @@ mod schema_tests {
             .execute_batch("INSERT INTO logs(logs) VALUES ('prune-after:soon')")
             .is_err());
     }
+
+    /// After a rollback the engine must not trust the generation it recorded
+    /// inside the rolled-back transaction: another engine on the same file
+    /// (an ATTACH alias here) can reach that number with a different change,
+    /// and planning from the unreloaded index misses its block (#263).
+    #[test]
+    fn a_rollback_forgets_the_recorded_block_generation() {
+        let path = std::env::temp_dir().join(format!(
+            "timeless-log-generation-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db = Connection::open(&path).unwrap();
+        crate::register_telemetry(&db).unwrap();
+        db.execute_batch(
+            "CREATE VIRTUAL TABLE logs USING timeless_logs;
+             INSERT INTO logs(ts, level, message) VALUES (5000000, 'info', 'keep');
+             INSERT INTO logs(logs) VALUES ('flush');",
+        )
+        .unwrap();
+        db.execute("ATTACH DATABASE ?1 AS b", [path.to_str().unwrap()])
+            .unwrap();
+        db.execute_batch(
+            "BEGIN;
+             INSERT INTO main.logs(ts, level, message) VALUES (2000, 'info', 'rolled');
+             INSERT INTO main.logs(logs) VALUES ('flush');
+             ROLLBACK;
+             INSERT INTO b.logs(ts, level, message) VALUES (1500, 'info', 'old');
+             INSERT INTO b.logs(logs) VALUES ('flush');
+             INSERT INTO main.logs(logs) VALUES ('prune:2000');",
+        )
+        .unwrap();
+        let messages: String = db
+            .query_row(
+                "SELECT group_concat(message) FROM (SELECT message FROM b.logs ORDER BY ts)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(messages, "keep");
+        drop(db);
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
 }

@@ -2969,4 +2969,73 @@ mod or_plan_tests {
             .unwrap();
         assert_eq!(starts, "1000,2000");
     }
+
+    /// A second engine on the same file (an ATTACH alias here; another
+    /// process behaves the same) prunes and flushes, reusing a block id.
+    /// The first engine must reload its index before planning, or its
+    /// prune deletes the other engine's fresh block (#263). After a
+    /// rollback it must not trust the generation it recorded inside the
+    /// rolled-back transaction, which the other engine can reach again.
+    #[test]
+    fn a_stale_index_reloads_before_prune() {
+        let path = std::env::temp_dir().join(format!(
+            "timeless-trace-stale-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db = Connection::open(&path).unwrap();
+        crate::register_telemetry(&db).unwrap();
+        let span = |schema: &str, n: i64, start: i64| {
+            db.execute(
+                &format!(
+                    "INSERT INTO {schema}.traces (trace_id, span_id, name, service, kind, status, start_ts, duration_ns) \
+                     VALUES (?1, ?2, 'op', 'svc', 'server', 'ok', ?3, 1)"
+                ),
+                rusqlite::params![format!("{n:032x}"), format!("{n:016x}"), start],
+            )
+            .unwrap();
+        };
+        db.execute_batch("CREATE VIRTUAL TABLE traces USING timeless_traces;")
+            .unwrap();
+        span("main", 1, 1_000);
+        db.execute_batch("INSERT INTO traces(traces) VALUES ('flush');")
+            .unwrap();
+        db.execute("ATTACH DATABASE ?1 AS b", [path.to_str().unwrap()])
+            .unwrap();
+        db.execute_batch("INSERT INTO b.traces(traces) VALUES ('prune:1000000');")
+            .unwrap();
+        span("b", 2, 5_000_000);
+        db.execute_batch("INSERT INTO b.traces(traces) VALUES ('flush');")
+            .unwrap();
+        db.execute_batch("INSERT INTO main.traces(traces) VALUES ('prune:20000');")
+            .unwrap();
+        let starts = |db: &Connection| -> String {
+            db.query_row(
+                "SELECT group_concat(start_ts) FROM (SELECT start_ts FROM b.traces ORDER BY start_ts)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(starts(&db), "5000000");
+
+        // Rolled-back flush on main, then b reaches the same generation.
+        db.execute_batch("BEGIN;").unwrap();
+        span("main", 3, 2_000);
+        db.execute_batch("INSERT INTO main.traces(traces) VALUES ('flush'); ROLLBACK;")
+            .unwrap();
+        span("b", 4, 1_500);
+        db.execute_batch("INSERT INTO b.traces(traces) VALUES ('flush');")
+            .unwrap();
+        db.execute_batch("INSERT INTO main.traces(traces) VALUES ('prune:2000');")
+            .unwrap();
+        assert_eq!(starts(&db), "5000000");
+        drop(db);
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
 }

@@ -1030,6 +1030,15 @@ impl BlockEngine {
     }
 
     fn rollback_txn_frame(&self, frame: &mut TxnFrame) {
+        // The host rollback also rolls the stored generation back, and
+        // another writer could advance it to the number this engine last
+        // recorded: forget it so the next planned write reloads.
+        if self.store.rolls_back_with_host() {
+            *self
+                .index_generation
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+        }
         if let Some(retention) = frame.retention_before.take() {
             self.retention_native.store(retention, Ordering::Relaxed);
         }

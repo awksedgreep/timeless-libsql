@@ -22,6 +22,10 @@ struct MemInner {
     /// the `_trace_blocks` shadow table's in-memory shape.
     traces: HashMap<[u8; 16], BTreeSet<i64>>,
     meta_kv: HashMap<String, Vec<u8>>,
+    /// Advanced by every block change (see
+    /// [`SpanBlockStore::generation`]), so engines sharing one store
+    /// notice each other's writes.
+    generation: i64,
 }
 
 #[derive(Default)]
@@ -44,6 +48,7 @@ impl MemSpanStore {
         duration_bounds: Option<SpanDurationBounds>,
     ) -> BlockLoc {
         inner.next_id += 1;
+        inner.generation += 1;
         let id = inner.next_id;
         inner
             .blocks
@@ -60,6 +65,7 @@ impl MemSpanStore {
     /// Remove blocks and their posting-list AND trace-index entries
     /// together — the never-dangle contract the SQL store honors.
     fn remove_ids(inner: &mut MemInner, ids: &[i64]) {
+        inner.generation += 1;
         for id in ids {
             inner.blocks.remove(id);
         }
@@ -340,5 +346,9 @@ impl SpanBlockStore for MemSpanStore {
 
     fn load_meta(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
         Ok(self.lock().meta_kv.get(key).cloned())
+    }
+
+    fn generation(&self) -> Result<Option<i64>, String> {
+        Ok(Some(self.lock().generation))
     }
 }

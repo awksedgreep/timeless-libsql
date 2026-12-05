@@ -294,6 +294,9 @@ impl SpanBlockStore for SpyStore {
     fn load_meta(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
         self.inner.load_meta(key)
     }
+    fn generation(&self) -> Result<Option<i64>, String> {
+        self.inner.generation()
+    }
 }
 
 fn status_terms_of(terms: &[String]) -> Vec<&String> {
@@ -2273,4 +2276,44 @@ fn retention_ignores_a_far_future_span() {
         .collect();
     names.sort();
     assert_eq!(names, ["recent", "stray"]);
+}
+
+/// Two engines on one store (two processes on one file): each one's writes
+/// must be seen by the other before it plans a write. A stale index made
+/// optimize read a block the other engine had pruned, and prune and
+/// retention plan from blocks that no longer exist (#263).
+#[test]
+fn an_engine_reloads_its_index_after_another_engine_writes() {
+    let shared = Arc::new(MemSpanStore::new());
+    let spy = |s: &Arc<MemSpanStore>| SpyStore {
+        inner: Arc::clone(s),
+        reads: Arc::new(AtomicUsize::new(0)),
+        cancelled: Arc::new(AtomicBool::new(false)),
+        put_terms: Arc::new(Mutex::new(Vec::new())),
+        replace_terms: Arc::new(Mutex::new(Vec::new())),
+    };
+    let a = SpanBlockEngine::new(Box::new(spy(&shared)), auto_config(0, 100)).unwrap();
+    let b = SpanBlockEngine::new(Box::new(spy(&shared)), auto_config(0, 100)).unwrap();
+    for (n, ts) in [(1u8, 100), (2, 101)] {
+        a.push(span(1, n, None, "old", "svc", 1, 0, ts, &[]))
+            .unwrap();
+        a.flush().unwrap();
+    }
+    // b was built before a's blocks existed; it must still prune them.
+    assert_eq!(b.prune(200).unwrap(), 2);
+    b.push(span(2, 3, None, "fresh", "svc", 1, 0, 10_000, &[]))
+        .unwrap();
+    b.flush().unwrap();
+    // a's index still lists the two pruned blocks: optimize must not read
+    // them, and prune must see b's fresh block, not delete anything stale.
+    a.optimize().unwrap();
+    assert_eq!(a.prune(200).unwrap(), 0);
+    let names: Vec<String> = a
+        .query(&full_range_query())
+        .unwrap()
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert_eq!(names, vec!["fresh".to_string()]);
+    assert_eq!(a.ts_range(), (Some(10_000), Some(10_000)));
 }
