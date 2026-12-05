@@ -2043,6 +2043,11 @@ impl ChunkStore for ShadowTableStore {
         self.label_index.label_values(&conn, metric, key)
     }
 
+    fn label_value_hints(&self, metric: Option<&str>, key: &str) -> Result<Vec<String>, String> {
+        let conn = Self::conn()?;
+        self.label_index.label_value_hints(&conn, metric, key)
+    }
+
     fn label_names(&self, metric: Option<&str>) -> Result<Vec<String>, String> {
         let conn = Self::conn()?;
         self.label_index.label_names(&conn, metric)

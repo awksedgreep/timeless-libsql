@@ -14,6 +14,17 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
 
 ## [Unreleased]
 
+### Fixed
+
+- 0.11.3 read a regex matcher's label values within the queried metric
+  (#185), which made a selective regex query about 4.7 times slower when
+  the metric held most of the table: 0.89 ms became 4.2 ms over 12,000
+  series. The values are read within the metric only when the key has more
+  than four values table-wide per series of the metric; otherwise the
+  table-wide list, one index scan, is the hint again. A narrow metric
+  beside a wide one keeps the 0.11.3 gain (9.3 ms to 0.11 ms for 50 series
+  beside 100,000 hosts).
+
 ## [0.11.3] — 2026-12-05
 
 ### Fixed

@@ -381,6 +381,12 @@ pub trait ChunkStore: Send + Sync {
         Err("store does not keep a label index".to_string())
     }
 
+    /// Values `key` may take within `metric`, for narrowing a regex
+    /// matcher: any superset of `label_values(metric, key)` is correct.
+    fn label_value_hints(&self, metric: Option<&str>, key: &str) -> Result<Vec<String>, String> {
+        self.label_values(metric, key)
+    }
+
     /// Label names, across every series or within `metric`, sorted; both
     /// include `__name__`.
     fn label_names(&self, _metric: Option<&str>) -> Result<Vec<String>, String> {

@@ -1795,6 +1795,14 @@ impl Engine {
             .map_err(|err| format!("failed to list label values: {err}"))
     }
 
+    /// Values `key` may take within `metric`, possibly more: a hint for
+    /// narrowing a regex matcher whose result is filtered again.
+    pub fn label_value_hints(&self, metric: Option<&str>, key: &str) -> EngineResult<Vec<String>> {
+        self.store
+            .label_value_hints(metric, key)
+            .map_err(|err| format!("failed to list label values: {err}"))
+    }
+
     /// Label names, across every series or within `metric`, sorted.
     pub fn label_names(&self, metric: Option<&str>) -> EngineResult<Vec<String>> {
         self.store

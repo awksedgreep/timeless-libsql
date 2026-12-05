@@ -1109,9 +1109,9 @@ const MAX_INDEXED_ALTERNATIVES: usize = 512;
 /// matches series without the label and cannot be narrowed this way; nor
 /// can a negative matcher. The result is only a hint: every matcher is
 /// still applied to the rows.
-/// `metric` scopes the values read to that metric's series: reading every
-/// value of the key across the table cost a narrow query as much as the
-/// table's widest metric (#185).
+/// `metric` scopes the values read to that metric's series when it is a
+/// small share of the table: reading every value of the key across the
+/// table cost a narrow query as much as the table's widest metric (#185).
 fn indexed_alternatives(
     engine: &Engine,
     metric: Option<&str>,
@@ -1126,7 +1126,7 @@ fn indexed_alternatives(
             continue;
         }
         let accepted: Vec<String> = engine
-            .label_values(metric, key)
+            .label_value_hints(metric, key)
             .map_err(module_err)?
             .into_iter()
             .filter(|value| regex.is_match(value))

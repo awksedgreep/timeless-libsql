@@ -38,6 +38,11 @@ pub(crate) const NAME_KEY: &str = "__name__";
 /// the metric's own series rows; above it, it probes posting lists.
 const DECODE_METRIC_ROWS_BELOW: i64 = 20_000;
 
+/// Decoding a metric's series row costs about this many reads of a label
+/// value from the index: a regex hint is read within its metric only when the
+/// key has more values table-wide than this many per series of the metric.
+const DECODE_COST_PER_VALUE: i64 = 4;
+
 /// Rows per multi-row statement: far below SQLITE_MAX_VARIABLE_NUMBER.
 const ROWS_PER_STATEMENT: usize = 4_000;
 
@@ -821,6 +826,48 @@ impl LabelIndex {
         .map_err(|e| format!("metric label values: {e}"))
     }
 
+    /// Values `key` may take within `metric`, for narrowing a regex
+    /// matcher: a superset is allowed, since every matcher is applied to the
+    /// rows afterwards. When the key has many more values table-wide than the
+    /// metric has series, the metric's own series are decoded (#185);
+    /// otherwise the table-wide value list, one index scan, is cheaper. That
+    /// list is read only up to the bound, so choosing costs no more than the
+    /// scoped read itself.
+    pub(crate) fn label_value_hints(
+        &self,
+        conn: &Connection,
+        metric: Option<&str>,
+        key: &str,
+    ) -> Result<Vec<String>, String> {
+        let Some(name) = metric else {
+            return self.values_of_key(conn, key);
+        };
+        if key == NAME_KEY {
+            return self.label_values(conn, metric, key);
+        }
+        let Some((_, series)) = self.label(conn, NAME_KEY, name)? else {
+            return Ok(Vec::new());
+        };
+        if series >= DECODE_METRIC_ROWS_BELOW {
+            return self.values_of_key(conn, key);
+        }
+        let bound = series.saturating_mul(DECODE_COST_PER_VALUE);
+        let values: Vec<String> = conn
+            .prepare_cached(&format!(
+                "SELECT value FROM {} WHERE key = ?1 AND series > 0 ORDER BY value LIMIT ?2",
+                self.labels
+            ))
+            .map_err(|e| format!("prepare label values: {e}"))?
+            .query_map(params![key, bound.saturating_add(1)], |r| r.get(0))
+            .map_err(|e| format!("label values: {e}"))?
+            .collect::<Result<_, _>>()
+            .map_err(|e| format!("label values: {e}"))?;
+        if values.len() as i64 > bound {
+            return self.label_values(conn, metric, key);
+        }
+        Ok(values)
+    }
+
     /// Label names, across every series or within `metric`, sorted; both
     /// include `__name__`.
     pub(crate) fn label_names(
@@ -1065,6 +1112,37 @@ mod tests {
                 .unwrap()
                 .len(),
             50
+        );
+    }
+
+    /// A regex hint reads within a metric that is a small share of the
+    /// table (#185), and takes the table-wide list, a superset, for one
+    /// that holds most of it.
+    #[test]
+    fn regex_hints_scope_only_a_small_metric() {
+        let (conn, index) = store();
+        add(&conn, &index, "narrow", &[("host", "n")]);
+        for i in 0..10 {
+            add(&conn, &index, "wide", &[("host", &format!("w{i}"))]);
+        }
+        let wide: Vec<String> = (0..10).map(|i| format!("w{i}")).collect();
+        let mut all = wide.clone();
+        all.insert(0, "n".to_owned());
+        let hints = |metric| index.label_value_hints(&conn, metric, "host").unwrap();
+        assert_eq!(hints(Some("narrow")), ["n"]);
+        assert_eq!(hints(Some("wide")), all);
+        assert_eq!(hints(None), all);
+        assert!(hints(Some("absent")).is_empty());
+        assert_eq!(hints(Some("wide")).len(), 11);
+        assert_eq!(
+            index.label_values(&conn, Some("wide"), "host").unwrap(),
+            wide
+        );
+        assert_eq!(
+            index
+                .label_value_hints(&conn, Some("narrow"), "__name__")
+                .unwrap(),
+            ["narrow"]
         );
     }
 }
