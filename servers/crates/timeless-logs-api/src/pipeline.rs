@@ -1591,7 +1591,7 @@ fn apply_unpack_logfmt_field(
 
 fn unpack_logfmt_destination_path(name: &str) -> Vec<String> {
     let path = name.split('.').map(str::to_owned).collect::<Vec<_>>();
-    if path.iter().all(|segment| !segment.is_empty()) {
+    if path.len() <= MAX_FIELD_PATH_DEPTH && path.iter().all(|segment| !segment.is_empty()) {
         path
     } else {
         vec![name.to_owned()]
@@ -6732,10 +6732,13 @@ fn merge_join_fields(
     let destination_path = if prefix.is_empty() {
         source_path.clone()
     } else {
-        format!("{prefix}{}", source_path.join("."))
-            .split('.')
-            .map(str::to_owned)
-            .collect()
+        let name = format!("{prefix}{}", source_path.join("."));
+        let path: Vec<String> = name.split('.').map(str::to_owned).collect();
+        if path.len() > MAX_FIELD_PATH_DEPTH {
+            vec![name]
+        } else {
+            path
+        }
     };
     if object_field_value(destination, &destination_path)
         .is_some_and(|existing| !projected_text(Some(existing)).is_empty())
@@ -8943,7 +8946,10 @@ fn copy_flattened_destination(name: String) -> (String, Vec<String>) {
     // Unlike an exact parsed empty field, a wildcard substitution may produce
     // a literal empty destination name. VictoriaLogs keeps that generated
     // column distinct from the canonical message field.
-    let path = name.split('.').map(str::to_owned).collect();
+    let path: Vec<String> = name.split('.').map(str::to_owned).collect();
+    if path.len() > MAX_FIELD_PATH_DEPTH {
+        return (name.clone(), vec![name]);
+    }
     (name, path)
 }
 
@@ -11002,6 +11008,14 @@ pub(crate) fn field_value<'a>(value: &'a Value, path: &[String]) -> Option<&'a V
     Some(current)
 }
 
+/// The most nested levels a field path may create in a row. Dotted names
+/// taken from log data split into nested objects, and one name of 60,000
+/// segments built an object deep enough that dropping or serialising it
+/// overflowed the stack and aborted the server (#209). Names from data
+/// deeper than this stay one flat field; a deeper path from the query is
+/// refused here.
+pub(crate) const MAX_FIELD_PATH_DEPTH: usize = 64;
+
 fn insert_path(
     object: &mut Map<String, Value>,
     path: &[String],
@@ -11010,6 +11024,12 @@ fn insert_path(
     let Some((last, parents)) = path.split_last() else {
         return Err("LogsQL projected field path is empty".into());
     };
+    if path.len() > MAX_FIELD_PATH_DEPTH {
+        return Err(format!(
+            "LogsQL field path has {} levels; at most {MAX_FIELD_PATH_DEPTH} are supported",
+            path.len()
+        ));
+    }
     let mut current = object;
     for parent in parents {
         let entry = current
@@ -16311,6 +16331,47 @@ mod tests {
             pack_logfmt_fields(vec![row], &all, limits, &cancelled).unwrap_err(),
             "LogsQL pipeline cancelled"
         );
+    }
+
+    /// A dotted name from log data splits into nested objects only up to
+    /// MAX_FIELD_PATH_DEPTH levels; deeper, it stays one flat field. One name
+    /// of 60,000 segments used to overflow the stack and abort the server
+    /// (#209). A path that deep from the query is refused.
+    #[test]
+    fn unpack_logfmt_keeps_a_too_deep_dotted_name_flat() {
+        let plan =
+            crate::logsql::parse_at("* | unpack_logfmt", TimestampUnit::Microseconds, 0).unwrap();
+        let [PipelineOp::UnpackLogfmt(spec)] = plan.pipeline.as_slice() else {
+            panic!("unexpected unpack_logfmt plan: {plan:?}");
+        };
+        let limits = PipelineLimits {
+            max_result_rows: 10,
+            max_state_items: 500,
+            max_state_bytes: 10_000_000,
+        };
+        let cancelled = AtomicBool::new(false);
+        let deep = vec!["a"; 60_000].join(".");
+        let fits = vec!["b"; MAX_FIELD_PATH_DEPTH].join(".");
+        let row = json!({"_msg": format!("{deep}=1 {fits}=2")});
+        let rows = unpack_logfmt_fields(
+            vec![row],
+            spec,
+            TimestampUnit::Microseconds,
+            limits,
+            &cancelled,
+        )
+        .unwrap();
+        assert_eq!(rows[0][deep.as_str()], "1");
+        let mut nested = &rows[0];
+        for _ in 0..MAX_FIELD_PATH_DEPTH {
+            nested = &nested["b"];
+        }
+        assert_eq!(*nested, "2");
+        drop(rows);
+
+        let mut object = Map::new();
+        let too_deep = vec!["c".to_string(); MAX_FIELD_PATH_DEPTH + 1];
+        assert!(insert_path(&mut object, &too_deep, json!(1)).is_err());
     }
 
     #[test]

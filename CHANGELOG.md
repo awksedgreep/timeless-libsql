@@ -31,6 +31,12 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   sort that finishes whatever the order, with the same results as before
   for consistent values, and a panic in any logs read fails only that
   request (#208).
+- `unpack_logfmt`, `unpack_syslog`, `copy` and `join` split dotted names
+  taken from log data into nested fields with no depth limit, so one log
+  line with a key of 60,000 dotted segments overflowed the stack and
+  aborted the logs server. A name from data deeper than 64 levels now stays
+  one flat field, and a deeper path written in the query is refused
+  (#209).
 
 ## [0.11.4] — 2026-12-05
 
