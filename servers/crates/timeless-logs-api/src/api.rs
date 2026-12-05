@@ -1860,15 +1860,20 @@ fn parse_line(
         .as_ref()
         .map(|value| parse_ingest_time(value, timestamp_unit))
         .unwrap_or_else(|| now(timestamp_unit));
-    // Open vocabulary collapses to "info" (documented): severities
-    // outside the eight Timeless values — "trace", "verbose", typos —
-    // stay queryable instead of dropping the row. Only exact matches
-    // round-trip; use the typed metadata for anything finer.
-    let severity = object
-        .remove("level")
-        .map(value_to_string)
-        .map(|level| canonical_severity(&level))
-        .unwrap_or("info");
+    // Severity names match case-insensitively, with common aliases and
+    // syslog numbers 0-7. Anything else collapses to "info" (documented)
+    // so the row stays queryable, and keeps its source value as
+    // `level_original` instead of losing it (#237).
+    let severity = match object.remove("level") {
+        None => "info",
+        Some(raw) => match canonical_severity_value(&raw) {
+            Some(severity) => severity,
+            None => {
+                object.entry("level_original").or_insert(raw);
+                "info"
+            }
+        },
+    };
     let level = level_number(severity);
 
     // Logs batch v1 preserves the canonical typed object. The extension
@@ -1902,17 +1907,45 @@ fn level_number(level: &str) -> u8 {
     }
 }
 
-fn canonical_severity(level: &str) -> &'static str {
+fn canonical_severity_value(level: &Value) -> Option<&'static str> {
     match level {
-        "debug" => "debug",
+        Value::String(level) => canonical_severity(level),
+        Value::Number(number) => number.as_u64().and_then(syslog_severity),
+        _ => None,
+    }
+}
+
+/// Syslog severity numbers (RFC 5424).
+fn syslog_severity(number: u64) -> Option<&'static str> {
+    Some(match number {
+        0 => "emergency",
+        1 => "alert",
+        2 => "critical",
+        3 => "error",
+        4 => "warning",
+        5 => "notice",
+        6 => "info",
+        7 => "debug",
+        _ => return None,
+    })
+}
+
+fn canonical_severity(level: &str) -> Option<&'static str> {
+    let level = level.trim();
+    if let Ok(number) = level.parse::<u64>() {
+        return syslog_severity(number);
+    }
+    Some(match level.to_ascii_lowercase().as_str() {
+        "info" | "information" | "informational" => "info",
+        "debug" | "dbg" | "trace" | "verbose" => "debug",
         "notice" => "notice",
         "warning" | "warn" => "warning",
-        "error" => "error",
-        "critical" => "critical",
+        "error" | "err" => "error",
+        "critical" | "crit" | "fatal" => "critical",
         "alert" => "alert",
-        "emergency" => "emergency",
-        _ => "info",
-    }
+        "emergency" | "emerg" | "panic" => "emergency",
+        _ => return None,
+    })
 }
 
 fn parse_ingest_time(value: &Value, timestamp_unit: TimestampUnit) -> i64 {
@@ -2152,5 +2185,42 @@ mod tests {
         assert_eq!(rest[0].message, "c");
         let (none, _) = parse_ndjson_lines(&mut lines, "_msg", "_time", unit, 2);
         assert!(none.is_empty());
+    }
+
+    /// Severities match case-insensitively, with aliases and syslog numbers;
+    /// an unrecognized source value is kept as `level_original` (#237).
+    #[test]
+    fn ingest_severities_are_case_insensitive_and_keep_the_original() {
+        let body = [
+            r#"{"level":"ERROR"}"#,
+            r#"{"level":"Warn"}"#,
+            r#"{"level":"fatal"}"#,
+            r#"{"level":"trace"}"#,
+            r#"{"level":3}"#,
+            r#"{"level":"error"}"#,
+            r#"{"level":"chatty"}"#,
+        ]
+        .join("\n");
+        let (entries, errors) = parse_ndjson(&body, "_msg", "_time", TimestampUnit::Microseconds);
+        assert_eq!(errors, 0);
+        let got: Vec<(&str, serde_json::Value)> = entries
+            .iter()
+            .map(|entry| {
+                let fields: serde_json::Value = serde_json::from_str(&entry.metadata_json).unwrap();
+                (entry.severity.as_str(), fields["level_original"].clone())
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("error", serde_json::Value::Null),
+                ("warning", serde_json::Value::Null),
+                ("critical", serde_json::Value::Null),
+                ("debug", serde_json::Value::Null),
+                ("error", serde_json::Value::Null),
+                ("error", serde_json::Value::Null),
+                ("info", json!("chatty")),
+            ]
+        );
     }
 }

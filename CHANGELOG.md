@@ -30,6 +30,11 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   match overlapping an earlier hit that failed the word-boundary check, so
   `"ab-ab"` did not match `xab-ab-ab`. Every overlapping hit is tried, as in
   VictoriaLogs (#236).
+- Logs ingest mapped only exact lowercase severity names: `ERROR`, `Warn`,
+  `fatal`, `crit`, `trace` or a syslog number were all stored as `info`,
+  and the source value was dropped. `level` now matches case-insensitively,
+  with common aliases and syslog numbers 0-7; an unrecognized value is still
+  stored as `info` but kept as `level_original` (#237).
 
 ## [0.11.6] — 2026-12-05
 

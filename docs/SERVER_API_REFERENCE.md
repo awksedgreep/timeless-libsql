@@ -447,6 +447,10 @@ and `_time`). New server tables use epoch microseconds by default;
 The setting must match the persisted unit and never converts stored timestamps.
 Every other retained
 field remains typed/nested metadata, and all eight severities remain exact.
+The `level` field matches case-insensitively and accepts common aliases
+(`warn`, `err`, `crit`, `fatal`, `emerg`, `panic`, `trace`/`verbose`/`dbg` as
+debug, `information`) and syslog numbers 0-7. Any other value is stored as
+`info` and kept verbatim in the `level_original` field.
 A fully valid request returns 204; a partially valid request returns 200 with
 accepted/error counts. That response means admission to the bounded writer
 queue, not durability; call the flush route for the ordered barrier.
