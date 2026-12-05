@@ -1795,6 +1795,99 @@ impl SpanBlockEngine {
         Ok(victims.len())
     }
 
+    /// Delete every span that STARTS after `cutoff` (`start_ts > cutoff`):
+    /// the repair for a stray far-future span, which retention never
+    /// expires (#260). Buffered spans are dropped; a block wholly after the
+    /// cutoff is deleted, and one straddling it is rewritten with only its
+    /// older spans, in one journaled swap as optimize does. Returns the
+    /// number of spans removed from blocks.
+    pub fn prune_after(&self, cutoff: i64) -> Result<usize, String> {
+        let _transition = self.transition_write();
+        let mut j = self.txn_guard();
+        {
+            let mut buf = self.buffer_lock();
+            if let Some(j) = j.as_deref_mut() {
+                if j.buffer_mark > 0 {
+                    let mark = j.buffer_mark;
+                    j.saved.extend_from_slice(&buf[..mark]);
+                    j.buffer_mark = 0;
+                }
+            }
+            buf.retain(|e| e.start_ts <= cutoff);
+        }
+        let victims: Vec<IndexEntry> = self
+            .index_lock()
+            .iter()
+            .filter(|e| e.meta.ts_max > cutoff)
+            .copied()
+            .collect();
+        if victims.is_empty() {
+            return Ok(0);
+        }
+        let mut adds: Vec<EncodedSpanBlock> = Vec::new();
+        let mut add_duration_bounds = Vec::new();
+        let mut add_partitions: Vec<Option<u8>> = Vec::new();
+        let mut removed_spans = 0usize;
+        for victim in &victims {
+            if victim.meta.ts_min > cutoff {
+                removed_spans += victim.meta.entry_count as usize;
+                continue;
+            }
+            let mut entries = decode_span_block(&self.store.read_block(&victim.loc)?)?;
+            let before = entries.len();
+            entries.retain(|e| e.start_ts <= cutoff);
+            removed_spans += before - entries.len();
+            if entries.is_empty() {
+                continue;
+            }
+            let (data, meta) =
+                encode_span_block(&entries, CODEC_COLUMNAR_V2, self.config.zstd_level)?;
+            adds.push(EncodedSpanBlock {
+                meta,
+                data,
+                terms: extract_terms(&entries),
+                trace_ids: extract_trace_ids(&entries),
+                attribute_blooms: build_span_attribute_blooms(
+                    &entries,
+                    &self.config.attribute_indexes,
+                )?,
+            });
+            add_duration_bounds.push(span_duration_bounds(&entries)?);
+            add_partitions.push(victim.partition);
+        }
+        let removes: Vec<BlockLoc> = victims.iter().map(|e| e.loc).collect();
+        let add_metas: Vec<BlockMeta> = adds.iter().map(|b| b.meta).collect();
+        self.store.replace_blocks_with_duration_bounds(
+            &adds,
+            &add_duration_bounds,
+            &removes,
+            &mut |new_locs: &[BlockLoc]| {
+                let mut index = self.index_lock();
+                if let Some(j) = j.as_deref_mut() {
+                    for e in index.iter().filter(|e| removes.contains(&e.loc)) {
+                        if !j.added.remove(&e.loc.id) {
+                            j.removed.push(*e);
+                        }
+                    }
+                }
+                index.retain(|e| !removes.contains(&e.loc));
+                for ((meta, loc), partition) in add_metas.iter().zip(new_locs).zip(&add_partitions)
+                {
+                    if let Some(j) = j.as_deref_mut() {
+                        j.added.insert(loc.id);
+                    }
+                    index.push(IndexEntry {
+                        meta: *meta,
+                        loc: *loc,
+                        partition: *partition,
+                    });
+                }
+            },
+        )?;
+        drop(j);
+        Ok(removed_spans)
+    }
+
     /// Materialized engine query retained for direct core callers and kernels.
     /// The SQLite vtab uses `query_stream_after_snapshot` for unbounded scans
     /// and this bounded path for ordered LIMIT/OFFSET queries.

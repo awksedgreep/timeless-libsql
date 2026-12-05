@@ -2298,6 +2298,92 @@ impl BlockEngine {
         Ok(victims.len())
     }
 
+    /// Delete every entry NEWER than `cutoff` (`ts > cutoff`): the repair
+    /// for a stray far-future row, which retention never expires (#260).
+    /// Buffered entries are dropped; a block wholly after the cutoff is
+    /// deleted, and one straddling it is rewritten with only its older
+    /// entries, in one journaled swap as optimize does. Returns the number
+    /// of entries removed from blocks.
+    pub fn prune_after(&self, cutoff: i64) -> Result<usize, String> {
+        let _transition = self.transition_write();
+        self.refresh_index_if_stale()?;
+        let mut j = self.txn_guard();
+        {
+            let mut buf = self.buffer_lock();
+            if let Some(j) = j.as_deref_mut() {
+                if j.buffer_mark > 0 {
+                    let mark = j.buffer_mark;
+                    j.saved.extend_from_slice(&buf[..mark]);
+                    j.buffer_mark = 0;
+                }
+            }
+            buf.retain(|e| e.ts <= cutoff);
+        }
+        let victims: Vec<IndexEntry> = self
+            .index_lock()
+            .iter()
+            .filter(|e| e.meta.ts_max > cutoff)
+            .copied()
+            .collect();
+        if victims.is_empty() {
+            return Ok(0);
+        }
+        let mut adds: Vec<EncodedBlock> = Vec::new();
+        let mut add_partitions: Vec<Option<u8>> = Vec::new();
+        let mut removed_entries = 0usize;
+        for victim in &victims {
+            if victim.meta.ts_min > cutoff {
+                removed_entries += victim.meta.entry_count as usize;
+                continue;
+            }
+            let mut entries = decode_block(&self.store.read_block(&victim.loc)?)?;
+            let before = entries.len();
+            entries.retain(|e| e.ts <= cutoff);
+            removed_entries += before - entries.len();
+            if entries.is_empty() {
+                continue;
+            }
+            let codec = if entries.iter().any(LogEntry::is_rich) {
+                CODEC_RICH_TEMPLATE
+            } else {
+                CODEC_COLUMNAR_V2
+            };
+            let terms = self.extract_terms(&entries);
+            let (data, meta) = encode_block(&entries, codec, self.config.zstd_level)?;
+            adds.push(EncodedBlock { meta, data, terms });
+            add_partitions.push(victim.partition);
+        }
+        let removes: Vec<BlockLoc> = victims.iter().map(|e| e.loc).collect();
+        self.pin_stream_payloads(&removes)?;
+        let add_metas: Vec<BlockMeta> = adds.iter().map(|b| b.meta).collect();
+        self.store
+            .replace_blocks(&adds, &removes, &mut |new_locs: &[BlockLoc]| {
+                let mut index = self.index_lock();
+                if let Some(j) = j.as_deref_mut() {
+                    for e in index.iter().filter(|e| removes.contains(&e.loc)) {
+                        if !j.added.remove(&e.loc.id) {
+                            j.removed.push(*e);
+                        }
+                    }
+                }
+                index.retain(|e| !removes.contains(&e.loc));
+                for ((meta, loc), partition) in add_metas.iter().zip(new_locs).zip(&add_partitions)
+                {
+                    if let Some(j) = j.as_deref_mut() {
+                        j.added.insert(loc.id);
+                    }
+                    index.push(IndexEntry {
+                        meta: *meta,
+                        loc: *loc,
+                        partition: *partition,
+                    });
+                }
+            })?;
+        drop(j);
+        self.note_own_write()?;
+        Ok(removed_entries)
+    }
+
     /// The query path. NO rayon (module header): candidate blocks are
     /// read and decoded sequentially on the calling thread.
     ///

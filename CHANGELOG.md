@@ -93,6 +93,14 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   old behaviour. The libSQL gate checks it (#262).
 - The compatibility contract now states the host requirement: SQLite 3.38
   or newer, or current libSQL. Older hosts are unsupported.
+
+### Added
+
+- `prune-after:<ts>` on logs and traces tables deletes every row newer than
+  the timestamp, buffered or stored, rewriting a block that also holds older
+  rows. It repairs a stray far-future row (say microseconds written to a
+  millisecond table), which retention never expires and which kept its
+  block's real rows past retention. Metrics already had it (#260).
 ## [0.11.7] — 2026-12-05
 
 ### Fixed

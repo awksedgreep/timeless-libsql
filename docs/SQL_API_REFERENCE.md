@@ -403,6 +403,10 @@ The exact severity vocabulary is `debug`, `info`, `notice`, `warning`,
 JSON and preserves missing, null, empty, scalar, array, and nested-object
 distinctions. Writes are append-only. Commands are `flush`, `optimize`,
 `optimize:<positive max source entries>`, `prune:<timestamp>`,
+`prune-after:<timestamp>` (delete every entry newer than the timestamp,
+buffered or stored, rewriting a block that also holds older entries: the
+repair for a stray far-future row, which retention never expires and which
+keeps its block's real rows past retention),
 `reindex:<keys>` (rewrite every block's postings against a new `index_keys`
 allowlist, persist it, and reconcile owned fields/services companions atomically;
 blocks flushed afterwards on any session are indexed under the new list, and
@@ -469,6 +473,9 @@ Creation arguments:
 Writes are append-only. `attribute_filter` is query-only and an attempt to
 insert it fails explicitly. Commands are `flush`, `optimize`,
 `optimize:<positive max source spans>`, `prune:<epoch-nanoseconds>`,
+`prune-after:<epoch-nanoseconds>` (delete every span starting after it,
+buffered or stored, rewriting a block that also holds older spans: the repair
+for a stray far-future span),
 `retention:<n>[s|m|h|d]` (records a new retention window for the whole table
 and applies it to the live engine at once; enforcement happens at the next
 flush/optimize boundary — the same boundary the CREATE-time window uses).

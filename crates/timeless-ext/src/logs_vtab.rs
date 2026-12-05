@@ -861,6 +861,15 @@ impl LogsTab {
                 .reindex(&parsed)
                 .map(|rewritten| rewritten as i64)
                 .map_err(module_err);
+        } else if let Some(ts_str) = cmd.strip_prefix("prune-after:") {
+            // Repair: delete every entry newer than the cutoff, such as a
+            // stray far-future row retention never expires (#260).
+            let ts: i64 = ts_str.trim().parse().map_err(|_| {
+                module_err(format!(
+                    "prune-after: expected 'prune-after:<ts>', got {cmd:?}"
+                ))
+            })?;
+            self.shared.engine.prune_after(ts).map_err(module_err)?;
         } else if let Some(ts_str) = cmd.strip_prefix("prune:") {
             // Retention: whole-block deletes by ts_max, term rows
             // removed in the same operation.
@@ -2696,5 +2705,50 @@ mod schema_tests {
         .unwrap();
         assert_eq!(blocks(&db, "%kelvin%"), (1, 2));
         assert_eq!(blocks(&db, "%café%"), (1, 2));
+    }
+
+    /// `prune-after:<ts>` removes a stray far-future row, rewriting the
+    /// block it shares with real rows, and rolls back with the host (#260).
+    #[test]
+    fn prune_after_removes_far_future_rows() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::register_telemetry(&db).unwrap();
+        db.execute_batch(
+            "CREATE VIRTUAL TABLE logs USING timeless_logs;
+             INSERT INTO logs(ts, level, message) VALUES
+               (1, 'info', 'a'), (2, 'info', 'b'), (1000000000000000, 'info', 'stray');
+             INSERT INTO logs(logs) VALUES ('flush');
+             INSERT INTO logs(ts, level, message) VALUES
+               (3, 'info', 'c'), (2000000000000000, 'info', 'buffered stray');",
+        )
+        .unwrap();
+        let ts = |db: &Connection| -> String {
+            db.query_row(
+                "SELECT group_concat(ts) FROM (SELECT ts FROM logs ORDER BY ts)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        db.execute_batch("BEGIN; INSERT INTO logs(logs) VALUES ('prune-after:100'); ROLLBACK;")
+            .unwrap();
+        assert_eq!(ts(&db), "1,2,3,1000000000000000,2000000000000000");
+        db.execute_batch("INSERT INTO logs(logs) VALUES ('prune-after:100')")
+            .unwrap();
+        assert_eq!(ts(&db), "1,2,3");
+        // Retention now expires the real rows the stray used to pin.
+        db.execute_batch(
+            "INSERT INTO logs(logs) VALUES ('flush');
+             INSERT INTO logs(logs) VALUES ('prune:10');",
+        )
+        .unwrap();
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM logs", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert!(db
+            .execute_batch("INSERT INTO logs(logs) VALUES ('prune-after:soon')")
+            .is_err());
     }
 }

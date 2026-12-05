@@ -813,6 +813,15 @@ impl TracesTab {
                 .engine
                 .set_auto_optimize_interval_persistent(interval)
                 .map_err(module_err)?;
+        } else if let Some(ts_str) = cmd.strip_prefix("prune-after:") {
+            // Repair: delete every span starting after the cutoff (ns),
+            // such as a stray far-future span retention never expires (#260).
+            let ts: i64 = ts_str.trim().parse().map_err(|_| {
+                module_err(format!(
+                    "prune-after: expected 'prune-after:<ts>' (ns), got {cmd:?}"
+                ))
+            })?;
+            self.shared.engine.prune_after(ts).map_err(module_err)?;
         } else if let Some(ts_str) = cmd.strip_prefix("prune:") {
             let ts: i64 = ts_str.trim().parse().map_err(|_| {
                 module_err(format!("prune: expected 'prune:<ts>' (ns), got {cmd:?}"))
@@ -2925,5 +2934,39 @@ mod or_plan_tests {
         };
         assert_eq!(ts("traces"), ts("temp.copy"), "plan: {plan}");
         assert!(plan.contains("MULTI-INDEX OR"), "{plan}");
+    }
+
+    /// `prune-after:<ns>` removes a stray far-future span, rewriting the
+    /// block it shares with real spans (#260).
+    #[test]
+    fn prune_after_removes_far_future_spans() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::register_telemetry(&db).unwrap();
+        db.execute_batch("CREATE VIRTUAL TABLE traces USING timeless_traces;")
+            .unwrap();
+        for (i, start) in [
+            (1_i64, 1_000_i64),
+            (2, 2_000),
+            (3, 9_000_000_000_000_000_000),
+        ] {
+            db.execute(
+                "INSERT INTO traces (trace_id, span_id, name, service, kind, status, start_ts, duration_ns) \
+                 VALUES (?1, ?2, 'op', 'svc', 'server', 'ok', ?3, 1)",
+                rusqlite::params![format!("{i:032x}"), format!("{i:016x}"), start],
+            )
+            .unwrap();
+        }
+        db.execute_batch("INSERT INTO traces(traces) VALUES ('flush');")
+            .unwrap();
+        db.execute_batch("INSERT INTO traces(traces) VALUES ('prune-after:5000')")
+            .unwrap();
+        let starts: String = db
+            .query_row(
+                "SELECT group_concat(start_ts) FROM (SELECT start_ts FROM traces ORDER BY start_ts)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(starts, "1000,2000");
     }
 }
