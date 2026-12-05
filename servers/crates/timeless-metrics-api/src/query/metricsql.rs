@@ -1763,6 +1763,10 @@ fn is_metricsql_special_call(name: &str) -> bool {
         || name.eq_ignore_ascii_case("default_rollup")
         || name.eq_ignore_ascii_case("histogram_quantiles")
         || windowless_rollup_op(&name.to_ascii_lowercase()).is_some()
+        // So they compose as operands: `range_sum(x) + 1` was "unknown
+        // function range_sum" (#196).
+        || range_aggregate_op(&name.to_ascii_lowercase()).is_some()
+        || running_aggregate_op(&name.to_ascii_lowercase()).is_some()
 }
 
 fn trailing_keep_metric_names(input: &str) -> Result<Option<&str>, String> {

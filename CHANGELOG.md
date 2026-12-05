@@ -112,6 +112,9 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   failed with 400. Label names and values now honour `start`/`end` (only
   series with samples in the window) and `limit`; the query routes accept
   `timeout`, `nocache` and `limit=0` and refuse a positive `limit` (#194).
+- MetricsQL `range_*` and `running_*` functions were "unknown function" as
+  operands of a binary operator or inside a subquery, as in
+  `range_sum(x) + 1`. They now compose like other functions (#196).
 
 ## [0.11.2] — 2026-12-05
 

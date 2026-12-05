@@ -15203,6 +15203,30 @@ async fn session_fifteen_metricsql_range_aggregates_match_victoriametrics_and_re
         );
     }
 
+    // As operands, on either side and inside a subquery (#196).
+    for (query, expected) in [
+        ("range_sum(mql_range) + 1", "40"),
+        ("1 + range_sum(mql_range)", "40"),
+        ("range_max(mql_range) * 2", "30"),
+    ] {
+        let response = mql_query_range(&app, query, base, base + 4, 2).await;
+        assert_eq!(response.0, StatusCode::OK, "{query}: {}", response.1);
+        assert_eq!(
+            response.1["data"]["result"][0]["values"],
+            serde_json::json!([[base, expected], [base + 2, expected], [base + 4, expected]]),
+            "{query}"
+        );
+    }
+    let nested = mql_query(
+        &app,
+        "max_over_time((range_sum(mql_range) + 1)[4s:2s])",
+        base + 4,
+    )
+    .await;
+    assert_eq!(nested.0, StatusCode::OK, "{}", nested.1);
+    let running = mql_query_range(&app, "running_sum(mql_range) * 2", base, base + 4, 2).await;
+    assert_eq!(running.0, StatusCode::OK, "{}", running.1);
+
     let instant = mql_query(&app, "range_sum(mql_range)", base + 4).await;
     assert_eq!(instant.0, StatusCode::OK, "{}", instant.1);
     assert_eq!(
