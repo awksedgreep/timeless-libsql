@@ -85,7 +85,77 @@ pub(crate) fn parse(input: &str) -> Result<Expr, String> {
     if let Some(number) = parse_underscored_root_number(input)? {
         return Ok(Expr::NumberLiteral(NumberLiteral::new(number)));
     }
-    promql_parser::parser::parse(input)
+    let input = quote_raw_strings(input);
+    // The parser panics on some inputs (a non-finite or huge numeric
+    // offset reaches `Duration::from_secs_f64`); that is a bad query, not
+    // a dropped connection (#197).
+    std::panic::catch_unwind(|| promql_parser::parser::parse(&input)).unwrap_or_else(|_| {
+        Err("parse error: the query holds a value out of range (an offset or duration?)".into())
+    })
+}
+
+/// Rewrite backtick raw strings as double-quoted ones. A raw string takes
+/// no escapes, but the parser applied them, so `` `a\d` `` was "unknown
+/// escape sequence" (#197). Comments and other strings are left alone.
+fn quote_raw_strings(input: &str) -> std::borrow::Cow<'_, str> {
+    if !input.contains('`') {
+        return std::borrow::Cow::Borrowed(input);
+    }
+    let mut output = String::with_capacity(input.len() + 8);
+    let mut chars = input.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' | '\'' => {
+                output.push(ch);
+                let mut escaped = false;
+                for inner in chars.by_ref() {
+                    output.push(inner);
+                    if escaped {
+                        escaped = false;
+                    } else if inner == '\\' {
+                        escaped = true;
+                    } else if inner == ch {
+                        break;
+                    }
+                }
+            }
+            '#' => {
+                output.push(ch);
+                for inner in chars.by_ref() {
+                    output.push(inner);
+                    if inner == '\n' {
+                        break;
+                    }
+                }
+            }
+            '`' => {
+                output.push('"');
+                let mut closed = false;
+                for inner in chars.by_ref() {
+                    match inner {
+                        '`' => {
+                            closed = true;
+                            break;
+                        }
+                        '\\' => output.push_str("\\\\"),
+                        '"' => output.push_str("\\\""),
+                        '\n' => output.push_str("\\n"),
+                        '\r' => output.push_str("\\r"),
+                        '\t' => output.push_str("\\t"),
+                        other => output.push(other),
+                    }
+                }
+                if !closed {
+                    // Leave an unterminated raw string for the parser to
+                    // report as it would.
+                    return std::borrow::Cow::Borrowed(input);
+                }
+                output.push('"');
+            }
+            other => output.push(other),
+        }
+    }
+    std::borrow::Cow::Owned(output)
 }
 
 fn parse_underscored_root_number(input: &str) -> Result<Option<f64>, String> {
@@ -250,6 +320,44 @@ mod tests {
             "1._2",
         ] {
             assert!(parse(query).is_err(), "{query} unexpectedly parsed");
+        }
+    }
+}
+
+#[cfg(test)]
+mod parse_guard_tests {
+    use super::*;
+
+    /// A backtick string is raw: no escapes, so `\d` is two characters
+    /// (#197).
+    #[test]
+    fn raw_strings_take_no_escapes() {
+        let Expr::VectorSelector(selector) = parse("up{path=~`a\\d*\"x`}").unwrap() else {
+            panic!("not a selector");
+        };
+        let matcher = selector
+            .matchers
+            .matchers
+            .iter()
+            .find(|matcher| matcher.name == "path")
+            .unwrap();
+        assert_eq!(matcher.value, "a\\d*\"x");
+        // Escapes in ordinary strings and backticks inside them are kept.
+        assert!(parse("up{path=\"a`b\"}").is_ok());
+        assert!(parse("up{path=`unterminated}").is_err());
+    }
+
+    /// An offset the parser cannot represent is a parse error, not a panic
+    /// that drops the connection (#197).
+    #[test]
+    fn an_out_of_range_offset_is_a_parse_error() {
+        for query in [
+            "up offset 1e400",
+            "up offset 1e300",
+            "up offset -1e300",
+            "up offset Inf",
+        ] {
+            assert!(parse(query).is_err(), "{query}");
         }
     }
 }

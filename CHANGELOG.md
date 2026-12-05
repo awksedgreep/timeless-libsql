@@ -120,6 +120,13 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   non-finite sample. Export now writes NaN as `null` and the infinities as
   `"Infinity"`/`"-Infinity"`, and import reads those back along with
   `"NaN"`, `"+Inf"`, `"Inf"` and `"-Inf"` (#198).
+- Three query parsing gaps (#197): MetricsQL `keep_metric_names` was
+  accepted only at the very end of an expression, so `rate(x)
+  keep_metric_names + 1` failed; it now applies to the call it follows
+  anywhere. Backtick raw strings had escapes applied, so
+  ``{path=~`a\d*`}`` was "unknown escape sequence"; they are now raw. A
+  numeric offset out of range panicked the parser and reset the
+  connection; it is now a parse error.
 
 ## [0.11.2] — 2026-12-05
 

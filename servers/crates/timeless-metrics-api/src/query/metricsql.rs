@@ -1769,6 +1769,21 @@ fn is_metricsql_special_call(name: &str) -> bool {
         || running_aggregate_op(&name.to_ascii_lowercase()).is_some()
 }
 
+/// Where a `keep_metric_names` that directly follows `at` (after
+/// whitespace) ends, if one does.
+fn keep_metric_names_after(input: &str, at: usize) -> Option<usize> {
+    const WORD: &str = "keep_metric_names";
+    let rest = &input[at..];
+    let start = at + (rest.len() - rest.trim_start().len());
+    let end = start + WORD.len();
+    (input.get(start..end)?.eq_ignore_ascii_case(WORD)
+        && !input
+            .as_bytes()
+            .get(end)
+            .is_some_and(|byte| is_ident_continue(*byte)))
+    .then_some(end)
+}
+
 fn trailing_keep_metric_names(input: &str) -> Result<Option<&str>, String> {
     let bytes = input.as_bytes();
     let mut parens = 0_i32;
@@ -2133,6 +2148,24 @@ fn rewrite_nested(
                         .is_some_and(|after: usize| input[after..index].trim().is_empty());
                 if matches!(identifier_name.as_deref(), Some("by" | "without")) {
                     grouping_close = Some(close + 1);
+                }
+                // `f(...) keep_metric_names` followed by more expression
+                // (`rate(x) keep_metric_names + 1`) is lowered as a unit:
+                // only a trailing modifier was recognized (#197).
+                let grouping = identifier_name.as_deref().is_some_and(|name| {
+                    matches!(
+                        name,
+                        "on" | "ignoring" | "group_left" | "group_right" | "by" | "without"
+                    )
+                });
+                if let Some(end) = keep_metric_names_after(input, close + 1).filter(|_| !grouping) {
+                    let start = identifier.map_or(index, |(start, _)| start);
+                    output.push_str(&input[copied..start]);
+                    let plan = lower_expr(&input[start..end], context, depth + 1)?;
+                    output.push_str(&store_placeholder(context, plan));
+                    copied = end;
+                    index = end;
+                    continue;
                 }
                 let special_call =
                     identifier.is_some_and(|(_, name)| is_metricsql_special_call(name));
@@ -4592,6 +4625,22 @@ mod tests {
         )
         .unwrap();
         assert!(value.is_nan());
+    }
+
+    #[test]
+    fn keep_metric_names_applies_before_an_operator_and_raw_strings_take_no_escapes() {
+        // #197: the modifier anywhere after a call, not only at the end;
+        // backtick strings without escape processing.
+        for query in [
+            "rate(req_total) keep_metric_names + 1",
+            "abs(x) keep_metric_names * 2",
+            "1 + abs(x) keep_metric_names",
+            "(abs(x)) keep_metric_names > 0",
+            "gauge{instance=~`a\\d*`}",
+            "rate(gauge{instance=~`a\\d*`}[1m]) keep_metric_names + 1",
+        ] {
+            assert!(lower(query, 300_000, 60_000).is_ok(), "{query}");
+        }
     }
 
     #[test]
