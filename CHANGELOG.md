@@ -14,6 +14,13 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
 
 ## [Unreleased]
 
+### Changed
+
+- The SQL reference now states plainly that COMMIT does not make buffered
+  logs and traces rows durable: they are stored by `flush`, a full buffer,
+  or the server's periodic flush, as the logs server already documented.
+  The behaviour is unchanged (#258).
+
 ## [0.11.7] — 2026-12-05
 
 ### Fixed

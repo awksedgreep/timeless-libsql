@@ -856,10 +856,16 @@ Because a chunk is written per series per transaction, a host that commits
 one point at a time writes one chunk a point until compaction merges them.
 Group writes into transactions: a scrape, a poll, a batch.
 
-**Logs and traces.** Buffered rows are visible to queries through the same
-process-owned engine. `flush` encodes them into ordinary SQLite writes, but
-durability is not final until the surrounding SQLite transaction commits
-according to the host's journal and synchronous policy. Rollback restores
+**Logs and traces.** Inserted rows go to a buffer in the process-owned
+engine, up to 8,192 rows or spans per table, and queries
+through that engine see them at once. **COMMIT does not store them**: a
+committed row that has not been flushed lives only in process memory, and a
+crash loses it. The durability point is `flush`
+(`INSERT INTO t(t) VALUES ('flush')`), a full buffer, or the logs/traces
+server's periodic flush, and then only once the transaction containing the
+flush commits, under the host's journal and synchronous policy. Flush before
+committing whatever must survive a crash. This differs from metrics, which
+stores points at commit. Rollback restores
 buffers, blocks, terms, trace indexes, and maintenance swaps. A reader that
 would observe another connection's transaction-private locations receives a
 retryable busy-style error instead of inconsistent rows. Queries merge
