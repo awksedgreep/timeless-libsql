@@ -419,8 +419,12 @@ HTTPS are supported. Each response is capped at 10 MiB, and the server stops
 reading at the cap. Redirects are not followed: the target's address is
 validated and pinned, and a 3xx response is reported as a failed scrape, so a
 target must be configured at its final URL. Bearer auth takes
-precedence over optional basic-auth username/password. Configured labels do
-not overwrite labels already present in a sample.
+precedence over optional basic-auth username/password. Each scraped series
+gets `job` (the target's `job_name`) and `instance` (its `address`) unless
+the target's labels set them; configured labels, these included, do not
+overwrite labels already present in a sample. A target whose address does
+not resolve, or resolves into denied space, is reported down and tried
+again every interval.
 
 ## Logs requests
 

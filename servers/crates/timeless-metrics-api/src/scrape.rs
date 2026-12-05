@@ -284,16 +284,22 @@ async fn scrape_loop(storage: Storage, controller: ScrapeController, target: Scr
     // to the validated address for the life of this loop: a DNS answer that
     // later flips to metadata/link-local space (rebinding) never reaches the
     // socket. A target-set replace rebuilds the loop and re-resolves.
-    let pinned = match resolve_validated(&target.address, &target.scheme).await {
-        Ok(addrs) => addrs,
-        Err(error) => {
-            controller
-                .update_report(target.id, |report| {
-                    report.health = "down".into();
-                    report.last_error = Some(error);
-                })
-                .await;
-            return;
+    // A name that does not resolve yet (a pod or record still being
+    // created) is tried again every interval: giving up left the target
+    // down until the whole target set was replaced (#189). A denied
+    // address is retried too; it may be re-pointed.
+    let pinned = loop {
+        match resolve_validated(&target.address, &target.scheme).await {
+            Ok(addrs) => break addrs,
+            Err(error) => {
+                controller
+                    .update_report(target.id, |report| {
+                        report.health = "down".into();
+                        report.last_error = Some(error);
+                    })
+                    .await;
+                tokio::time::sleep(interval).await;
+            }
         }
     };
     let (host, _) = split_address(&target.address, &target.scheme);
@@ -414,7 +420,22 @@ async fn scrape_once(client: &reqwest::Client, target: &ScrapeTarget) -> Result<
         }
         body.extend_from_slice(&chunk);
     }
-    Ok(decorate_body(Bytes::from(body), &target.labels))
+    Ok(decorate_body(Bytes::from(body), &target_labels(target)))
+}
+
+/// The labels a target adds to what it exposes: its configured labels, and
+/// `job` and `instance` as Prometheus attaches them, unless configured
+/// otherwise. Without them, two targets exposing one metric wrote into the
+/// same series (#187).
+fn target_labels(target: &ScrapeTarget) -> BTreeMap<String, String> {
+    let mut labels = target.labels.clone();
+    labels
+        .entry("job".into())
+        .or_insert_with(|| target.job_name.clone());
+    labels
+        .entry("instance".into())
+        .or_insert_with(|| target.address.clone());
+    labels
 }
 
 fn decorate_body(body: Bytes, labels: &BTreeMap<String, String>) -> Bytes {
@@ -438,18 +459,23 @@ fn decorate_body(body: Bytes, labels: &BTreeMap<String, String>) -> Bytes {
         };
         let mut decorated = Vec::with_capacity(line.len() + labels.len() * 24);
         if line[name_end] == b'{' {
-            if let Some(close) = line[name_end + 1..].iter().position(|byte| *byte == b'}') {
-                let close = name_end + 1 + close;
+            // The label set is read as the exposition grammar has it, so a
+            // `}` or `,` inside a quoted value is not taken for the end of
+            // the set: splicing there corrupted the line (#188).
+            if let Some((close, existing)) = parse_label_set(line, name_end) {
                 decorated.extend_from_slice(&line[..close]);
-                let has_existing = &line[name_end + 1..close];
+                // A comma is needed unless the set is empty or already
+                // ends with one (a trailing comma is allowed).
+                let mut needs_comma = needs_separator(&line[name_end + 1..close]);
                 for (key, value) in labels {
-                    if has_label(has_existing, key) {
+                    if existing.contains(&key.as_bytes()) {
                         continue;
                     }
-                    if decorated.last() != Some(&b'{') {
+                    if needs_comma {
                         decorated.push(b',');
                     }
                     append_label(&mut decorated, key, value);
+                    needs_comma = true;
                 }
                 decorated.extend_from_slice(&line[close..]);
             } else {
@@ -491,15 +517,83 @@ fn append_label(output: &mut Vec<u8>, key: &str, value: &str) {
     output.push(b'"');
 }
 
-fn has_label(labels: &[u8], key: &str) -> bool {
-    labels.split(|byte| *byte == b',').any(|part| {
-        let part = part.trim_ascii_start();
-        let Some(equal) = part.iter().position(|byte| *byte == b'=') else {
-            return false;
-        };
-        let name = part[..equal].trim_ascii();
-        name == key.as_bytes()
-    })
+/// Whether a label appended to a set's existing contents needs a comma
+/// first: not after an empty set or one that ends with a trailing comma.
+fn needs_separator(inner: &[u8]) -> bool {
+    let inner = inner.trim_ascii();
+    !inner.is_empty() && !inner.ends_with(b",")
+}
+
+/// Parse the label set that opens at `open` (`{`): the index of its
+/// closing `}` and the names of its labels, quoted names unquoted. A quoted
+/// metric name inside the braces is not a label. `None` for a malformed
+/// set, which is then left as it is.
+fn parse_label_set(line: &[u8], open: usize) -> Option<(usize, Vec<&[u8]>)> {
+    fn quoted(line: &[u8], start: usize) -> Option<(usize, &[u8])> {
+        // `start` is the opening quote; returns the index past the closing
+        // one and the raw content.
+        let mut at = start + 1;
+        while at < line.len() {
+            match line[at] {
+                b'\\' => at += 2,
+                b'"' => return Some((at + 1, &line[start + 1..at])),
+                _ => at += 1,
+            }
+        }
+        None
+    }
+    let skip = |mut at: usize| {
+        while at < line.len() && (line[at] == b' ' || line[at] == b'\t') {
+            at += 1;
+        }
+        at
+    };
+    let mut names = Vec::new();
+    let mut at = skip(open + 1);
+    loop {
+        match line.get(at)? {
+            b'}' => return Some((at, names)),
+            b'"' => {
+                let (end, token) = quoted(line, at)?;
+                at = skip(end);
+                if line.get(at) == Some(&b'=') {
+                    names.push(token);
+                    at = skip(at + 1);
+                    if line.get(at) != Some(&b'"') {
+                        return None;
+                    }
+                    let (end, _) = quoted(line, at)?;
+                    at = skip(end);
+                }
+            }
+            byte if byte.is_ascii_alphabetic() || *byte == b'_' => {
+                let start = at;
+                while line
+                    .get(at)
+                    .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+                {
+                    at += 1;
+                }
+                names.push(&line[start..at]);
+                at = skip(at);
+                if line.get(at) != Some(&b'=') {
+                    return None;
+                }
+                at = skip(at + 1);
+                if line.get(at) != Some(&b'"') {
+                    return None;
+                }
+                let (end, _) = quoted(line, at)?;
+                at = skip(end);
+            }
+            _ => return None,
+        }
+        match line.get(at)? {
+            b',' => at = skip(at + 1),
+            b'}' => return Some((at, names)),
+            _ => return None,
+        }
+    }
 }
 
 // -- Scrape address safety --------------------------------------------------
@@ -741,7 +835,8 @@ mod tests {
             0,
         )
         .await;
-        assert_eq!(scrape(fine).await.unwrap(), Bytes::from_static(b"up 1\n"));
+        let body = scrape(fine).await.unwrap();
+        assert!(body.starts_with(b"up{instance=\""), "{body:?}");
     }
 
     #[test]
@@ -757,6 +852,46 @@ mod tests {
             Bytes::from_static(
                 b"# HELP up test\nup{job=\"x\",cluster=\"prod\\\\east\"} 1\nready{cluster=\"prod\\\\east\",job=\"new\"} 2\n\n"
             )
+        );
+    }
+
+    /// A `}` or `,` inside a quoted value is part of the value, and a
+    /// quoted metric name inside the braces is not a label (#188).
+    #[test]
+    fn decorating_reads_quoted_values_and_names() {
+        let labels = BTreeMap::from([("job".into(), "j".into())]);
+        let body = Bytes::from_static(
+            b"m{path=\"/x}y\",q=\"a,job=b\"} 1\n\
+              {\"dotted.name\",job=\"own\"} 2\n\
+              n{} 3\n\
+              o{a=\"1\",} 4\n",
+        );
+        assert_eq!(
+            decorate_body(body, &labels),
+            Bytes::from_static(
+                b"m{path=\"/x}y\",q=\"a,job=b\",job=\"j\"} 1\n\
+                  {\"dotted.name\",job=\"own\"} 2\n\
+                  n{job=\"j\"} 3\n\
+                  o{a=\"1\",job=\"j\"} 4\n\n"
+            )
+        );
+    }
+
+    /// Scraped series carry `job` and `instance` unless the target's
+    /// labels or the sample already set them (#187).
+    #[test]
+    fn targets_add_job_and_instance() {
+        let mut target = target("127.0.0.1:9100".parse().unwrap());
+        let labels = target_labels(&target);
+        assert_eq!(labels.get("job").map(String::as_str), Some("test"));
+        assert_eq!(
+            labels.get("instance").map(String::as_str),
+            Some("127.0.0.1:9100")
+        );
+        target.labels.insert("instance".into(), "node-a".into());
+        assert_eq!(
+            target_labels(&target).get("instance").map(String::as_str),
+            Some("node-a")
         );
     }
 

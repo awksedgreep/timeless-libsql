@@ -80,6 +80,17 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   copying pages, so at 3.3 million uncompacted chunks it took 14 seconds
   and ingest waited behind it. A backup now flushes and copies; compaction
   stays with scheduled maintenance's bounded steps (#186).
+- Scraped series had no `job` or `instance` label, so two targets exposing
+  the same metric wrote into one series and corrupted its rates. Scraped
+  series now carry `job` and `instance` unless the target's labels or the
+  sample set them (#187).
+- Adding a scrape target's labels spliced them in at the first `}` of a
+  line, so a label value containing `}` or `,` corrupted the line and the
+  sample was dropped while the target reported up. The label set is now
+  parsed with its quoting (#188).
+- A scrape target whose address did not resolve when its loop started was
+  marked down and never tried again until the target set was replaced. It
+  is now tried again every interval (#189).
 
 ## [0.11.2] — 2026-12-05
 
