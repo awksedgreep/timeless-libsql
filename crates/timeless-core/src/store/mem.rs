@@ -790,7 +790,23 @@ impl ChunkStore for MemStore {
         let mut state = self.lock();
         match before {
             None => state.late.clear(),
-            Some(before) => state.late.retain(|_, (_, max_ts)| *max_ts >= before),
+            Some(before) => {
+                // A mark stays while a surviving raw chunk of its series may
+                // still hold the late sample (retention keeps a chunk that
+                // straddles the cutoff).
+                let first_raw: HashMap<i64, i64> =
+                    state.raw().fold(HashMap::new(), |mut first, (_, row)| {
+                        let entry = first.entry(row.series_id).or_insert(row.min_ts);
+                        *entry = (*entry).min(row.min_ts);
+                        first
+                    });
+                state.late.retain(|(series_id, _), (_, max_ts)| {
+                    *max_ts >= before
+                        || first_raw
+                            .get(series_id)
+                            .is_some_and(|min_ts| *min_ts <= *max_ts)
+                })
+            }
         }
         Ok(())
     }

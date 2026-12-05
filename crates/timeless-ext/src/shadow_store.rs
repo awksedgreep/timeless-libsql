@@ -435,9 +435,16 @@ impl ShadowTableStore {
             late_drop_all_sql: format!(
                 "DELETE FROM {meta} WHERE k >= 'rollup_late:' AND k < 'rollup_late;'"
             ),
+            // A mark ends with the raw samples it covers: retention keeps
+            // a chunk that straddles the cutoff, so the mark stays while any
+            // surviving raw chunk of its series begins at or before its end.
+            // 'rollup_late:' is 12 bytes; the series id follows it.
             late_drop_before_sql: format!(
                 "DELETE FROM {meta} WHERE k >= 'rollup_late:' AND k < 'rollup_late;' \
-                 AND json_extract(v, '$[1]') < ?1"
+                 AND json_extract(v, '$[1]') < ?1 \
+                 AND NOT EXISTS (SELECT 1 FROM {chunks} c \
+                   WHERE c.series_id = CAST(substr(k, 13, instr(substr(k, 13), ':') - 1) AS INTEGER) \
+                     AND c.resolution = 0 AND c.ts_min <= json_extract(v, '$[1]'))"
             ),
             late_drop_series_sql: format!(
                 "DELETE FROM {meta} WHERE k >= 'rollup_late:' || ?1 || ':' \

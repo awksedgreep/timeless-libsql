@@ -158,14 +158,23 @@ fn marks_end_with_their_raw_samples_and_with_the_rollups() {
     assert!(errors.is_empty(), "{errors:?}");
     assert!(plan(&engine, sid, BASE, BASE + 3600).unwrap().late);
 
-    // Once its raw samples are gone the rollup is all there is to read.
+    // A cutoff inside the series' first chunk keeps the mark: the store
+    // cannot tell which surviving chunk holds the late sample, and a kept
+    // mark only means reading raw samples, which are still there.
     let (_, _, errors) = engine.delete_before(BASE + 30 * 60);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(plan(&engine, sid, BASE, BASE + 3600).unwrap().late);
+
+    // Once no raw chunk could hold it the rollup is all there is to read.
+    let (_, _, errors) = engine.delete_before(BASE + 120 * 60);
     assert!(errors.is_empty(), "{errors:?}");
     assert!(!plan(&engine, sid, BASE, BASE + 3600).unwrap().late);
 
     // A new late write, then every rollup cleared: the next pass rolls up
     // all the raw there is, so nothing is stale.
     engine.write_point(sid, BASE + 40 * 60 + 1, 8.0);
+    // A newer sample, so the late one's bucket is not the open newest one.
+    engine.write_point(sid, BASE + 130 * 60, 1.0);
     engine.flush_all().unwrap();
     assert!(plan(&engine, sid, BASE, BASE + 3600).unwrap().late);
     loop {
@@ -176,5 +185,51 @@ fn marks_end_with_their_raw_samples_and_with_the_rollups() {
         }
     }
     engine.rollup().unwrap();
+    assert!(!plan(&engine, sid, BASE, BASE + 3600).unwrap().late);
+}
+
+#[test]
+fn a_window_starting_mid_bucket_sees_a_late_write_earlier_in_that_bucket() {
+    // A rollup read returns whole buckets overlapping the window, so a late
+    // sample before `start` but inside the first bucket still makes it stale.
+    let store = MemStore::new();
+    let engine = engine_over(&store);
+    let sid = engine.resolve_cached("cpu", &HashMap::new()).unwrap();
+    write_minutes(&engine, sid, 0, 120);
+    engine.rollup().unwrap();
+    let bucket = BASE + 10 * 60;
+    engine.write_point(sid, bucket + 5, 999.0);
+    engine.flush_all().unwrap();
+    assert!(plan(&engine, sid, bucket + 30, bucket + 3600).unwrap().late);
+    assert!(plan(&engine, sid, bucket + 59, bucket + 59).unwrap().late);
+    assert!(!plan(&engine, sid, bucket + 60, bucket + 3600).unwrap().late);
+}
+
+#[test]
+fn a_mark_survives_retention_while_its_late_sample_does() {
+    // Retention drops whole chunks that end before the cutoff. A late sample
+    // flushed in one chunk with a newer one survives a cutoff past the rolled
+    // coverage, so its mark must survive too.
+    let store = MemStore::new();
+    let engine = engine_over(&store);
+    let sid = engine.resolve_cached("cpu", &HashMap::new()).unwrap();
+    write_minutes(&engine, sid, 0, 120);
+    engine.rollup().unwrap();
+    // Raw chunks of the rolled span are gone, so only the straddling one is left.
+    let (_, _, errors) = engine.delete_before(BASE + 120 * 60);
+    assert!(errors.is_empty(), "{errors:?}");
+    engine.write_point(sid, BASE + 5 * 60 + 1, 999.0);
+    engine.write_point(sid, BASE + 200 * 60, 1.0);
+    engine.flush_all().unwrap();
+    assert!(plan(&engine, sid, BASE, BASE + 3600).unwrap().late);
+
+    let (_, _, errors) = engine.delete_before(BASE + 150 * 60);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(
+        plan(&engine, sid, BASE, BASE + 3600).unwrap().late,
+        "the chunk holding the late sample survived, so the bucket is still stale"
+    );
+    let (_, _, errors) = engine.delete_before(BASE + 201 * 60);
+    assert!(errors.is_empty(), "{errors:?}");
     assert!(!plan(&engine, sid, BASE, BASE + 3600).unwrap().late);
 }

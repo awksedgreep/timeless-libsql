@@ -1542,9 +1542,16 @@ impl Engine {
             return Ok(rows);
         }
         let ids: Vec<i64> = rows.iter().map(|row| row.series_id).collect();
+        // A rollup read returns every bucket that overlaps the window, so a
+        // late sample anywhere in those whole buckets makes the answer stale,
+        // not only one inside [start, stop].
+        let width = i128::from(resolution);
+        let clamp = |ts: i128| ts.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+        let bucket_from = clamp(i128::from(start).div_euclid(width) * width);
+        let bucket_to = clamp(i128::from(stop).div_euclid(width) * width + width - 1);
         let late: HashSet<i64> = self
             .store
-            .rollup_late_series(resolution, &ids, start, stop)
+            .rollup_late_series(resolution, &ids, bucket_from, bucket_to)
             .map_err(|err| format!("late raw write read failed: {err}"))?
             .into_iter()
             .collect();

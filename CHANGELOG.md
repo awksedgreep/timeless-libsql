@@ -55,6 +55,14 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   query per empty bucket.
 - An inferred grid with a one-point target could return two points; the
   step now widens until one epoch-aligned bucket holds the window.
+- `timeless_rollup_plan` checked late writes against the requested window,
+  but a rollup read returns every bucket overlapping it; a window starting
+  mid-bucket could be served a stale bucket. The check now covers the whole
+  buckets read (#156).
+- Retention dropped a late-write mark once the mark ended before the cutoff,
+  even when the raw chunk holding the late sample straddled the cutoff and
+  survived. A mark now stays while any surviving raw chunk of its series could
+  hold it (#157).
 
 ## [0.11.0] — 2026-12-04
 
