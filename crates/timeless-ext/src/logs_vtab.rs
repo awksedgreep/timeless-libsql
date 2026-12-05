@@ -2387,4 +2387,41 @@ mod schema_tests {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }
     }
+
+    /// The TVFs and query stats resolve a table name as SQL does,
+    /// case-insensitively (#246).
+    #[test]
+    fn log_tvfs_resolve_table_names_case_insensitively() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::register_telemetry(&db).unwrap();
+        db.execute_batch(
+            "CREATE VIRTUAL TABLE Logs USING timeless_logs;
+             INSERT INTO Logs(ts, level, message) VALUES (1, 'info', 'a'), (2, 'error', 'b');",
+        )
+        .unwrap();
+        for spec in ["logs", "LOGS", "main.logs", "Logs"] {
+            let count: i64 = db
+                .query_row(
+                    &format!("SELECT n FROM timeless_log_count('{spec}')"),
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap_or_else(|error| panic!("{spec}: {error}"));
+            assert_eq!(count, 2, "{spec}");
+        }
+        let n: i64 = db
+            .query_row("SELECT count(*) FROM (SELECT ts FROM Logs)", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(n, 2);
+        let returned: i64 = db
+            .query_row(
+                "SELECT returned_entries FROM timeless_log_query_stats('logs')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(returned, 2);
+    }
 }

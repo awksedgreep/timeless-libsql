@@ -560,7 +560,7 @@ fn report_i64(field: &str, value: u64) -> Result<i64> {
 
 unsafe impl VTabCursor for LogQueryStatsCursor<'_> {
     fn filter(&mut self, idx_num: c_int, _idx_str: Option<&str>, args: &Filters<'_>) -> Result<()> {
-        let (database, table) = require_tbl("timeless_log_query_stats", idx_num, args)?;
+        let (database, table) = require_tbl(self.db, "timeless_log_query_stats", idx_num, args)?;
         let _bind = DbGuard::bind(self.db);
         if !matches!(detect_module(&database, &table)?, TimelessModule::Logs) {
             return Err(module_err(format!(
@@ -1940,7 +1940,7 @@ unsafe impl VTabCursor for AggregateCursor<'_> {
             v.ok_or_else(|| module_err(format!("{M}: {what} must not be NULL")))
         };
 
-        let (database, table) = split_spec(&text(0, "tbl")?);
+        let (database, table) = split_spec(self.db, &text(0, "tbl")?);
         let metric = text(1, "metric")?;
         let filter_text: Option<String> = match slots[2] {
             None => None,
@@ -2096,7 +2096,7 @@ unsafe impl VTabCursor for AggregateFrameCursor<'_> {
             let value: Option<i64> = args.get(argv(&slots, index)?)?;
             value.ok_or_else(|| module_err(format!("{M}: {what} must not be NULL")))
         };
-        let (database, table) = split_spec(&text(0, "tbl")?);
+        let (database, table) = split_spec(self.db, &text(0, "tbl")?);
         let metric = text(1, "metric")?;
         let filter_text: Option<String> = match slots[2] {
             None => None,
@@ -2241,7 +2241,7 @@ unsafe impl VTabCursor for LatestCursor<'_> {
             v.ok_or_else(|| module_err(format!("{M}: {what} must not be NULL")))
         };
 
-        let (database, table) = split_spec(&text(0, "tbl")?);
+        let (database, table) = split_spec(self.db, &text(0, "tbl")?);
         let metric = text(1, "metric")?;
         let filter_text: Option<String> = match slots[2] {
             None => None,
@@ -2394,7 +2394,7 @@ unsafe impl VTabCursor for LatestFrameCursor<'_> {
             let value: Option<i64> = args.get(argv(&slots, index)?)?;
             value.ok_or_else(|| module_err(format!("{M}: {what} must not be NULL")))
         };
-        let (database, table) = split_spec(&text(0, "tbl")?);
+        let (database, table) = split_spec(self.db, &text(0, "tbl")?);
         let metric = text(1, "metric")?;
         let filter_text: Option<String> = match slots[2] {
             None => None,
@@ -2551,7 +2551,7 @@ unsafe impl VTabCursor for RawCursor<'_> {
             let v: Option<i64> = args.get(argv(&slots, i)?)?;
             v.ok_or_else(|| module_err(format!("{M}: {what} must not be NULL")))
         };
-        let (database, table) = split_spec(&text(0, "tbl")?);
+        let (database, table) = split_spec(self.db, &text(0, "tbl")?);
         let metric = text(1, "metric")?;
         let filter_text: Option<String> = match slots[2] {
             None => None,
@@ -2715,7 +2715,7 @@ unsafe impl VTabCursor for RawBatchCursor<'_> {
             let v: Option<i64> = args.get(argv(&slots, i)?)?;
             v.ok_or_else(|| module_err(format!("{M}: {what} must not be NULL")))
         };
-        let (database, table) = split_spec(&text(0, "tbl")?);
+        let (database, table) = split_spec(self.db, &text(0, "tbl")?);
         let metric = text(1, "metric")?;
         let filter_text: Option<String> = match slots[2] {
             None => None,
@@ -2903,7 +2903,7 @@ unsafe impl VTabCursor for RawFrameCursor<'_> {
             let v: Option<i64> = args.get(argv(&slots, i)?)?;
             v.ok_or_else(|| module_err(format!("{M}: {what} must not be NULL")))
         };
-        let (database, table) = split_spec(&text(0, "tbl")?);
+        let (database, table) = split_spec(self.db, &text(0, "tbl")?);
         let metric = text(1, "metric")?;
         let filter_text: Option<String> = match slots[2] {
             None => None,
@@ -3757,7 +3757,7 @@ unsafe impl VTabCursor for TraceDiscoveryCursor<'_> {
         } else {
             None
         };
-        let (database, table) = split_spec(&table_spec);
+        let (database, table) = split_spec(self.db, &table_spec);
         let _bind = DbGuard::bind(self.db);
         let shared = TracesTab::shared_engine_for(self.db, &database, &table)?;
         let _read = read_permit(&shared, self.db, &table)?;
@@ -3873,7 +3873,7 @@ unsafe impl VTabCursor for LogCountCursor<'_> {
         let table_spec: Option<String> = args.get(argv(&slots, 0)?)?;
         let table_spec =
             table_spec.ok_or_else(|| module_err(format!("{M}: tbl must not be NULL")))?;
-        let (database, table) = split_spec(&table_spec);
+        let (database, table) = split_spec(self.db, &table_spec);
         let filter_json: Option<String> = match slots[1] {
             Some(slot) => args.get(slot)?,
             None => None,
@@ -4071,7 +4071,7 @@ unsafe impl VTabCursor for LogValuesCursor<'_> {
         };
         let table_spec = required_text(slots[0], "tbl")?;
         let key = required_text(slots[1], "key")?;
-        let (database, table) = split_spec(&table_spec);
+        let (database, table) = split_spec(self.db, &table_spec);
         let filter_json: Option<String> = match slots[2] {
             Some(slot) => args.get(slot)?,
             None => None,
@@ -4284,7 +4284,7 @@ unsafe impl VTabCursor for LogBucketsCursor<'_> {
             let v: Option<i64> = args.get(argv(&slots, i)?)?;
             v.ok_or_else(|| module_err(format!("{M}: {what} must not be NULL")))
         };
-        let (database, table) = split_spec(&text(0, "tbl")?);
+        let (database, table) = split_spec(self.db, &text(0, "tbl")?);
         let group_by = text(1, "group_by")?;
         let filter_json: Option<String> = match slots[2] {
             None => None,
@@ -4435,7 +4435,7 @@ unsafe impl VTabCursor for TraceBucketsCursor<'_> {
         };
         let spec: Option<String> = args.get(argv(&slots, 0)?)?;
         let spec = spec.ok_or_else(|| module_err(format!("{M}: tbl must not be NULL")))?;
-        let (database, table) = split_spec(&spec);
+        let (database, table) = split_spec(self.db, &spec);
         let service: Option<String> = match slots[1] {
             None => None,
             Some(s) => args.get::<Option<String>>(s)?.filter(|v| !v.is_empty()),
@@ -4559,11 +4559,32 @@ fn require_logs_table(caller: &str, database: &str, table: &str) -> Result<()> {
     Ok(())
 }
 
-fn split_spec(spec: &str) -> (String, String) {
-    match spec.split_once('.') {
+/// `'<table>'` or `'<schema>.<table>'`, with the table named as the schema
+/// declares it: SQL resolves table names case-insensitively, so
+/// `timeless_log_count('logs')` must find `CREATE VIRTUAL TABLE Logs` too,
+/// and shadow-table lookups and query reports key by the declared name
+/// (#246).
+fn split_spec(db: *mut ffi::sqlite3, spec: &str) -> (String, String) {
+    let (database, table) = match spec.split_once('.') {
         Some((schema, tbl)) => (schema.to_owned(), tbl.to_owned()),
         None => ("main".to_owned(), spec.to_owned()),
-    }
+    };
+    let declared = (!db.is_null())
+        .then(|| unsafe { rusqlite::Connection::from_handle(db) }.ok())
+        .flatten()
+        .and_then(|conn| {
+            conn.query_row(
+                &format!(
+                    "SELECT name FROM {} WHERE type = 'table' AND name = ?1 COLLATE NOCASE \
+                     ORDER BY name = ?1 DESC LIMIT 1",
+                    crate::sql_ident::qualified(&database, "sqlite_schema")
+                ),
+                [&table],
+                |row| row.get::<_, String>(0),
+            )
+            .ok()
+        });
+    (database, declared.unwrap_or(table))
 }
 
 /// Shared single-arg (tbl) best_index for the catalog/stats TVFs.
@@ -4598,7 +4619,12 @@ fn best_index_tbl(info: &mut IndexInfo, tbl_col: c_int) -> Result<bool> {
     Ok(true)
 }
 
-fn require_tbl(module: &str, idx_num: c_int, args: &Filters<'_>) -> Result<(String, String)> {
+fn require_tbl(
+    db: *mut ffi::sqlite3,
+    module: &str,
+    idx_num: c_int,
+    args: &Filters<'_>,
+) -> Result<(String, String)> {
     if idx_num != 1 {
         return Err(module_err(format!(
             "{module}: missing required argument tbl — call as {module}('<table>' | '<schema>.<table>')"
@@ -4606,7 +4632,7 @@ fn require_tbl(module: &str, idx_num: c_int, args: &Filters<'_>) -> Result<(Stri
     }
     let spec: Option<String> = args.get(0)?;
     let spec = spec.ok_or_else(|| module_err(format!("{module}: tbl must not be NULL")))?;
-    Ok(split_spec(&spec))
+    Ok(split_spec(db, &spec))
 }
 
 /// timeless_series('metrics' [, metric [, filter]]) — the series catalog,
@@ -4812,7 +4838,7 @@ unsafe impl VTabCursor for SeriesCursor<'_> {
                 }
                 source.clone()
             }
-            None => split_spec(&get(argv(&slots, 0)?, "tbl")?),
+            None => split_spec(self.db, &get(argv(&slots, 0)?, "tbl")?),
         };
         let metric: Option<String> = match slots[1] {
             Some(slot) => args.get(slot)?,
@@ -5137,7 +5163,7 @@ unsafe impl VTabCursor for LabelValuesCursor<'_> {
             let v: Option<String> = args.get(s)?;
             v.ok_or_else(|| module_err(format!("{M}: {what} must not be NULL")))
         };
-        let (database, table) = split_spec(&get(argv(&slots, 0)?, "tbl")?);
+        let (database, table) = split_spec(self.db, &get(argv(&slots, 0)?, "tbl")?);
         let metric: Option<String> = match slots[1] {
             Some(slot) => args.get(slot)?,
             None => None,
@@ -5292,7 +5318,7 @@ unsafe impl VTabCursor for LabelNamesCursor<'_> {
         let slots = named_slots(M, LABEL_NAMES_ARGS, LABEL_NAMES_REQUIRED, idx_num)?;
         let tbl: Option<String> = args.get(argv(&slots, 0)?)?;
         let tbl = tbl.ok_or_else(|| module_err(format!("{M}: tbl must not be NULL")))?;
-        let (database, table) = split_spec(&tbl);
+        let (database, table) = split_spec(self.db, &tbl);
         let metric: Option<String> = match slots[1] {
             Some(slot) => args.get(slot)?,
             None => None,
@@ -5463,7 +5489,7 @@ unsafe impl VTabCursor for StatsCursor<'_> {
         }
         let spec: Option<String> = args.get(0)?;
         let spec = spec.ok_or_else(|| module_err("timeless_stats: tbl must not be NULL".into()))?;
-        let (database, table) = split_spec(&spec);
+        let (database, table) = split_spec(self.db, &spec);
         let requested_key: Option<String> = if idx_num & STATS_IDX_KEY != 0 {
             let key: Option<String> = args.get(1)?;
             if key.is_none() {

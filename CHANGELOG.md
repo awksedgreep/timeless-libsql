@@ -35,6 +35,9 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
 - A logs, traces, or TVF read blocked by another connection's write
   transaction failed with SQLITE_ERROR although its message says to retry as
   for SQLITE_BUSY; it now returns SQLITE_BUSY (#245).
+- The query TVFs and `timeless_log_query_stats` matched table names
+  case-sensitively, so `timeless_log_count('logs')` failed for a table
+  created as `Logs`; they now resolve names as SQL does (#246).
 ## [0.11.7] — 2026-12-05
 
 ### Fixed
