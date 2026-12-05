@@ -92,3 +92,28 @@ fn count_over_time_counts_a_series_once_even_after_a_resent_body() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A LIMIT read streams a prefix of the series. It skipped the last-write
+/// dedupe, so an overwritten timestamp came back twice (#164); every limit
+/// must now give a prefix of the full answer.
+#[test]
+fn a_limited_read_is_a_prefix_of_the_full_answer() {
+    let dir = temp_dir("prefix");
+    let e = engine(&dir);
+    let sid = e.resolve_cached("counter", &HashMap::new()).unwrap();
+    e.write_point(sid, 100, 1.0);
+    e.write_point(sid, 110, 1.5);
+    e.flush_all().unwrap();
+    e.write_point(sid, 100, 2.0);
+    e.write_point(sid, 120, 3.0);
+    e.flush_all().unwrap();
+    e.write_point(sid, 300, 4.0);
+    e.flush_all().unwrap();
+
+    let full = e.query_range_by_id(sid, 0, 1_000).unwrap();
+    assert_eq!(full, vec![(100, 2.0), (110, 1.5), (120, 3.0), (300, 4.0)]);
+    for limit in 1..=full.len() + 2 {
+        let prefix = e.query_range_prefix_by_id(sid, 0, 1_000, limit).unwrap();
+        assert_eq!(prefix, full[..limit.min(full.len())], "LIMIT {limit}");
+    }
+}

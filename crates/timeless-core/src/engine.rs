@@ -4086,9 +4086,27 @@ impl Engine {
         }
         let pk = PartitionKey { series_id };
         let matching: Vec<ChunkMeta> = self.chunk_metas(pk.series_id, t_start, t_end)?;
+        // Chunks come in (min_ts, insertion) order. When one overlaps an
+        // earlier one, a later write may replace a point already passed, so
+        // the prefix is taken from the full last-write-wins answer; the
+        // stream below once returned both values of an overwritten
+        // timestamp (#164).
+        let mut seen_max = None;
+        let overlapping = matching.iter().any(|meta| {
+            let overlaps = seen_max.is_some_and(|max_ts| meta.min_ts <= max_ts);
+            seen_max = Some(seen_max.map_or(meta.max_ts, |max_ts: i64| max_ts.max(meta.max_ts)));
+            overlaps
+        });
+        if overlapping {
+            let mut points = self.query_range_by_id_inner(series_id, t_start, t_end)?;
+            points.truncate(max_points);
+            return Ok(points);
+        }
         let mut out = Vec::new();
         for meta in &matching {
-            for point in self.read_chunk_data(meta, t_start, t_end)? {
+            let mut points = self.read_chunk_data(meta, t_start, t_end)?;
+            Self::sort_and_dedupe_last_write(&mut points);
+            for point in points {
                 out.push(point);
                 if out.len() == max_points {
                     return Ok(out);

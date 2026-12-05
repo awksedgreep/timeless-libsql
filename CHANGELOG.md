@@ -14,6 +14,18 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
 
 ## [Unreleased]
 
+### Fixed
+
+- A `LIMIT` on `timeless_raw` or on the metrics table read a prefix of each
+  series without the last-write-wins dedupe, so a timestamp written twice
+  came back with both values; any limit, even one larger than the result,
+  changed the answer. A limited read is now always a prefix of the full
+  answer (#164).
+- `LIMIT`/`OFFSET` pages of `timeless_raw` and `timeless_raw_batches` took
+  series in id order and sorted them by labels afterwards, so consecutive
+  pages repeated some rows and never returned others. Series are now read in
+  the output's labels order (#165).
+
 ## [0.11.1] — 2026-12-05
 
 ### Changed

@@ -2434,6 +2434,61 @@ mod schema_tests {
             .unwrap()
     }
 
+    /// LIMIT/OFFSET pages of timeless_raw and timeless_raw_batches must
+    /// partition the full answer: series were once read in id order and
+    /// sorted by labels afterwards, so pages repeated and skipped rows
+    /// (#165). An overwritten point must not reappear under a LIMIT (#164).
+    #[test]
+    fn limited_raw_reads_page_through_the_full_answer() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::register_telemetry(&db).unwrap();
+        db.execute_batch(
+            "CREATE VIRTUAL TABLE m USING timeless_metrics;
+             INSERT INTO m(name, ts, value, labels) VALUES
+               ('cpu', 100, 1, '{\"h\":\"z\"}'), ('cpu', 110, 2, '{\"h\":\"z\"}'),
+               ('cpu', 120, 3, '{\"h\":\"z\"}');
+             INSERT INTO m(name, ts, value, labels) VALUES
+               ('cpu', 100, 4, '{\"h\":\"a\"}'), ('cpu', 110, 5, '{\"h\":\"a\"}');
+             INSERT INTO m(m) VALUES ('flush');
+             INSERT INTO m(name, ts, value, labels) VALUES ('cpu', 100, 9, '{\"h\":\"z\"}');
+             INSERT INTO m(m) VALUES ('flush');",
+        )
+        .unwrap();
+        let read = |sql: &str| -> Vec<String> {
+            db.prepare(sql)
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        let raw = "SELECT json_extract(labels, '$.h') || '@' || ts || '=' || value \
+                   FROM timeless_raw('m', 'cpu', NULL, 0, 1000)";
+        let all = read(raw);
+        assert_eq!(
+            all,
+            [
+                "a@100=4.0",
+                "a@110=5.0",
+                "z@100=9.0",
+                "z@110=2.0",
+                "z@120=3.0"
+            ]
+        );
+        for size in 1..=all.len() {
+            let mut paged = Vec::new();
+            for offset in (0..all.len()).step_by(size) {
+                paged.extend(read(&format!("{raw} LIMIT {size} OFFSET {offset}")));
+            }
+            assert_eq!(paged, all, "pages of {size}");
+        }
+        let batches = "SELECT json_extract(labels, '$.h') \
+                       FROM timeless_raw_batches('m', 'cpu', NULL, 0, 1000)";
+        assert_eq!(read(batches), ["a", "z"]);
+        assert_eq!(read(&format!("{batches} LIMIT 1")), ["a"]);
+        assert_eq!(read(&format!("{batches} LIMIT 1 OFFSET 1")), ["z"]);
+    }
+
     /// SQLite tells a virtual table only of the savepoints opened after it
     /// joins a transaction. Rolling back to one opened before (#158) must
     /// still take the points with it: they were once stored at commit under

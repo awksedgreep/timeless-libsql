@@ -2504,26 +2504,41 @@ unsafe impl VTabCursor for RawCursor<'_> {
             .refresh_authoritative_state()
             .map_err(module_err)?;
         let candidates = metric_candidates(&shared.engine, &metric, &eq, &matchers, selection)?;
+        // Rows are ordered by (labels, ts, series_id). Reading series in
+        // labels order makes the first `capacity` rows read the first rows
+        // of the whole answer; reading them in series-id order once gave
+        // each LIMIT/OFFSET page a different subset (#165). Series sharing
+        // one label set (different metrics) are read together and merged.
+        let mut candidates: Vec<(i64, String)> = candidates
+            .into_iter()
+            .map(|(sid, labels)| (sid, labels_to_json(&labels)))
+            .collect();
+        candidates.sort_by(|a, b| (&a.1, a.0).cmp(&(&b.1, b.0)));
 
         let mut rows = Vec::new();
-        for (sid, labels) in candidates {
+        for group in candidates.chunk_by(|a, b| a.1 == b.1) {
             let remaining = capacity.map(|capacity| capacity.saturating_sub(rows.len()));
             if remaining == Some(0) {
                 break;
             }
-            let labels_json = labels_to_json(&labels);
-            let points = match remaining {
-                Some(remaining) => shared
-                    .engine
-                    .query_range_prefix_by_id(sid, start, stop, remaining),
-                None => shared.engine.query_range_by_id(sid, start, stop),
+            let first = rows.len();
+            for (sid, labels_json) in group {
+                let points = match remaining {
+                    Some(remaining) => shared
+                        .engine
+                        .query_range_prefix_by_id(*sid, start, stop, remaining),
+                    None => shared.engine.query_range_by_id(*sid, start, stop),
+                }
+                .map_err(module_err)?;
+                for (ts, value) in points {
+                    rows.push((*sid, labels_json.clone(), ts, value));
+                }
             }
-            .map_err(module_err)?;
-            for (ts, value) in points {
-                rows.push((sid, labels_json.clone(), ts, value));
+            rows[first..].sort_by(|a, b| (a.2, a.0).cmp(&(b.2, b.0)));
+            if let Some(capacity) = capacity {
+                rows.truncate(capacity);
             }
         }
-        rows.sort_by(|a, b| (&a.1, a.2, a.0).cmp(&(&b.1, b.2, b.0)));
         self.rows = rows;
         self.pos = 0;
         Ok(())
@@ -2656,6 +2671,11 @@ unsafe impl VTabCursor for RawBatchCursor<'_> {
 
         let mut rows = Vec::new();
         if let Some(capacity) = capacity {
+            // In the output's (labels, series_id) order, so the first
+            // `capacity` non-empty series are the first rows of the whole
+            // answer and LIMIT/OFFSET pages neither repeat nor skip (#165).
+            let mut candidates = candidates;
+            candidates.sort_by(|a, b| (&a.1, a.0).cmp(&(&b.1, b.0)));
             for (sid, labels) in candidates {
                 if rows.len() == capacity {
                     break;
