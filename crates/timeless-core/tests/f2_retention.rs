@@ -432,3 +432,59 @@ fn raw_retention_over_a_backlog_deletes_in_batches() {
         vec![(1_000_000, 2.0)]
     );
 }
+
+/// One row far in the future (microseconds in a millisecond table) must not
+/// move the retention cutoff past every real row (#212): with the table's
+/// unit known, the high water is held to a day past the wall clock.
+#[test]
+fn block_engine_retention_ignores_a_far_future_row() {
+    let engine = BlockEngine::new(
+        Box::new(MemBlockStore::new()),
+        BlockEngineConfig {
+            auto_optimize_interval_flushes: 0,
+            flush_threshold: 100_000,
+            native_per_second: 1_000,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let now_ms = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+    let week_ms = 7 * 86_400_000;
+    engine.set_retention(Some(week_ms));
+    let entry = |ts: i64| LogEntry {
+        ts,
+        level: 1,
+        severity: None,
+        message: format!("m{ts}"),
+        metadata: vec![],
+        metadata_json: None,
+    };
+    // A row older than the window still expires once recent rows arrive.
+    engine.push(entry(now_ms - 2 * week_ms)).unwrap();
+    engine.flush().unwrap();
+    for i in 0..100 {
+        engine.push(entry(now_ms - 3_600_000 + i)).unwrap();
+    }
+    engine.flush().unwrap();
+    engine.push(entry(now_ms * 1_000)).unwrap();
+    engine.flush().unwrap();
+
+    let q = LogQuery {
+        ts_min: i64::MIN,
+        ts_max: i64::MAX,
+        level: None,
+        severity: None,
+        metadata_eq: vec![],
+        message_contains: None,
+        message_like_prune: None,
+    };
+    let rows = engine.query(&q).unwrap();
+    assert_eq!(rows.len(), 101, "recent rows and the stray row survive");
+    assert!(rows.iter().all(|e| e.ts >= now_ms - 3_600_000));
+}

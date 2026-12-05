@@ -363,7 +363,10 @@ Creation arguments:
 - `index_keys=a,b,...`: metadata keys to index and expose as hidden columns;
   the empty string means none.
 - `retention=<n>[s|m|h|d]`: data-time retention in the persisted timestamp
-  unit.
+  unit. The window is measured back from the newest stored timestamp, but
+  never from more than a day past the wall clock, so a stray far-future row
+  cannot push every cutoff past the real data; that row, and the block it
+  was flushed in, outlive retention instead.
 - `message_index=none|trigram`: optional conservative trigram block pruning.
 - `timestamp_unit=ms|us`: persisted row and batch timestamp unit; default
   `ms`.
@@ -427,7 +430,9 @@ to `0`. Service identity uses the stored
 Creation arguments:
 
 - `retention=<n>[s|m|h|d]`: data-time retention in nanoseconds; a bare
-  integer is interpreted as nanoseconds.
+  integer is interpreted as nanoseconds. As for logs, the window is measured
+  from the newest stored timestamp but never from more than a day past the
+  wall clock.
 - `attribute_indexes=<JSON array>`: immutable allowlist of zero through eight
   unique fields. Each element has exactly `scope` (`span`, `resource`, or
   `scope`) and `path` (a non-empty RFC 6901 JSON Pointer no longer than 256

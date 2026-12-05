@@ -2207,3 +2207,70 @@ fn corrupt_span_header_count_and_range_fail_decode() {
         );
     }
 }
+
+/// One span far in the future must not move the retention cutoff past
+/// every real span (#212): with nanosecond units known, the high water is
+/// held to a day past the wall clock.
+#[test]
+fn retention_ignores_a_far_future_span() {
+    let engine = SpanBlockEngine::new(
+        Box::new(MemSpanStore::new()),
+        SpanEngineConfig {
+            auto_optimize_interval_flushes: 0,
+            flush_threshold: 100_000,
+            native_per_second: 1_000_000_000,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let now_ns = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    )
+    .unwrap();
+    let day_ns = 86_400 * 1_000_000_000_i64;
+    engine.set_retention(Some(7 * day_ns));
+    // An expired span still goes once a recent one moves the cutoff.
+    engine
+        .push(span(
+            1,
+            3,
+            None,
+            "expired",
+            "s",
+            0,
+            0,
+            now_ns - 14 * day_ns,
+            &[],
+        ))
+        .unwrap();
+    engine.flush().unwrap();
+    engine
+        .push(span(
+            1,
+            1,
+            None,
+            "recent",
+            "s",
+            0,
+            0,
+            now_ns - 3_600_000_000_000,
+            &[],
+        ))
+        .unwrap();
+    engine.flush().unwrap();
+    engine
+        .push(span(1, 2, None, "stray", "s", 0, 0, i64::MAX / 2, &[]))
+        .unwrap();
+    engine.flush().unwrap();
+    let mut names: Vec<String> = engine
+        .query(&full_range_query())
+        .unwrap()
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    names.sort();
+    assert_eq!(names, ["recent", "stray"]);
+}

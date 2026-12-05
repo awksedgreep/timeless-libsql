@@ -49,6 +49,11 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   failure no caller received is reported by the next explicit flush,
   backup or shutdown, and the latest one appears as `last_error` in stats
   (#211).
+- Logs and traces retention measured its cutoff from the newest stored
+  timestamp with no limit, so one row from a bad clock, or in microseconds
+  in a millisecond table, deleted every other row at the next flush. As for
+  metrics (#159), the high water is now held to a day past the wall clock;
+  such a row outlives retention instead (#212).
 
 ## [0.11.4] — 2026-12-05
 

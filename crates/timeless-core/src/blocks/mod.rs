@@ -344,3 +344,25 @@ pub trait BlockStore: Send + Sync {
     fn save_meta(&self, key: &str, value: &[u8]) -> Result<(), String>;
     fn load_meta(&self, key: &str) -> Result<Option<Vec<u8>>, String>;
 }
+
+/// The furthest ahead a retention high water may sit: a day past the wall
+/// clock, in a store's native units (`per_second` ticks a second). One row
+/// in the wrong unit (microseconds in a millisecond table) or from a bad
+/// clock would otherwise move every retention cutoff past all real data
+/// (#212); such a row now outlives retention instead, with the block it
+/// was flushed in. A `per_second` of 0 (unknown units) leaves the high
+/// water uncapped.
+pub(crate) fn retention_high_water_cap(per_second: i64) -> i64 {
+    const FUTURE_SLACK_SECS: i64 = 86_400;
+    if per_second <= 0 {
+        return i64::MAX;
+    }
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(i64::MAX, |now| {
+            i64::try_from(now.as_secs()).unwrap_or(i64::MAX)
+        });
+    now_secs
+        .saturating_add(FUTURE_SLACK_SECS)
+        .saturating_mul(per_second)
+}

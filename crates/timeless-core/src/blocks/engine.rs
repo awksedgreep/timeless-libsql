@@ -68,6 +68,13 @@ pub struct BlockEngineConfig {
     /// widening a live block. 1 = merged span may not exceed the covered
     /// span at all; 2 = tolerate gaps up to the data's own width.
     pub merge_span_growth_limit: i64,
+    /// Native timestamp ticks per second (1,000 for a millisecond table).
+    /// Retention measures its cutoff from the newest stored timestamp, but
+    /// never from further ahead than a day past the wall clock in these
+    /// units, so one far-future row cannot expire everything else (#212).
+    /// 0, the default, leaves the high water uncapped (a unit-agnostic
+    /// engine cannot place the wall clock).
+    pub native_per_second: i64,
     /// F6: index message TRIGRAMS per block (`tg:<hex>` terms + the
     /// `tg:` marker), enabling sound block pruning for substring LIKE.
     /// Opt-in — the index costs term-table space.
@@ -96,6 +103,7 @@ pub struct BlockEngineConfig {
 impl Default for BlockEngineConfig {
     fn default() -> Self {
         BlockEngineConfig {
+            native_per_second: 0,
             flush_threshold: 8192,
             zstd_level: 7,
             merge_target_entries: 8192,
@@ -2080,6 +2088,9 @@ impl BlockEngine {
         let Some(high_water) = self.ts_range().1 else {
             return Ok(0); // empty
         };
+        let high_water = high_water.min(crate::blocks::retention_high_water_cap(
+            self.config.native_per_second,
+        ));
         let cutoff = high_water.saturating_sub(retention);
         let slice = (retention / 16).max(1);
         let floor = self.retention_floor.load(Ordering::Relaxed);

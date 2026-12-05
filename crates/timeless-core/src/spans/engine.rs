@@ -51,6 +51,10 @@ pub struct SpanEngineConfig {
     /// boundary rule (PLAN.md "Pruning & retention"), same as logs.
     /// Default uncapped (unit-agnostic engine can't pick a default).
     pub merge_max_ts_span: i64,
+    /// Native timestamp ticks per second (10^9 for nanosecond spans). As
+    /// for logs, retention's high water is held to a day past the wall
+    /// clock in these units; 0, the default, leaves it uncapped.
+    pub native_per_second: i64,
     /// Exact JSON-Pointer fields that receive fixed-size per-block negative
     /// filters. Empty preserves the historical trace storage layout.
     pub attribute_indexes: Vec<SpanAttributeIndex>,
@@ -71,6 +75,7 @@ impl Default for SpanEngineConfig {
             zstd_level: 7,
             merge_target_entries: 8192,
             merge_max_ts_span: i64::MAX,
+            native_per_second: 0,
             attribute_indexes: Vec::new(),
             auto_optimize_interval_flushes: 30,
             auto_optimize_budget_entries: 32_768,
@@ -1684,6 +1689,9 @@ impl SpanBlockEngine {
         let Some(high_water) = self.ts_range().1 else {
             return Ok(0); // empty
         };
+        let high_water = high_water.min(crate::blocks::retention_high_water_cap(
+            self.config.native_per_second,
+        ));
         let cutoff = high_water.saturating_sub(retention);
         let slice = (retention / 16).max(1);
         let floor = self.retention_floor.load(Ordering::Relaxed);
