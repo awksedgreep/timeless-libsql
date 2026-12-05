@@ -14,7 +14,10 @@ pub mod otlp_http;
 mod prometheus;
 
 pub use admission::{BytesGate, GatePermit};
-pub use auth::{protect_router, AuthConfig, ClaimLimits, VerifiedClaims, RESULT_ROWS_HEADER};
+pub use auth::{
+    protect_router, AuthConfig, ClaimLimits, VerifiedClaims, RESULT_ROWS_HEADER,
+    STREAMING_RESPONSE_HEADER,
+};
 pub use error::{native_error, native_error_with_message, native_internal_error};
 pub use filesystem::copy_on_write_warning;
 pub use lease::{acquire_database_lease, DatabaseLease};

@@ -23,6 +23,47 @@ const MAX_TOKEN_BYTES: usize = 32_768;
 const CLOCK_SKEW_SECONDS: i64 = 30;
 pub const RESULT_ROWS_HEADER: &str = "x-timeless-result-rows";
 
+/// Set by a handler whose response streams until the client leaves (live
+/// tail). The auth layer then passes the body through as it is produced,
+/// ending it once the claim's response-byte limit is spent, instead of
+/// buffering it: buffering an endless stream delivered nothing and held
+/// the request's admission slot for the life of the connection (#225).
+/// The header itself is removed before the response leaves.
+pub const STREAMING_RESPONSE_HEADER: &str = "x-timeless-streaming";
+
+/// A response body that ends once `remaining` bytes have been sent; the
+/// chunk that would cross the limit is not sent.
+struct ByteLimitedStream {
+    inner: axum::body::BodyDataStream,
+    remaining: usize,
+}
+
+impl futures_core::Stream for ByteLimitedStream {
+    type Item = Result<axum::body::Bytes, axum::Error>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        use std::task::Poll;
+        if self.remaining == 0 {
+            return Poll::Ready(None);
+        }
+        match std::pin::Pin::new(&mut self.inner).poll_next(cx) {
+            Poll::Ready(Some(Ok(chunk))) => {
+                if chunk.len() > self.remaining {
+                    self.remaining = 0;
+                    Poll::Ready(None)
+                } else {
+                    self.remaining -= chunk.len();
+                    Poll::Ready(Some(Ok(chunk)))
+                }
+            }
+            other => other,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct AuthConfig {
     verifier: Option<Arc<AuthVerifier>>,
@@ -526,6 +567,13 @@ async fn authorize(State(config): State<AuthConfig>, request: Request, next: Nex
         }
     }
     parts.headers.remove(RESULT_ROWS_HEADER);
+    if parts.headers.remove(STREAMING_RESPONSE_HEADER).is_some() {
+        let stream = ByteLimitedStream {
+            inner: body.into_data_stream(),
+            remaining: claims.limits.max_response_bytes,
+        };
+        return Response::from_parts(parts, Body::from_stream(stream));
+    }
     match to_bytes(body, claims.limits.max_response_bytes).await {
         Ok(body) => Response::from_parts(parts, Body::from(body)),
         Err(_) => {
@@ -2084,5 +2132,61 @@ mod tests {
         let response = request(app, path, token).await;
         assert_eq!(response.0, status);
         assert_eq!(response.1["reason"], reason);
+    }
+
+    /// A streaming response (live tail) passes through the auth layer as it
+    /// is produced and ends at the claim's byte limit; it used to be
+    /// buffered whole, so an endless stream delivered nothing (#225).
+    #[tokio::test]
+    async fn a_streaming_response_is_passed_through_and_byte_limited() {
+        struct Endless;
+        impl futures_core::Stream for Endless {
+            type Item = Result<axum::body::Bytes, std::convert::Infallible>;
+            fn poll_next(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<Self::Item>> {
+                std::task::Poll::Ready(Some(Ok(axum::body::Bytes::from_static(b"abcd\n"))))
+            }
+        }
+        let root = test_root("streaming");
+        let policy_path = root.join("policy.json");
+        let signing = SigningKey::from_bytes(&[17; 32]);
+        write_policy(&policy_path, &signing, 1, &[]);
+        let mut stream_claims = claims(unix_seconds().unwrap());
+        stream_claims["limits"]["max_response_bytes"] = json!(12);
+        let stream_token = token(&signing, stream_claims);
+        let app = protect_router(
+            Router::new().route(
+                "/tail",
+                get(|| async {
+                    Response::builder()
+                        .header(STREAMING_RESPONSE_HEADER, "1")
+                        .body(Body::from_stream(Endless))
+                        .unwrap()
+                }),
+            ),
+            AuthConfig::enforced("metrics", "tenant-a", &policy_path),
+        );
+        let request = Request::builder()
+            .uri("/tail")
+            .header(header::AUTHORIZATION, format!("Bearer {stream_token}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(5), app.oneshot(request))
+            .await
+            .expect("headers arrive before the stream ends")
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.headers().get(STREAMING_RESPONSE_HEADER).is_none());
+        let body = tokio::time::timeout(
+            Duration::from_secs(5),
+            to_bytes(response.into_body(), usize::MAX),
+        )
+        .await
+        .expect("the byte limit ends the stream")
+        .unwrap();
+        assert_eq!(&body[..], b"abcd\nabcd\n");
+        let _ = fs::remove_dir_all(root);
     }
 }

@@ -33,6 +33,11 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   no final flush, no WAL checkpoint, exit code 1, and rows buffered under a
   long flush interval were lost. The shutdown signal now ends every tail
   stream first (#224).
+- With token auth on, live tail (logs and traces) never delivered a row:
+  the auth layer read the whole response before sending it, which an
+  endless stream never finishes, and held the request's admission slot
+  meanwhile. Tail responses now stream through the auth layer and end once
+  the claim's `max_response_bytes` has been sent (#225).
 
 ## [0.11.5] — 2026-12-05
 

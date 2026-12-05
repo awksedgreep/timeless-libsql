@@ -541,6 +541,7 @@ async fn tail(storage: Storage, limits: LogsQueryLimits, form: QueryForm) -> Res
         .status(StatusCode::OK)
         .header("content-type", "application/x-ndjson")
         .header("cache-control", "no-cache")
+        .header(timeless_api_common::STREAMING_RESPONSE_HEADER, "1")
         .body(Body::from_stream(TailStream { subscription }))
         .expect("tail response builds")
 }

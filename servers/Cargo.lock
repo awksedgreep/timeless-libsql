@@ -1879,6 +1879,7 @@ dependencies = [
  "ed25519-dalek",
  "form_urlencoded",
  "fs2",
+ "futures-core",
  "futures-executor",
  "http",
  "libc",
