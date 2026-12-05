@@ -14,6 +14,19 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
 
 ## [Unreleased]
 
+### Fixed
+
+- The LogsQL `service:` shortcut took any value literally, so
+  `service:api*`, `service:~"api.*"`, `service:i(api)` and
+  `service:exact(api)` matched nothing. Only a plain word or a quoted value
+  takes the shortcut now; every other value is a field filter (#226).
+- A repeated `level:`, `service:` (or indexed `host`/`path`/`status`)
+  term replaced the earlier one, so `level:error level:info` returned every
+  info row. Every such term now applies (#227).
+- Any LogsQL word starting with `range` (`ranges`, `host:rangeland`) was
+  rejected as a malformed numeric range; only `range(` and `range[` open
+  one now (#241).
+
 ## [0.11.6] — 2026-12-05
 
 ### Fixed

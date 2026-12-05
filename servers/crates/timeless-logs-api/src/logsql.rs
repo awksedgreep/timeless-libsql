@@ -6320,13 +6320,14 @@ fn parse_with_scoped_context(
                             "unsupported LogsQL level {level:?}"
                         )));
                     }
-                    spec.level = Some(level);
+                    push_level(&mut spec, level)?;
                 }
                 LogsqlTerm::Token(token)
                     if token.starts_with("service:")
                         && uses_legacy_exact_syntax(&token, "service:") =>
                 {
-                    spec.service = Some(required_logsql_value(&token, "service:")?);
+                    let service = required_logsql_value(&token, "service:")?;
+                    push_metadata_eq(&mut spec, "service", service);
                 }
                 LogsqlTerm::Token(token) if token.starts_with("_time:") => {
                     let window = required_logsql_value(&token, "_time:")?;
@@ -8706,6 +8707,54 @@ fn parse_prefix_filter(token: &str) -> Result<Option<(String, bool)>, LogsqlErro
     Ok(Some((value.to_owned(), false)))
 }
 
+/// Push `level` down, or, when an earlier term already pushed a different
+/// one, keep that and require this one too as a residual: a second term
+/// used to replace the first, so `level:error level:info` returned every
+/// info row (#227).
+fn push_level(spec: &mut QuerySpec, level: String) -> Result<(), LogsqlError> {
+    if !matches!(
+        level.as_str(),
+        "debug" | "info" | "notice" | "warning" | "error" | "critical" | "alert" | "emergency"
+    ) {
+        return Err(LogsqlError::malformed(format!(
+            "unsupported LogsQL level {level:?}"
+        )));
+    }
+    match spec.level.as_deref() {
+        Some(existing) if existing != level => append_predicate(
+            spec,
+            LogPredicate::Exact {
+                field: LogField::Level,
+                value: level,
+            },
+        ),
+        _ => spec.level = Some(level),
+    }
+    Ok(())
+}
+
+/// As [`push_level`], for `service` and the indexed host/path/status keys.
+fn push_metadata_eq(spec: &mut QuerySpec, key: &str, value: String) {
+    let existing = if key == "service" {
+        spec.service.as_deref()
+    } else {
+        spec.metadata_eq.get(key).map(String::as_str)
+    };
+    match existing {
+        Some(existing) if existing != value => append_predicate(
+            spec,
+            LogPredicate::Exact {
+                field: LogField::Metadata(vec![key.to_owned()]),
+                value,
+            },
+        ),
+        _ if key == "service" => spec.service = Some(value),
+        _ => {
+            spec.metadata_eq.insert(key.to_owned(), value);
+        }
+    }
+}
+
 fn append_predicate(spec: &mut QuerySpec, predicate: LogPredicate) {
     spec.predicate = Some(match spec.predicate.take() {
         None => predicate,
@@ -9545,11 +9594,8 @@ fn numeric_range_shape(value: &str) -> Result<Option<(&str, NumericOp, NumericOp
                 .map(|inner| (inner, NumericOp::GreaterOrEqual))
         })
     else {
-        if value.starts_with("range") {
-            return Err(LogsqlError::malformed(
-                "LogsQL numeric range must start with range( or range[",
-            ));
-        }
+        // Only `range(` and `range[` open a numeric range; `ranges` or
+        // `rangeland` is an ordinary word (#241).
         return Ok(None);
     };
     let (inner, upper_operator) = if let Some(inner) = inner.strip_suffix(')') {
@@ -9701,14 +9747,14 @@ fn apply_exact_pushdown(
                     "unsupported LogsQL level {value:?}"
                 )));
             }
-            spec.level = Some(value.to_owned());
+            push_level(spec, value.to_owned())?;
         }
         LogField::Metadata(path) if path.as_slice() == ["service"] => {
-            spec.service = Some(value.to_owned());
+            push_metadata_eq(spec, "service", value.to_owned());
         }
         LogField::Metadata(path) if matches!(path.as_slice(), [key] if matches!(key.as_str(), "host" | "path" | "status")) =>
         {
-            spec.metadata_eq.insert(path[0].clone(), value.to_owned());
+            push_metadata_eq(spec, &path[0], value.to_owned());
         }
         LogField::Message | LogField::Time | LogField::Metadata(_) | LogField::FieldPrefix(_) => {}
     }
@@ -10731,40 +10777,15 @@ fn required_logsql_value(token: &str, prefix: &str) -> Result<String, LogsqlErro
     Ok(quoted_value(value)?.unwrap_or_else(|| value.to_owned()))
 }
 
+/// The legacy `level:x` / `service:x` shortcut applies only to a plain word
+/// or one quoted value; any other value syntax (`api*`, `~"re"`, `i(...)`,
+/// `exact(...)`, ...) goes through the general field filter, which the
+/// shortcut used to swallow as a literal (#226).
 fn uses_legacy_exact_syntax(token: &str, prefix: &str) -> bool {
     token.strip_prefix(prefix).is_some_and(|value| {
-        value != "*"
-            && !value.starts_with('=')
-            && !value.starts_with('(')
-            && !value.starts_with('>')
-            && !value.starts_with('<')
-            && !value.starts_with("range(")
-            && !value.starts_with("range[")
-            && ![
-                "in",
-                "contains_all",
-                "contains_any",
-                "equals_common_case",
-                "contains_common_case",
-                "seq",
-                "json_array_contains_any",
-                "ipv4_range",
-                "ipv6_range",
-                "string_range",
-                "len_range",
-                "eq_field",
-                "le_field",
-                "lt_field",
-            ]
-            .iter()
-            .any(|function| is_named_filter_call(value, function))
+        // An empty value takes it too, for its `requires a value` error.
+        value.chars().all(logsql_word_char) || matches!(quoted_value(value), Ok(Some(_)))
     })
-}
-
-fn is_named_filter_call(value: &str, function: &str) -> bool {
-    value
-        .find('(')
-        .is_some_and(|open| value[..open].eq_ignore_ascii_case(function))
 }
 
 fn apply_metadata_filter(
@@ -10922,7 +10943,7 @@ fn apply_metadata_filter(
                 "LogsQL level exact matching requires a string value",
             ));
         };
-        spec.level = Some(level);
+        push_level(spec, level)?;
         return Ok(());
     }
     if matches!(path.as_slice(), [field] if field == "_msg" || field == "message") {
@@ -10948,11 +10969,7 @@ fn apply_metadata_filter(
         let key = &path[0];
         if matches!(key.as_str(), "service" | "host" | "path" | "status") {
             if let Value::String(value) = &expected {
-                if key == "service" {
-                    spec.service = Some(value.clone());
-                } else {
-                    spec.metadata_eq.insert(key.clone(), value.clone());
-                }
+                push_metadata_eq(spec, key, value.clone());
             }
         }
     }
@@ -15670,5 +15687,83 @@ mod tests {
         assert_eq!(plan.spec.ts_min, Some(expected_min));
         assert_eq!(plan.spec.ts_max, Some(expected_min + hour - 1));
         assert!(parse_at("_time:5m offset", TimestampUnit::Microseconds, now).is_err());
+    }
+
+    fn plan_matches(query: &str, row: serde_json::Value) -> bool {
+        let plan = parse_at(query, TimestampUnit::Microseconds, 0).unwrap();
+        let get = |key: &str| row.get(key).and_then(|v| v.as_str()).map(str::to_owned);
+        if plan.spec.level.is_some() && plan.spec.level != get("level") {
+            return false;
+        }
+        if plan.spec.service.is_some() && plan.spec.service != get("service") {
+            return false;
+        }
+        for (key, value) in &plan.spec.metadata_eq {
+            if get(key).as_ref() != Some(value) {
+                return false;
+            }
+        }
+        plan.spec.predicate.is_none_or(|predicate| {
+            crate::pipeline::predicate_matches(
+                &predicate,
+                &row,
+                TimestampUnit::Microseconds,
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .unwrap()
+        })
+    }
+
+    /// `service:` value syntax is a filter, not a literal (#226).
+    #[test]
+    fn service_shortcut_keeps_value_syntax() {
+        let row = serde_json::json!({"_msg": "m", "service": "api-gw"});
+        for query in [
+            "service:api*",
+            r#"service:~"api.*""#,
+            r#"service:i("API-GW")"#,
+            "service:*pi*",
+            "service:exact(api-gw)",
+            "service:api-gw",
+            r#"service:"api-gw""#,
+        ] {
+            assert!(plan_matches(query, row.clone()), "{query}");
+        }
+        assert!(!plan_matches("service:db*", row));
+    }
+
+    /// A repeated level/service term is a conjunction, not a replacement
+    /// (#227).
+    #[test]
+    fn repeated_level_and_service_terms_all_apply() {
+        let info = serde_json::json!({"_msg": "m", "level": "info", "service": "a"});
+        for query in [
+            "level:error level:info",
+            "level:=error level:info",
+            "service:b service:a",
+            "service:a service:=b",
+            "host:x host:=y",
+        ] {
+            assert!(!plan_matches(query, info.clone()), "{query}");
+        }
+        assert!(plan_matches("level:info level:info service:a", info));
+    }
+
+    /// Only `range(` / `range[` open a numeric range (#241).
+    #[test]
+    fn words_starting_with_range_are_words() {
+        let row = serde_json::json!({"_msg": "error ranges", "host": "rangeland"});
+        for query in [
+            "error AND ranges",
+            "host:rangeland",
+            "ranges",
+            "host:rangeland AND error",
+        ] {
+            assert!(plan_matches(query, row.clone()), "{query}");
+        }
+        assert!(plan_matches(
+            "_msg:range",
+            serde_json::json!({"_msg": "range"})
+        ));
     }
 }
