@@ -1167,7 +1167,7 @@ impl SpanBlockStore for ShadowSpanStore {
                     index: filter.index().clone(),
                     bits: bits.clone(),
                 };
-                if bloom.might_contain(filter.scalar_json())? {
+                if filter.bloom_may_match(&bloom)? {
                     retained.push((*location, *meta));
                 }
             }

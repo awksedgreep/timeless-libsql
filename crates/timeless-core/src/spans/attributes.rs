@@ -176,6 +176,22 @@ impl SpanAttributeFilter {
         &self.scalar_json
     }
 
+    /// Whether a block whose bloom is `bloom` may hold a match. Blooms key
+    /// on the stored JSON text, but matching compares numbers as f64, where
+    /// `-0.0 == 0.0`: a zero float filter probes both spellings, or a block
+    /// holding only the other sign is pruned (#264).
+    pub fn bloom_may_match(&self, bloom: &SpanAttributeBloom) -> Result<bool, String> {
+        if bloom.might_contain(&self.scalar_json)? {
+            return Ok(true);
+        }
+        let other_zero = match self.scalar_json.as_str() {
+            "0.0" => "-0.0",
+            "-0.0" => "0.0",
+            _ => return Ok(false),
+        };
+        bloom.might_contain(other_zero)
+    }
+
     pub fn matches_entry(&self, entry: &SpanEntry) -> Result<bool, String> {
         self.matches_json(self.index.scope.json(entry))
     }
@@ -490,5 +506,30 @@ mod tests {
         assert!(blooms[1].might_contain(r#""test""#).unwrap());
         assert_ne!(span_attribute_bloom_checksum(&blooms[0].bits), [0; 8]);
         assert!(validate_span_attribute_bloom(&blooms[0].bits[..10]).is_err());
+    }
+
+    /// `-0.0` and `0.0` match each other, so the bloom must not prune a
+    /// block holding only the other sign (#264).
+    #[test]
+    fn a_zero_filter_matches_either_sign_through_the_bloom() {
+        let index = SpanAttributeIndex::new(SpanAttributeScope::Span, "/x").unwrap();
+        for (stored, filter) in [("-0.0", "0.0"), ("0.0", "-0.0"), ("-0.0", "-0")] {
+            let mut entry = entry();
+            entry.attributes = format!(r#"{{"x":{stored}}}"#).into();
+            let blooms = build_span_attribute_blooms(
+                std::slice::from_ref(&entry),
+                std::slice::from_ref(&index),
+            )
+            .unwrap();
+            let filter = SpanAttributeFilter::parse(&format!(
+                r#"{{"scope":"span","path":"/x","value":{filter}}}"#
+            ))
+            .unwrap();
+            assert!(filter.matches_entry(&entry).unwrap(), "stored {stored}");
+            assert!(
+                filter.bloom_may_match(&blooms[0]).unwrap(),
+                "stored {stored}: the bloom pruned an exact match"
+            );
+        }
     }
 }

@@ -25,6 +25,10 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   generation has moved. Logs and traces also stop trusting the generation
   they recorded inside a rolled-back transaction, which another writer could
   reach again (#263).
+- Traces: an `attribute_filter` on `0.0` missed a flushed span whose value
+  was `-0.0`, or the reverse. Matching treats the two as equal, but the
+  block bloom keys on the JSON text and pruned the block. A zero filter now
+  probes both spellings, so blocks already written stay correct (#264).
 
 ## [0.11.8] — 2026-12-05
 
