@@ -321,6 +321,13 @@ pub(crate) fn compile_filter(
         parse_matchers_json(txt).map_err(|e| module_err(format!("{module}: filter: {e}")))?
     {
         match spec {
+            // `""` also matches a series without the label (an absent
+            // label is the empty string), which no index lookup finds: it
+            // is a matcher, as PromQL's `x=""` is (#181).
+            MatcherSpec::Eq(v) if v.is_empty() => {
+                let re = compile_anchored(module, &key, "")?;
+                rest.push((key, LabelMatcher::Re(re)));
+            }
             MatcherSpec::Eq(v) => {
                 eq.insert(key, v);
             }
@@ -659,6 +666,17 @@ mod matcher_semantics_tests {
         let (_, m) = compile_filter("t", r#"{"env": {"nre": ".+"}}"#).unwrap();
         assert!(matchers_pass(&labels(&[]), &m));
         assert!(!matchers_pass(&labels(&[("env", "dev")]), &m));
+    }
+
+    /// `{"host": ""}` matches a series without `host`, as `re: ""` does
+    /// and as `neq: ""` excludes it (#181).
+    #[test]
+    fn empty_equality_matches_an_absent_label() {
+        let (eq, m) = compile_filter("t", r#"{"host": ""}"#).unwrap();
+        assert!(eq.is_empty());
+        assert!(matchers_pass(&labels(&[("env", "a")]), &m));
+        assert!(matchers_pass(&labels(&[("host", "")]), &m));
+        assert!(!matchers_pass(&labels(&[("host", "web")]), &m));
     }
 
     #[test]

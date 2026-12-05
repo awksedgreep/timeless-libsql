@@ -2500,6 +2500,34 @@ mod schema_tests {
         assert_eq!(latest, 2.0);
     }
 
+    /// An empty-string equality matches a series without the label, in
+    /// the TVFs as in PromQL (#181).
+    #[test]
+    fn empty_equality_filter_matches_series_without_the_label() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::register_telemetry(&db).unwrap();
+        db.execute_batch(
+            r#"CREATE VIRTUAL TABLE m USING timeless_metrics;
+               INSERT INTO m(name, ts, value, labels) VALUES
+                 ('g', 1, 1, '{"host":"web"}'),
+                 ('g', 1, 2, '{"host":""}'),
+                 ('g', 1, 3, '{"env":"prod"}');
+               INSERT INTO m(m) VALUES ('flush');"#,
+        )
+        .unwrap();
+        let count = |filter: &str| -> i64 {
+            db.query_row(
+                "SELECT count(*) FROM timeless_series('m', 'g', ?1)",
+                [filter],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(count(r#"{"host":""}"#), 2);
+        assert_eq!(count(r#"{"host":{"neq":""}}"#), 1);
+        assert_eq!(count(r#"{"host":"web"}"#), 1);
+    }
+
     /// A self-maintenance step that fails — here on an unreadable chunk —
     /// is counted and does not fail the commit that ran it, nor every
     /// commit after it (#178).

@@ -45,6 +45,11 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   them as one chunk, which no read could decode ("chunk claims ... points"),
   and compaction failed on it too. A flush now splits such a partition into
   chunks the read path accepts (#180).
+- A filter `{"host": ""}` matched only series whose `host` was explicitly
+  empty, so a series without `host` matched neither `host = ""` nor
+  `host != ""`. It now also matches a series without the label, as the
+  documented "absent label is the empty string" rule and PromQL's `host=""`
+  say (#181).
 
 ## [0.11.2] — 2026-12-05
 

@@ -171,8 +171,10 @@ value from a joined CTE into a hidden virtual-table input.
 `tbl` accepts `table` in `main` or `schema.table` for an attached database.
 Metric `filter` inputs are JSON objects. A string value means equality; matcher
 objects are `{"neq":"v"}`, `{"re":"pattern"}`, or
-`{"nre":"pattern"}`. Regular expressions use Rust's RE2-family engine,
-are fully anchored, and treat an absent label as the empty string.
+`{"nre":"pattern"}`. Regular expressions use Rust's RE2-family engine and
+are fully anchored; a pattern must parse on its own. Every matcher, equality
+included, treats an absent label as the empty string: `{"host":""}` matches
+a series without `host`.
 
 Metric raw, aggregate, latest, rollup, and catalog bounds are inclusive unless
 the individual entry says otherwise. Grid lookback and window reduction
