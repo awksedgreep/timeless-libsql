@@ -14,6 +14,21 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
 
 ## [Unreleased]
 
+### Fixed
+
+- LogsQL regexp (`host:~"web.*"`), prefix (`host:web*`), substring
+  (`host:*eb*`) and `i(...)` field filters inside `AND`/`OR`/`NOT` groups,
+  `| filter`, `options(global_filter=...)` and live tail were compiled as
+  exact matches on the raw text, so they matched nothing. They now mean the
+  same as at the top level (#218).
+- Lowercase `and`, `or` and `not` inside a grouped filter were searched as
+  words; LogsQL operators are case-insensitive, as in VictoriaLogs (#219).
+- `offset` after a plain `_time:` filter (`_time:5m offset 1h`) was read as
+  two search words; it now shifts the window back, as for `day_range` and
+  `week_range` (#220).
+- `-field:(a OR b)` searched a field literally named `-field` and dropped
+  the negation; it now negates the group (#221).
+
 ## [0.11.5] — 2026-12-05
 
 ### Fixed

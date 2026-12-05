@@ -187,7 +187,8 @@ The Rust LogsQL layer now composes these public rows into case-sensitive
 Unicode word and phrase filters, word/phrase prefixes, literal substring,
 bounded RE2-compatible regexp, case-insensitive forms, full-message exactness,
 typed numeric comparisons and open/closed ranges, logical retained-value
-types, and `NOT`/`AND`/`OR` expressions with parentheses. Indexed service,
+types, and `NOT`/`AND`/`OR` expressions (operators in any case; `-field:(...)`
+negates a field group) with parentheses. Indexed service,
 severity, time, and configured metadata constraints are pushed only when they
 are safe top-level conjuncts; `OR` and `NOT` remain above the extension so
 candidate pruning cannot change truth values. Regex and every decoded-row
@@ -480,6 +481,10 @@ row field-set expansion for literal prefix selection and retained string/null
 exactness. LogsQL parsing, word/phrase/range/rich-value semantics, RFC3339
 `_time` projection, composition, limits, cancellation, and envelopes remain
 in the Rust API. No extension primitive or storage-format change is involved.
+
+Any `_time:` filter (`_time:5m`, `_time:[start, end)`, `_time:>=t`) may be
+followed by `offset duration`, which moves the whole window back by the
+duration: `_time:5m offset 1h` selects the five minutes ending an hour ago.
 
 `_time:day_range[start, end] offset duration` filters by a repeated UTC time-
 of-day interval. Bounds accept `HH:MM` or `HHMM`; `[`/`]` include the exact

@@ -8807,6 +8807,16 @@ fn lex_logical_tokens(input: &str) -> Result<Vec<LogicalToken>, LogsqlError> {
             index += character.len_utf8();
         }
         if let Some(field) = field_group {
+            // `-field:(a OR b)` negates the group, as `-field:a` negates
+            // one value; the `-` used to become part of the field name
+            // (#221).
+            let field = match field.strip_prefix('-') {
+                Some(field) => {
+                    tokens.push(LogicalToken::Not);
+                    field.to_owned()
+                }
+                None => field,
+            };
             if field.is_empty() {
                 return Err(LogsqlError::malformed(
                     "LogsQL field-scoped group requires a field name",
@@ -8839,6 +8849,13 @@ fn is_time_range_prefix(prefix: &str) -> bool {
             .is_some_and(|suffix| suffix.eq_ignore_ascii_case(":range"))
 }
 
+/// The name an `offset` error uses for a `_time:` filter that may carry
+/// one: every `_time:` filter may, not only day_range and week_range;
+/// `_time:5m offset 1h` used to become two search words (#220).
+fn time_filter_offset_name(atom: &str) -> Option<&str> {
+    repeating_time_range_name(atom).or_else(|| atom.starts_with("_time:").then_some("_time"))
+}
+
 fn repeating_time_range_name(atom: &str) -> Option<&str> {
     let value = atom.strip_prefix("_time:")?;
     ["day_range", "week_range"].into_iter().find(|function| {
@@ -8859,7 +8876,7 @@ fn combine_repeating_time_range_offset_tokens(
             index += 1;
             continue;
         };
-        if let Some(function) = repeating_time_range_name(atom) {
+        if let Some(function) = time_filter_offset_name(atom) {
             if matches!(tokens.get(index + 1), Some(LogicalToken::Atom(offset)) if offset.eq_ignore_ascii_case("offset"))
             {
                 let (duration, consumed) = match (tokens.get(index + 2), tokens.get(index + 3)) {
@@ -8930,10 +8947,12 @@ fn push_logical_atom(tokens: &mut Vec<LogicalToken>, atom: &str) -> Result<(), L
     if atom.is_empty() {
         return Err(LogsqlError::malformed("empty LogsQL logical token"));
     }
+    // VictoriaLogs operators are case-insensitive: a lowercase `or`
+    // inside a group used to become a search word (#219).
     match atom {
-        "AND" => tokens.push(LogicalToken::And),
-        "OR" => tokens.push(LogicalToken::Or),
-        "NOT" => tokens.push(LogicalToken::Not),
+        _ if atom.eq_ignore_ascii_case("and") => tokens.push(LogicalToken::And),
+        _ if atom.eq_ignore_ascii_case("or") => tokens.push(LogicalToken::Or),
+        _ if atom.eq_ignore_ascii_case("not") => tokens.push(LogicalToken::Not),
         _ if atom.starts_with('-') && atom.len() > 1 => {
             tokens.push(LogicalToken::Not);
             tokens.push(LogicalToken::Atom(atom[1..].to_owned()));
@@ -9240,10 +9259,44 @@ fn compile_field_filter(
     if let Some(predicate) = parse_field_comparison_filter(value, field.clone())? {
         return Ok(predicate);
     }
+    // The same value forms the top-level path (apply_metadata_filter)
+    // and unqualified atoms accept: without them, `host:web*`,
+    // `host:~"web.*"`, `host:*eb*` and `host:i(web)` inside AND/OR/NOT,
+    // `| filter` and live tail fell through to an exact match on the
+    // raw text and matched nothing (#218).
+    if let Some(predicate) = parse_case_insensitive_filter(value)? {
+        return Ok(predicate_for_field(predicate, field));
+    }
     if let Some(matcher) = parse_pattern_match_filter(value)? {
         return Ok(LogPredicate::PatternMatch {
             field: field.clone(),
             matcher,
+        });
+    }
+    if let Some(regex) = parse_regexp_filter(value)? {
+        return Ok(LogPredicate::Regex {
+            field: field.clone(),
+            regex,
+        });
+    }
+    if let Some(value) = parse_substring_filter(value)? {
+        return Ok(LogPredicate::Substring {
+            field: field.clone(),
+            value,
+            case_insensitive: false,
+        });
+    }
+    if let Some((value, phrase)) = parse_prefix_filter(value)? {
+        return Ok(LogPredicate::Prefix {
+            field: field.clone(),
+            value,
+            phrase,
+            case_insensitive: false,
+        });
+    }
+    if empty_group_value(value)? {
+        return Ok(LogPredicate::Empty {
+            field: field.clone(),
         });
     }
     if value == "*" {
@@ -10649,7 +10702,7 @@ fn combine_repeating_time_range_offset_terms(
     let mut index = 0usize;
     while index < raw_terms.len() {
         let term = &raw_terms[index];
-        if let Some(function) = repeating_time_range_name(term) {
+        if let Some(function) = time_filter_offset_name(term) {
             if raw_terms
                 .get(index + 1)
                 .is_some_and(|value| value.eq_ignore_ascii_case("offset"))
@@ -11467,6 +11520,33 @@ fn apply_time_filter(
     timestamp_unit: TimestampUnit,
     query_now: i64,
 ) -> Result<(), LogsqlError> {
+    // `<filter> offset <duration>` moves the whole window back by the
+    // duration, as in VictoriaLogs (#220).
+    if let Some((window, offset)) = split_time_offset(value)? {
+        let offset = match timestamp_unit {
+            TimestampUnit::Milliseconds => offset / 1_000_000,
+            TimestampUnit::Microseconds => offset / 1_000,
+        };
+        let mut shifted = QuerySpec::default();
+        apply_time_filter(&mut shifted, window, timestamp_unit, query_now)?;
+        let shift = |bound: Option<i64>| {
+            bound
+                .map(|bound| {
+                    bound.checked_sub(offset).ok_or_else(|| {
+                        LogsqlError::malformed("LogsQL time offset moves the window out of range")
+                    })
+                })
+                .transpose()
+        };
+        let (lower, upper) = (shift(shifted.ts_min)?, shift(shifted.ts_max)?);
+        if matches!((lower, upper), (Some(lower), Some(upper)) if lower > upper) {
+            // An empty window (`_time:0s`) stays empty.
+            spec.ts_min = lower;
+            spec.ts_max = upper;
+            return Ok(());
+        }
+        return tighten_time_bounds(spec, lower, upper);
+    }
     if matches!(value.as_bytes().first(), Some(b'[' | b'(')) {
         let start_inclusive = value.starts_with('[');
         let end_inclusive = value.ends_with(']');
@@ -11539,6 +11619,23 @@ fn apply_time_filter(
         Some(query_now.saturating_sub(duration_from_millis(duration_ms, timestamp_unit))),
         Some(upper),
     )
+}
+
+/// Split `<window> offset <duration>` into the window and the offset in
+/// nanoseconds.
+fn split_time_offset(value: &str) -> Result<Option<(&str, i64)>, LogsqlError> {
+    let mut words = value.rsplitn(3, char::is_whitespace);
+    let (Some(duration), Some(keyword), Some(window)) = (words.next(), words.next(), words.next())
+    else {
+        return Ok(None);
+    };
+    if !keyword.eq_ignore_ascii_case("offset") {
+        return Ok(None);
+    }
+    let offset = parse_victorialogs_human_duration(duration).ok_or_else(|| {
+        LogsqlError::malformed(format!("invalid LogsQL _time offset {duration:?}"))
+    })?;
+    Ok(Some((window.trim_end(), offset)))
 }
 
 fn parse_absolute_time(value: &str, timestamp_unit: TimestampUnit) -> Result<i64, LogsqlError> {
@@ -11835,7 +11932,6 @@ mod tests {
         for unsupported in [
             "* | block_stats",
             "* | blocks_count",
-            "level:error or level:critical",
             "_time:5q",
             "level:made-up",
         ] {
@@ -11844,6 +11940,10 @@ mod tests {
                 "{unsupported:?} silently broadened"
             );
         }
+
+        // Lowercase `or` is an operator, as in VictoriaLogs (#219).
+        let either = parse("level:error or level:critical", TimestampUnit::Microseconds).unwrap();
+        assert!(matches!(either.spec.predicate, Some(LogPredicate::Or(_))));
 
         let block_stats = parse("* | block_stats", TimestampUnit::Microseconds).unwrap_err();
         assert_eq!(block_stats.kind, LogsqlErrorKind::Unsupported);
@@ -15479,5 +15579,96 @@ mod tests {
                 LogsqlErrorKind::Malformed
             );
         }
+    }
+
+    fn filter_matches(query: &str, row: serde_json::Value) -> bool {
+        let plan = parse_at(query, TimestampUnit::Microseconds, 0).unwrap();
+        assert!(
+            plan.spec.metadata_eq.is_empty(),
+            "{query}: {:?}",
+            plan.spec.metadata_eq
+        );
+        let predicate = plan.spec.predicate.expect("logical predicate");
+        crate::pipeline::predicate_matches(
+            &predicate,
+            &row,
+            TimestampUnit::Microseconds,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap()
+    }
+
+    /// Regex, prefix, substring and i() values keep their meaning inside
+    /// AND/OR/NOT groups instead of becoming exact matches on the raw text
+    /// (#218).
+    #[test]
+    fn grouped_field_values_keep_their_match_kind() {
+        let row = serde_json::json!({"_msg": "error disk", "host": "web-7"});
+        for query in [
+            r#"host:~"web.*" AND error"#,
+            "host:web* AND error",
+            "host:*eb* AND error",
+            r#"(host:i("WEB-7"))"#,
+            "error AND NOT host:db*",
+        ] {
+            assert!(filter_matches(query, row.clone()), "{query}");
+        }
+        assert!(!filter_matches("host:db* AND error", row));
+    }
+
+    /// Lowercase and/or/not are operators, as in VictoriaLogs (#219).
+    #[test]
+    fn lowercase_logical_operators_are_operators() {
+        let warn = serde_json::json!({"_msg": "warn"});
+        assert!(filter_matches("(error or warn)", warn.clone()));
+        let debug = serde_json::json!({"_msg": "error debug"});
+        assert!(!filter_matches("error and not debug", debug));
+        assert!(filter_matches(
+            "error And Not debug",
+            serde_json::json!({"_msg": "error"})
+        ));
+    }
+
+    /// `-field:(a OR b)` negates the group (#221).
+    #[test]
+    fn a_negated_field_group_is_negated() {
+        let row = |host: &str| serde_json::json!({"_msg": "error", "host": host});
+        assert!(!filter_matches("error -host:(a OR b)", row("a")));
+        assert!(filter_matches("error -host:(a OR b)", row("c")));
+    }
+
+    /// `offset` shifts any `_time:` filter, in both parsers (#220).
+    #[test]
+    fn time_filters_accept_an_offset() {
+        let hour = 3_600_000_000_i64;
+        let now = 100 * hour;
+        for query in ["_time:5m offset 1h", "_time:5m offset 1h AND error"] {
+            let plan = parse_at(query, TimestampUnit::Microseconds, now).unwrap();
+            let (lower, upper) = match &plan.spec.predicate {
+                Some(LogPredicate::Timestamp { minimum, maximum }) => (*minimum, *maximum),
+                Some(LogPredicate::And(parts)) => parts
+                    .iter()
+                    .find_map(|part| match part {
+                        LogPredicate::Timestamp { minimum, maximum } => Some((*minimum, *maximum)),
+                        _ => None,
+                    })
+                    .expect("time predicate"),
+                _ => (plan.spec.ts_min, plan.spec.ts_max),
+            };
+            assert_eq!(lower, Some(now - hour - 300_000_000), "{query}");
+            assert_eq!(upper, Some(now - hour - 1), "{query}");
+        }
+        let plan = parse_at(
+            "_time:[2027-01-15T08:00:00Z, 2027-01-15T09:00:00Z) offset 1h",
+            TimestampUnit::Microseconds,
+            now,
+        )
+        .unwrap();
+        let expected_min = DateTime::parse_from_rfc3339("2027-01-15T07:00:00Z")
+            .unwrap()
+            .timestamp_micros();
+        assert_eq!(plan.spec.ts_min, Some(expected_min));
+        assert_eq!(plan.spec.ts_max, Some(expected_min + hour - 1));
+        assert!(parse_at("_time:5m offset", TimestampUnit::Microseconds, now).is_err());
     }
 }
