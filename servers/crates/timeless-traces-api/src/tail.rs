@@ -262,7 +262,13 @@ pub(crate) struct TailSubscription {
 
 impl TailSubscription {
     /// The next line, releasing its bytes from the subscriber's budget.
+    /// Ends at once when the hub closes: lines still buffered are dropped
+    /// rather than written into a client that may never read them, so
+    /// shutdown does not wait on it (#283).
     pub(crate) fn poll_line(&mut self, cx: &mut Context<'_>) -> Poll<Option<String>> {
+        if self.hub.closed.load(Ordering::Relaxed) {
+            return Poll::Ready(None);
+        }
         let line = self.receiver.poll_recv(cx);
         if let Poll::Ready(Some(line)) = &line {
             // Heartbeats are not charged, so never go below zero.
@@ -677,6 +683,23 @@ mod tests {
 
     /// Closing the hub ends every stream, even one with a heartbeat, and a
     /// stream opened afterwards ends at once.
+    /// Closing ends a stream at once, its buffered lines dropped, so a
+    /// client that stopped reading cannot hold shutdown (#283).
+    #[tokio::test]
+    async fn close_drops_buffered_lines() {
+        let hub = TailHub::new();
+        let mut open = hub.subscribe(None).unwrap();
+        let sender = hub
+            .heartbeat_sender(TailHub::subscription_id(&open))
+            .expect("live subscriber")
+            .upgrade()
+            .unwrap();
+        sender.try_send("buffered\n".into()).unwrap();
+        drop(sender);
+        hub.close();
+        assert_eq!(std::future::poll_fn(|cx| open.poll_line(cx)).await, None);
+    }
+
     #[tokio::test]
     async fn close_ends_every_stream() {
         let hub = TailHub::new();

@@ -619,6 +619,55 @@ async fn the_response_cap_is_exact_for_jaeger_and_dashboard_reads() {
     storage.shutdown().await.unwrap();
 }
 
+/// Jaeger reads report spans as their rows, as the native and dashboard
+/// reads do, so `max_query_rows` bounds a trace-by-id too (#286).
+#[tokio::test]
+async fn jaeger_reads_count_spans_as_rows() {
+    let extension = required_extension();
+    let directory = TempDir::new().unwrap();
+    let storage = Storage::start(directory.path().join("rows.db"), extension, 2, 16, None).unwrap();
+    let app = router(storage.clone());
+    let fixture = std::fs::read(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rich_trace.otlp.json"),
+    )
+    .unwrap();
+    assert_eq!(post_otlp(&app, &fixture).await.0, StatusCode::OK);
+    storage.flush().await.unwrap();
+    let rows_and_spans = |uri: String| {
+        let app = app.clone();
+        async move {
+            let response = app
+                .oneshot(Request::get(&uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
+            let rows: usize = response.headers()["x-timeless-result-rows"]
+                .to_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            let body: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                    .unwrap();
+            let spans: usize = body["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|trace| trace["spans"].as_array().unwrap().len())
+                .sum();
+            (rows, spans, body)
+        }
+    };
+    let (rows, spans, body) =
+        rows_and_spans("/select/jaeger/api/traces?service=contract-svc".into()).await;
+    assert!(spans > 1, "the fixture trace has several spans");
+    assert_eq!(rows, spans);
+    let trace_id = body["data"][0]["traceID"].as_str().unwrap().to_owned();
+    let (rows, spans, _) = rows_and_spans(format!("/select/jaeger/api/traces/{trace_id}")).await;
+    assert_eq!(rows, spans);
+    storage.shutdown().await.unwrap();
+}
+
 async fn body_len(app: &axum::Router, uri: &str) -> usize {
     let response = app
         .clone()

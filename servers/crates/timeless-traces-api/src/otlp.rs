@@ -123,11 +123,7 @@ pub(crate) fn parse_protobuf(body: &[u8]) -> Result<Vec<Span>, String> {
     for (resource_index, resource_spans) in request.resource_spans.into_iter().enumerate() {
         let resource_value = resource_spans.resource.unwrap_or_default();
         let resource = ResourceContext {
-            json: canonical_object(protobuf_attributes(
-                resource_value.attributes,
-                &format!("resourceSpans[{resource_index}].resource.attributes"),
-            )?)?
-            .into(),
+            json: canonical_object(protobuf_attributes(resource_value.attributes)?)?.into(),
             schema_url: resource_spans.schema_url.into(),
             dropped_attributes_count: resource_value.dropped_attributes_count,
         };
@@ -407,18 +403,16 @@ fn protobuf_span(
     let duration = end
         .checked_sub(start)
         .ok_or_else(|| format!("{context}: span duration overflows signed 64-bit storage"))?;
-    let attributes = protobuf_attributes(span.attributes, "span.attributes")?;
+    let attributes = protobuf_attributes(span.attributes)?;
     let events = span
         .events
         .into_iter()
-        .enumerate()
-        .map(|(index, event)| protobuf_event(event, index))
+        .map(protobuf_event)
         .collect::<Result<Vec<_>, _>>()?;
     let links = span
         .links
         .into_iter()
-        .enumerate()
-        .map(|(index, link)| protobuf_link(link, index))
+        .map(protobuf_link)
         .collect::<Result<Vec<_>, _>>()?;
     let (status, status_description) = span.status.map_or((0, String::new()), |status| {
         (protobuf_status(status.code), status.message)
@@ -489,14 +483,29 @@ fn bytes_id<const N: usize>(value: &[u8], name: &str) -> Result<[u8; N], String>
 /// Attribute bundles travel as JSON text and are parsed back here. Text that
 /// does not parse yields no row rather than a row that misstates the span --
 /// the span itself is still stored normally.
+/// The service the extension stores for `span`, so a tail filter sees what
+/// search does (#284): a string `service.name` span attribute, else the
+/// resource's, else the batch's `"unknown"` fallback.
+fn stored_service(span: &Span) -> Option<String> {
+    let attributes: Value = serde_json::from_str(&span.attributes).ok()?;
+    let resource: Value = serde_json::from_str(&span.resource).ok()?;
+    let named = |value: &Value| {
+        value
+            .get("service.name")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    Some(
+        named(&attributes)
+            .or_else(|| named(&resource))
+            .unwrap_or_else(|| "unknown".to_owned()),
+    )
+}
+
 pub(crate) fn tail_row(span: &Span) -> Option<Value> {
     let end_time = span.start_ts.checked_add(span.duration_ns)?;
     let resource: Value = serde_json::from_str(&span.resource).ok()?;
-    let service = resource
-        .get("service.name")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
+    let service = stored_service(span)?;
 
     let mut row = Map::new();
     row.insert("trace_id".into(), Value::String(hex_id(&span.trace_id)));
@@ -704,16 +713,23 @@ fn json_attributes(value: Option<&Value>, context: &str) -> Result<Map<String, V
         let value = object(value, &format!("{context}[{index}]"))?;
         let key = optional_string(value.get("key"), "attribute key")?
             .ok_or_else(|| format!("{context}[{index}] is missing key"))?;
-        let any = value
-            .get("value")
-            .ok_or_else(|| format!("{context}[{index}] is missing value"))?;
-        out.insert(key, json_any_value(any, context)?);
+        // An absent value is the empty AnyValue: null (#285).
+        let any = match value.get("value") {
+            None | Some(Value::Null) => Value::Null,
+            Some(any) => json_any_value(any, context)?,
+        };
+        out.insert(key, any);
     }
     Ok(out.into_iter().collect())
 }
 
 fn json_any_value(value: &Value, context: &str) -> Result<Value, String> {
     let value = object(value, context)?;
+    // OTLP allows an AnyValue with no value set, and the Collector sends
+    // it as `{}`: it is null, not a reason to refuse the batch (#285).
+    if value.is_empty() {
+        return Ok(Value::Null);
+    }
     // OTLP/JSON follows the protobuf JSON mapping, in which a 64-bit integer
     // is a decimal string; receivers are to accept a number as well. Either
     // is stored as a number, as the protobuf route stores it (#80).
@@ -751,16 +767,14 @@ fn json_any_value(value: &Value, context: &str) -> Result<Value, String> {
     Err(format!("{context} contains an unsupported AnyValue"))
 }
 
-fn protobuf_attributes(
-    values: Vec<proto::KeyValue>,
-    context: &str,
-) -> Result<Map<String, Value>, String> {
+fn protobuf_attributes(values: Vec<proto::KeyValue>) -> Result<Map<String, Value>, String> {
     let mut out = BTreeMap::new();
-    for (index, value) in values.into_iter().enumerate() {
-        let any = value
-            .value
-            .ok_or_else(|| format!("{context}[{index}] is missing value"))?;
-        out.insert(value.key, protobuf_any_value(any)?);
+    for value in values {
+        let any = match value.value {
+            Some(any) => protobuf_any_value(any)?,
+            None => Value::Null,
+        };
+        out.insert(value.key, any);
     }
     Ok(out.into_iter().collect())
 }
@@ -781,10 +795,9 @@ fn protobuf_any_value(value: proto::AnyValue) -> Result<Value, String> {
             .map(protobuf_any_value)
             .collect::<Result<Vec<_>, _>>()
             .map(Value::Array),
-        Some(Any::KvlistValue(value)) => {
-            protobuf_attributes(value.values, "kvlistValue.values").map(Value::Object)
-        }
-        None => Err("protobuf AnyValue is empty".to_owned()),
+        Some(Any::KvlistValue(value)) => protobuf_attributes(value.values).map(Value::Object),
+        // The empty AnyValue is null (#285).
+        None => Ok(Value::Null),
     }
 }
 
@@ -831,7 +844,7 @@ fn json_events(value: Option<&Value>) -> Result<Vec<Value>, String> {
         .collect()
 }
 
-fn protobuf_event(event: proto::Event, index: usize) -> Result<Value, String> {
+fn protobuf_event(event: proto::Event) -> Result<Value, String> {
     let mut out = Map::new();
     out.insert("name".into(), Value::String(event.name));
     out.insert(
@@ -840,10 +853,7 @@ fn protobuf_event(event: proto::Event, index: usize) -> Result<Value, String> {
     );
     out.insert(
         "attributes".into(),
-        Value::Object(protobuf_attributes(
-            event.attributes,
-            &format!("events[{index}].attributes"),
-        )?),
+        Value::Object(protobuf_attributes(event.attributes)?),
     );
     out.insert(
         "dropped_attributes_count".into(),
@@ -900,7 +910,7 @@ fn json_links(value: Option<&Value>) -> Result<Vec<Value>, String> {
         .collect()
 }
 
-fn protobuf_link(link: proto::Link, index: usize) -> Result<Value, String> {
+fn protobuf_link(link: proto::Link) -> Result<Value, String> {
     let mut out = Map::new();
     out.insert(
         "trace_id".into(),
@@ -913,10 +923,7 @@ fn protobuf_link(link: proto::Link, index: usize) -> Result<Value, String> {
     out.insert("trace_state".into(), Value::String(link.trace_state));
     out.insert(
         "attributes".into(),
-        Value::Object(protobuf_attributes(
-            link.attributes,
-            &format!("links[{index}].attributes"),
-        )?),
+        Value::Object(protobuf_attributes(link.attributes)?),
     );
     out.insert(
         "dropped_attributes_count".into(),
@@ -976,7 +983,7 @@ fn protobuf_scope(
     );
     out.insert(
         "attributes".into(),
-        Value::Object(protobuf_attributes(scope.attributes, "scope.attributes")?),
+        Value::Object(protobuf_attributes(scope.attributes)?),
     );
     Ok((out, scope.dropped_attributes_count))
 }
@@ -1280,6 +1287,70 @@ mod tests {
         assert!(parse_json(reversed).unwrap_err().contains("precedes"));
     }
 
+    /// The tail derives `service` as storage does (#284).
+    #[test]
+    fn tail_service_matches_the_stored_service() {
+        let service = |resource: &str, attributes: &str| {
+            let body = format!(
+                r#"{{"resourceSpans":[{{"resource":{{"attributes":[{resource}]}},"scopeSpans":[{{"spans":[{{"traceId":"0000000000000000000000000000000a","spanId":"000000000000000b","name":"op","startTimeUnixNano":"1","endTimeUnixNano":"2","attributes":[{attributes}]}}]}}]}}]}}"#
+            );
+            let spans = parse_json(body.as_bytes()).unwrap();
+            tail_row(&spans[0]).unwrap()["service"].clone()
+        };
+        let named =
+            |name: &str| format!(r#"{{"key":"service.name","value":{{"stringValue":"{name}"}}}}"#);
+        assert_eq!(service(&named("svcB"), &named("spanA")), "spanA");
+        assert_eq!(service(&named("svcB"), ""), "svcB");
+        assert_eq!(service("", ""), "unknown");
+    }
+
+    /// An empty AnyValue, or a KeyValue without one, is null (#285).
+    #[test]
+    fn empty_any_values_are_null() {
+        let body = br#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"0000000000000000000000000000000a","spanId":"000000000000000b","name":"op","startTimeUnixNano":"1","endTimeUnixNano":"2","attributes":[{"key":"empty","value":{}},{"key":"missing"},{"key":"null","value":null},{"key":"list","value":{"arrayValue":{"values":[{}]}}}]}]}]}]}"#;
+        let spans = parse_json(body).unwrap();
+        let attributes: Value = serde_json::from_str(&spans[0].attributes).unwrap();
+        assert_eq!(
+            attributes,
+            serde_json::json!({"empty": null, "missing": null, "null": null, "list": [null]})
+        );
+        let request = proto::ExportTraceServiceRequest {
+            resource_spans: vec![proto::ResourceSpans {
+                scope_spans: vec![proto::ScopeSpans {
+                    spans: vec![proto::Span {
+                        trace_id: vec![1; 16],
+                        span_id: vec![1; 8],
+                        name: "op".into(),
+                        start_time_unix_nano: 1,
+                        end_time_unix_nano: 2,
+                        attributes: vec![
+                            proto::KeyValue {
+                                key: "empty".into(),
+                                value: Some(proto::AnyValue { value: None }),
+                            },
+                            proto::KeyValue {
+                                key: "missing".into(),
+                                value: None,
+                            },
+                        ],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+        let spans = parse_protobuf(&request.encode_to_vec()).unwrap();
+        let attributes: Value = serde_json::from_str(&spans[0].attributes).unwrap();
+        assert_eq!(
+            attributes,
+            serde_json::json!({"empty": null, "missing": null})
+        );
+        // A value of an unknown kind is still refused.
+        let typo = br#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"0000000000000000000000000000000a","spanId":"000000000000000b","name":"op","startTimeUnixNano":"1","endTimeUnixNano":"2","attributes":[{"key":"k","value":{"stringValu":"x"}}]}]}]}]}"#;
+        assert!(parse_json(typo).is_err());
+    }
+
     #[test]
     fn tail_row_carries_the_dashboard_span_shape() {
         // The fields query::dashboard_span emits, plus `service`, which the
@@ -1334,7 +1405,8 @@ mod tests {
         // Absent, not "unknown": the defaults the OTLP spec assigns.
         assert_eq!(row["kind"], "internal");
         assert_eq!(row["status"], "unset");
-        assert_eq!(row["service"], "");
+        // The service search finds such a span under (#284).
+        assert_eq!(row["service"], "unknown");
     }
 
     #[test]

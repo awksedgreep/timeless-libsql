@@ -906,6 +906,54 @@ pub async fn shutdown_with_deadline(
 /// graceful drain. Applying [`shutdown_with_deadline`] directly to the server
 /// future turns the drain ceiling into a process-uptime ceiling and exits a
 /// healthy server after `deadline` even when no signal was received.
+/// How long shutdown waits for accepted HTTP connections before giving up
+/// on them, so the final flush and checkpoint still run inside
+/// [`SHUTDOWN_DEADLINE`]. A client that stops reading a streamed response
+/// cannot hold the flush hostage (#283).
+pub const HTTP_DRAIN_DEADLINE: Duration = Duration::from_secs(20);
+
+/// Await `server` (axum's graceful-shutdown future). Once `shutdown_started`
+/// fires, wait at most [`HTTP_DRAIN_DEADLINE`] for it; past that the server
+/// future is dropped with its connections still open, and the caller goes
+/// on to its final flush.
+pub async fn drain_http<E: std::fmt::Display>(
+    server: impl std::future::IntoFuture<Output = Result<(), E>>,
+    shutdown_started: impl Future<Output = ()>,
+    signal: &'static str,
+) -> Result<(), String> {
+    drain_http_within(
+        server.into_future(),
+        shutdown_started,
+        HTTP_DRAIN_DEADLINE,
+        signal,
+    )
+    .await
+}
+
+async fn drain_http_within<E: std::fmt::Display>(
+    server: impl Future<Output = Result<(), E>>,
+    shutdown_started: impl Future<Output = ()>,
+    deadline: Duration,
+    signal: &'static str,
+) -> Result<(), String> {
+    tokio::pin!(server);
+    let timer = async {
+        shutdown_started.await;
+        tokio::time::sleep(deadline).await;
+    };
+    tokio::select! {
+        served = &mut server => served.map_err(|error| format!("serve API: {error}")),
+        () = timer => {
+            eprintln!(
+                "{signal}: HTTP connections still open {}s after shutdown began; \
+                 closing them and flushing",
+                deadline.as_secs()
+            );
+            Ok(())
+        }
+    }
+}
+
 pub async fn shutdown_after_signal_with_deadline(
     deadline: Duration,
     signal: &'static str,
@@ -923,6 +971,34 @@ pub async fn shutdown_after_signal_with_deadline(
 mod shutdown_deadline_tests {
     use super::*;
     use std::future::pending;
+
+    /// A server that never drains is given up on once shutdown has run the
+    /// HTTP deadline, so the flush after it still runs (#283).
+    #[tokio::test]
+    async fn a_stuck_http_drain_is_abandoned_after_its_deadline() {
+        let started = Instant::now();
+        let served = drain_http_within(
+            pending::<Result<(), String>>(),
+            async {},
+            Duration::from_millis(50),
+            "t",
+        )
+        .await;
+        assert_eq!(served, Ok(()));
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        // Before shutdown begins, the server runs unbounded.
+        let waiting = tokio::time::timeout(
+            Duration::from_millis(100),
+            drain_http_within(
+                pending::<Result<(), String>>(),
+                pending(),
+                Duration::ZERO,
+                "t",
+            ),
+        )
+        .await;
+        assert!(waiting.is_err());
+    }
 
     #[tokio::test]
     async fn completed_drain_passes_both_results_through() {

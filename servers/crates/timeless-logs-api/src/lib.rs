@@ -231,15 +231,25 @@ pub async fn run(config: Config) -> Result<(), String> {
 
     let shutdown_started = Arc::new(Notify::new());
     let shutdown_notice = Arc::clone(&shutdown_started);
+    let http_drain_started = Arc::new(Notify::new());
+    let http_drain_notice = Arc::clone(&http_drain_started);
     let tail_hub = storage.tail_hub();
     let server = axum::serve(listener, app).with_graceful_shutdown(async move {
         shutdown_signal().await;
         // End live-tail streams so the connections they hold can drain.
         tail_hub.close();
         shutdown_notice.notify_one();
+        http_drain_notice.notify_one();
     });
     let drain = async {
-        let served = server.await.map_err(|e| format!("serve API: {e}"));
+        // A connection that never drains (a tail client that stopped
+        // reading) is abandoned after a deadline: the flush still runs.
+        let served = timeless_api_common::drain_http(
+            server,
+            http_drain_started.notified(),
+            "timeless-logs-api",
+        )
+        .await;
         flush_task.abort();
         optimize_task.abort();
         wal_checkpoint_task.abort();

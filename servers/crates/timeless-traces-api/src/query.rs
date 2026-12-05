@@ -327,11 +327,13 @@ pub(crate) fn execute(
             let mut writer = ResponseWriter::new(r#"{"data":["#, max_bytes);
             writer.push(&jaeger_trace(&trace_id, &spans, cancelled)?)?;
             let body = writer.finish(&envelope_suffix(1))?;
+            // Rows are spans, as on the native and dashboard reads: one
+            // trace is not one row for `max_query_rows` (#286).
             Ok(ReadOutput {
                 body,
                 traces: 1,
                 spans: spans.len() as u64,
-                rows: 1,
+                rows: spans.len() as u64,
             })
         }
         ReadRequest::Search(search) => execute_search(conn, &search, cancelled, &budget),
@@ -455,7 +457,7 @@ fn execute_search(
         body: writer.finish(&envelope_suffix(trace_count))?,
         traces: trace_count,
         spans: span_count,
-        rows: trace_count,
+        rows: span_count,
     })
 }
 

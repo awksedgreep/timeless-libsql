@@ -76,6 +76,20 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   duration (1M spans at step 1 peaked at 446 MB). Its undocumented
   1,000,000-bucket grid cap, which refused sparse ranges, is now a documented
   cap of 1,000,000 output groups (#279).
+- Traces and logs servers: a live-tail client that stopped reading held
+  shutdown for the full 30 s and the final flush was skipped. A closing tail
+  stream now ends at once, its buffered lines dropped, and shutdown waits at
+  most 20 s for HTTP connections before flushing anyway (#283).
+- Traces server: the live tail derived `service` from the resource only, so
+  tail filters and search disagreed. It now uses the stored service: the
+  span attribute's `service.name`, then the resource's, then `unknown`
+  (#284).
+- Traces server: an empty OTLP AnyValue (`"value":{}`, as the Collector
+  sends it) or a missing value rejected the whole request with a 400; it is
+  now stored as null (#285).
+- Traces server: Jaeger trace-by-id and search reported traces, not spans,
+  in the result-row count, so `max_query_rows` let a 3,000-span trace
+  through. They now count spans, as the native and dashboard reads do (#286).
 
 ## [0.11.9] — 2026-12-05
 

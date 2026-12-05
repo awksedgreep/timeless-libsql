@@ -732,7 +732,7 @@ Token claims are `iss`, `aud`, `sub`, `jti`, `tenant`, `signal`, `scopes`,
 | `max_request_bytes` | Auth middleware buffers and caps the request before route execution. The hard server body cap remains 10 MiB. |
 | `max_decompressed_bytes` | Caps OTLP JSON and protobuf after decompression, and uncompressed OTLP bodies. |
 | `max_response_bytes` | Auth middleware caps the final body; signal query limits may be tighter. |
-| `max_query_rows` | Prechecks `limit`, `max_rows`, `max_points`, and the LogsQL `limit` pipeline stage; then verifies the handler's internal exact result-row header. |
+| `max_query_rows` | Prechecks `limit`, `max_rows`, `max_points`, and the LogsQL `limit` pipeline stage; then verifies the handler's internal exact result-row header. Trace reads count spans as rows, Jaeger's included: a Jaeger search `limit` counts traces, so only the post-check bounds its spans. |
 | `max_request_ms` | Deadline for read and stats routes. Writes are not response-cancelled because queued durability would make timeout ambiguous. |
 | `max_concurrent_requests` | Per-subject active request cap. |
 | `max_queue_ms` | Per-subject admission wait before HTTP 429. |
