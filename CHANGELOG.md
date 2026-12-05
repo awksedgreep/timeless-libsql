@@ -63,6 +63,12 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   toward zero before 1970, so a bound could drop a row on its side or keep
   one past it. Bounds are now rounded toward their side from the exact
   instant, nanosecond integers included (#252).
+- LogsQL `_time` filters in pipes compared a row's `_time` truncated to the
+  table's unit, so after `time_add` or an `offset` a row just past a `>`
+  bound was dropped; they now compare the exact instant against the exact
+  window. `_time:day_range` was wrong before 1970, and an `offset` finer
+  than the table's unit was truncated. Literal `replace` and `split` now use
+  a linear substring search instead of trying every position (#253).
 ## [0.11.7] — 2026-12-05
 
 ### Fixed

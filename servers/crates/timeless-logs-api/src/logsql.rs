@@ -9232,9 +9232,12 @@ fn compile_logical_atom(
             return Ok(predicate);
         }
         apply_time_filter(&mut spec, &value, context.timestamp_unit, context.query_now)?;
+        let window = time_filter_window_ns(&value, context.timestamp_unit, context.query_now)?;
         return Ok(LogPredicate::Timestamp {
             minimum: spec.ts_min,
             maximum: spec.ts_max,
+            minimum_ns: window.lower,
+            maximum_ns: window.upper,
         });
     }
     if let Some((operator, typed)) = metadata_operator(atom) {
@@ -9627,7 +9630,9 @@ fn apply_safe_logical_pushdowns(
                 apply_safe_logical_pushdowns(predicate, spec)?;
             }
         }
-        LogPredicate::Timestamp { minimum, maximum } => {
+        LogPredicate::Timestamp {
+            minimum, maximum, ..
+        } => {
             if let Some(minimum) = minimum {
                 spec.ts_min = Some(spec.ts_min.map_or(*minimum, |value| value.max(*minimum)));
             }
@@ -9659,7 +9664,9 @@ fn apply_safe_global_filter_pushdowns(
                 apply_safe_global_filter_pushdowns(predicate, spec)?;
             }
         }
-        LogPredicate::Timestamp { minimum, maximum } => {
+        LogPredicate::Timestamp {
+            minimum, maximum, ..
+        } => {
             if let Some(minimum) = minimum {
                 spec.ts_min = Some(spec.ts_min.map_or(*minimum, |value| value.max(*minimum)));
             }
@@ -11538,38 +11545,33 @@ fn parse_day_clock_ns(value: &str) -> Option<i64> {
     )
 }
 
-fn apply_time_filter(
-    spec: &mut QuerySpec,
+/// A `_time:` window as exact inclusive nanosecond bounds. `empty` marks a
+/// window that is empty by construction (`_time:0s`, or one an offset left
+/// with nothing in it): it stays empty instead of failing as a contradiction.
+struct TimeWindowNs {
+    lower: Option<i128>,
+    upper: Option<i128>,
+    empty: bool,
+}
+
+fn time_filter_window_ns(
     value: &str,
     timestamp_unit: TimestampUnit,
     query_now: i64,
-) -> Result<(), LogsqlError> {
+) -> Result<TimeWindowNs, LogsqlError> {
     // `<filter> offset <duration>` moves the whole window back by the
-    // duration, as in VictoriaLogs (#220).
+    // duration, as in VictoriaLogs (#220), at full precision (#253).
     if let Some((window, offset)) = split_time_offset(value)? {
-        let offset = match timestamp_unit {
-            TimestampUnit::Milliseconds => offset / 1_000_000,
-            TimestampUnit::Microseconds => offset / 1_000,
-        };
-        let mut shifted = QuerySpec::default();
-        apply_time_filter(&mut shifted, window, timestamp_unit, query_now)?;
-        let shift = |bound: Option<i64>| {
-            bound
-                .map(|bound| {
-                    bound.checked_sub(offset).ok_or_else(|| {
-                        LogsqlError::malformed("LogsQL time offset moves the window out of range")
-                    })
-                })
-                .transpose()
-        };
-        let (lower, upper) = (shift(shifted.ts_min)?, shift(shifted.ts_max)?);
-        if matches!((lower, upper), (Some(lower), Some(upper)) if lower > upper) {
-            // An empty window (`_time:0s`) stays empty.
-            spec.ts_min = lower;
-            spec.ts_max = upper;
-            return Ok(());
-        }
-        return tighten_time_bounds(spec, lower, upper);
+        let inner = time_filter_window_ns(window, timestamp_unit, query_now)?;
+        let shift = |bound: Option<i128>| bound.map(|bound| bound - i128::from(offset));
+        let (lower, upper) = (shift(inner.lower), shift(inner.upper));
+        let empty =
+            inner.empty || matches!((lower, upper), (Some(lower), Some(upper)) if lower > upper);
+        return Ok(TimeWindowNs {
+            lower,
+            upper,
+            empty,
+        });
     }
     if matches!(value.as_bytes().first(), Some(b'[' | b'(')) {
         let start_inclusive = value.starts_with('[');
@@ -11583,20 +11585,13 @@ fn apply_time_filter(
         let (start, end) = inner.split_once(',').ok_or_else(|| {
             LogsqlError::malformed(format!("LogsQL time range requires two bounds: {value:?}"))
         })?;
-        let start = native_time_bound(
-            parse_absolute_time_ns(start.trim())?,
-            timestamp_unit,
-            true,
-            start_inclusive,
-        )?;
-        let end = native_time_bound(
-            parse_absolute_time_ns(end.trim())?,
-            timestamp_unit,
-            false,
-            end_inclusive,
-        )?;
-        tighten_time_bounds(spec, Some(start), Some(end))?;
-        return Ok(());
+        let start = parse_absolute_time_ns(start.trim())?;
+        let end = parse_absolute_time_ns(end.trim())?;
+        return Ok(TimeWindowNs {
+            lower: Some(start + i128::from(!start_inclusive)),
+            upper: Some(end - i128::from(!end_inclusive)),
+            empty: false,
+        });
     }
 
     for (operator, lower, inclusive) in [
@@ -11608,34 +11603,67 @@ fn apply_time_filter(
         let Some(bound) = value.strip_prefix(operator) else {
             continue;
         };
-        let bound = native_time_bound(
-            parse_absolute_time_ns(bound.trim())?,
-            timestamp_unit,
-            lower,
-            inclusive,
-        )?;
-        return tighten_time_bounds(spec, lower.then_some(bound), (!lower).then_some(bound));
+        let bound = parse_absolute_time_ns(bound.trim())?;
+        // Nanoseconds are the finest instant: `> X` is `>= X + 1ns`.
+        let step = i128::from(!inclusive);
+        return Ok(if lower {
+            TimeWindowNs {
+                lower: Some(bound + step),
+                upper: None,
+                empty: false,
+            }
+        } else {
+            TimeWindowNs {
+                lower: None,
+                upper: Some(bound - step),
+                empty: false,
+            }
+        });
     }
 
     let duration_ms = parse_duration_ms(value).ok_or_else(|| {
         LogsqlError::malformed(format!("unsupported LogsQL time window {value:?}"))
     })?;
-    let upper = query_now
-        .checked_sub(1)
-        .ok_or_else(|| LogsqlError::malformed("relative LogsQL upper time bound underflows"))?;
-    if duration_ms == 0 {
-        // The upstream interval is [now, now), which is valid but empty.
-        // Preserve that distinction from a contradictory user-supplied
-        // absolute range: inclusive storage bounds execute this as an empty,
+    let now_ns = i128::from(query_now) * timestamp_unit_nanoseconds(timestamp_unit);
+    // The upstream interval is [now - duration, now); `_time:0s` is
+    // [now, now), valid but empty.
+    Ok(TimeWindowNs {
+        lower: Some(now_ns - i128::from(duration_ms) * 1_000_000),
+        upper: Some(now_ns - 1),
+        empty: duration_ms == 0,
+    })
+}
+
+fn apply_time_filter(
+    spec: &mut QuerySpec,
+    value: &str,
+    timestamp_unit: TimestampUnit,
+    query_now: i64,
+) -> Result<(), LogsqlError> {
+    let window = time_filter_window_ns(value, timestamp_unit, query_now)?;
+    let (lower, upper) = window_native_bounds(&window, timestamp_unit);
+    if window.empty {
+        // Inclusive storage bounds execute an empty window as an empty,
         // bounded scan.
-        spec.ts_min = Some(query_now);
-        spec.ts_max = Some(upper);
+        spec.ts_min = lower;
+        spec.ts_max = upper;
         return Ok(());
     }
-    tighten_time_bounds(
-        spec,
-        Some(query_now.saturating_sub(duration_from_millis(duration_ms, timestamp_unit))),
-        Some(upper),
+    tighten_time_bounds(spec, lower, upper)
+}
+
+/// Stored-tick bounds for a window: the first tick at or after its lower
+/// bound and the last at or before its upper bound, clamped to i64.
+fn window_native_bounds(
+    window: &TimeWindowNs,
+    timestamp_unit: TimestampUnit,
+) -> (Option<i64>, Option<i64>) {
+    let unit = timestamp_unit_nanoseconds(timestamp_unit);
+    let floor = |ns: i128| ns.div_euclid(unit);
+    let ceil = |ns: i128| ns.div_euclid(unit) + i128::from(ns.rem_euclid(unit) != 0);
+    (
+        window.lower.map(|ns| clamp_native_timestamp(ceil(ns))),
+        window.upper.map(|ns| clamp_native_timestamp(floor(ns))),
     )
 }
 
@@ -11688,38 +11716,6 @@ fn parse_absolute_time_ns(value: &str) -> Result<i128, LogsqlError> {
         })
 }
 
-/// The inclusive stored-unit bound for a comparison with an exact instant
-/// (#252): a lower bound rounds up and an upper bound down, so a bound
-/// between two stored ticks keeps exactly the rows on its side, before 1970
-/// as after; an exclusive bound on a tick steps past it.
-fn native_time_bound(
-    ns: i128,
-    timestamp_unit: TimestampUnit,
-    lower: bool,
-    inclusive: bool,
-) -> Result<i64, LogsqlError> {
-    let unit: i128 = match timestamp_unit {
-        TimestampUnit::Milliseconds => 1_000_000,
-        TimestampUnit::Microseconds => 1_000,
-    };
-    let floor = ns.div_euclid(unit);
-    let exact = ns.rem_euclid(unit) == 0;
-    let ceil = if exact { floor } else { floor + 1 };
-    let bound = match (lower, inclusive) {
-        (true, true) => ceil,
-        (true, false) => floor + 1,
-        (false, true) => floor,
-        (false, false) => ceil - 1,
-    };
-    i64::try_from(bound).map_err(|_| {
-        LogsqlError::malformed(if lower {
-            "LogsQL lower time bound is out of range"
-        } else {
-            "LogsQL upper time bound is out of range"
-        })
-    })
-}
-
 fn tighten_time_bounds(
     spec: &mut QuerySpec,
     lower: Option<i64>,
@@ -11747,13 +11743,6 @@ fn micros_to_native(micros: i64, timestamp_unit: TimestampUnit) -> i64 {
     match timestamp_unit {
         TimestampUnit::Milliseconds => micros / 1_000,
         TimestampUnit::Microseconds => micros,
-    }
-}
-
-fn duration_from_millis(duration: i64, timestamp_unit: TimestampUnit) -> i64 {
-    match timestamp_unit {
-        TimestampUnit::Milliseconds => duration,
-        TimestampUnit::Microseconds => duration.saturating_mul(1_000),
     }
 }
 
@@ -11787,11 +11776,18 @@ fn apply_query_time_offset_to_predicate(
         LogPredicate::Not(predicate) => {
             apply_query_time_offset_to_predicate(predicate, time_offset_ns, timestamp_unit)
         }
-        LogPredicate::Timestamp { minimum, maximum } => {
+        LogPredicate::Timestamp {
+            minimum,
+            maximum,
+            minimum_ns,
+            maximum_ns,
+        } => {
             *minimum = minimum
                 .map(|bound| shift_native_lower_bound(bound, time_offset_ns, timestamp_unit));
             *maximum = maximum
                 .map(|bound| shift_native_upper_bound(bound, time_offset_ns, timestamp_unit));
+            *minimum_ns = minimum_ns.map(|bound| bound - i128::from(time_offset_ns));
+            *maximum_ns = maximum_ns.map(|bound| bound - i128::from(time_offset_ns));
         }
         LogPredicate::DayRange { offset_ns, .. } | LogPredicate::WeekRange { offset_ns, .. } => {
             *offset_ns = offset_ns.saturating_add(time_offset_ns);
@@ -15740,11 +15736,15 @@ mod tests {
         for query in ["_time:5m offset 1h", "_time:5m offset 1h AND error"] {
             let plan = parse_at(query, TimestampUnit::Microseconds, now).unwrap();
             let (lower, upper) = match &plan.spec.predicate {
-                Some(LogPredicate::Timestamp { minimum, maximum }) => (*minimum, *maximum),
+                Some(LogPredicate::Timestamp {
+                    minimum, maximum, ..
+                }) => (*minimum, *maximum),
                 Some(LogPredicate::And(parts)) => parts
                     .iter()
                     .find_map(|part| match part {
-                        LogPredicate::Timestamp { minimum, maximum } => Some((*minimum, *maximum)),
+                        LogPredicate::Timestamp {
+                            minimum, maximum, ..
+                        } => Some((*minimum, *maximum)),
                         _ => None,
                     })
                     .expect("time predicate"),

@@ -32,7 +32,9 @@ use crate::logsql::{
     TimeAddSpec, TopSpec, UnaryFieldSpec, UnionSpec, UniqSpec, UnpackJsonSpec, UnpackLogfmtSpec,
     UnpackSyslogSpec, UnpackWordsSpec, UnrollSpec,
 };
-use crate::storage::{day_range_matches, week_range_matches, LogQueryExecutionReport, QueryRow};
+use crate::storage::{
+    day_range_matches_ns, week_range_matches_ns, LogQueryExecutionReport, QueryRow,
+};
 use crate::syslog;
 use crate::{LogField, LogPredicate, NumericOp, TimestampUnit, ValueTypeKind};
 use xxhash_rust::xxh64::{xxh64, Xxh64};
@@ -7168,20 +7170,26 @@ fn bounded_literal_replace(
     Ok(Some(output))
 }
 
+/// A row's `_time` as exact nanoseconds: time predicates compare it at
+/// full precision, not truncated to the table's unit (#253).
+fn row_time_ns(row: &Value) -> Option<i128> {
+    let time = DateTime::parse_from_rfc3339(row.get("_time")?.as_str()?).ok()?;
+    Some(i128::from(time.timestamp()) * 1_000_000_000 + i128::from(time.timestamp_subsec_nanos()))
+}
+
 fn next_literal_match(
     source: &str,
     needle: &str,
     start: usize,
     cancelled: &AtomicBool,
 ) -> Result<Option<usize>, String> {
-    for (position, (relative, _)) in source[start..].char_indices().enumerate() {
-        check_periodically(cancelled, position)?;
-        let index = start + relative;
-        if source[index..].starts_with(needle) {
-            return Ok(Some(index));
-        }
-    }
-    Ok(None)
+    // std's substring search is Two-Way: linear in the source, where
+    // trying starts_with at every character was O(n·m) (#253).
+    check_periodically(cancelled, 0)?;
+    Ok(source
+        .get(start..)
+        .and_then(|rest| rest.find(needle))
+        .map(|relative| start + relative))
 }
 
 fn replace_regexp_fields(
@@ -11339,18 +11347,15 @@ fn predicate_matches_resolved(
             .is_some_and(|ordering| numeric_op_matches(*operator, ordering))),
         LogPredicate::ValueType { field, kind } => Ok(field_json(row, resolved_field!(field))
             .is_some_and(|value| value_is_type(value, *kind))),
-        LogPredicate::Timestamp { minimum, maximum } => {
-            let timestamp = row
-                .get("_time")
-                .and_then(Value::as_str)
-                .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
-                .map(|value| match timestamp_unit {
-                    TimestampUnit::Milliseconds => value.timestamp_millis(),
-                    TimestampUnit::Microseconds => value.timestamp_micros(),
-                });
+        LogPredicate::Timestamp {
+            minimum_ns,
+            maximum_ns,
+            ..
+        } => {
+            let timestamp = row_time_ns(row);
             Ok(timestamp.is_some_and(|timestamp| {
-                minimum.is_none_or(|minimum| timestamp >= minimum)
-                    && maximum.is_none_or(|maximum| timestamp <= maximum)
+                minimum_ns.is_none_or(|minimum| timestamp >= minimum)
+                    && maximum_ns.is_none_or(|maximum| timestamp <= maximum)
             }))
         }
         LogPredicate::DayRange {
@@ -11360,18 +11365,10 @@ fn predicate_matches_resolved(
             end_inclusive,
             offset_ns,
         } => {
-            let timestamp = row
-                .get("_time")
-                .and_then(Value::as_str)
-                .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
-                .map(|value| match timestamp_unit {
-                    TimestampUnit::Milliseconds => value.timestamp_millis(),
-                    TimestampUnit::Microseconds => value.timestamp_micros(),
-                });
+            let timestamp = row_time_ns(row);
             Ok(timestamp.is_some_and(|timestamp| {
-                day_range_matches(
+                day_range_matches_ns(
                     timestamp,
-                    timestamp_unit,
                     *start_ns,
                     *end_ns,
                     *start_inclusive,
@@ -11385,16 +11382,9 @@ fn predicate_matches_resolved(
             end_day,
             offset_ns,
         } => {
-            let timestamp = row
-                .get("_time")
-                .and_then(Value::as_str)
-                .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
-                .map(|value| match timestamp_unit {
-                    TimestampUnit::Milliseconds => value.timestamp_millis(),
-                    TimestampUnit::Microseconds => value.timestamp_micros(),
-                });
+            let timestamp = row_time_ns(row);
             Ok(timestamp.is_some_and(|timestamp| {
-                week_range_matches(timestamp, timestamp_unit, *start_day, *end_day, *offset_ns)
+                week_range_matches_ns(timestamp, *start_day, *end_day, *offset_ns)
             }))
         }
         LogPredicate::Regex { field, regex } => {
@@ -12013,6 +12003,72 @@ mod tests {
             .contains("cancelled"));
     }
     use super::*;
+
+    /// Time predicates compare a row's `_time` at full precision, not
+    /// truncated to the table's unit, and the time of day is right before
+    /// 1970 (#253).
+    #[test]
+    fn time_predicates_compare_exact_row_times() {
+        let cancelled = AtomicBool::new(false);
+        let matches = |predicate: &LogPredicate, time: &str| {
+            predicate_matches(
+                predicate,
+                &serde_json::json!({ "_time": time }),
+                TimestampUnit::Milliseconds,
+                &cancelled,
+            )
+            .unwrap()
+        };
+        // `_time:>1970-01-01T00:00:00Z` on a millisecond table.
+        let after_epoch = LogPredicate::Timestamp {
+            minimum: Some(1),
+            maximum: None,
+            minimum_ns: Some(1),
+            maximum_ns: None,
+        };
+        assert!(matches(&after_epoch, "1970-01-01T00:00:00.0005Z"));
+        assert!(!matches(&after_epoch, "1970-01-01T00:00:00Z"));
+        // `_time:<=1970-01-01T00:00:00Z`.
+        let until_epoch = LogPredicate::Timestamp {
+            minimum: None,
+            maximum: Some(0),
+            minimum_ns: None,
+            maximum_ns: Some(0),
+        };
+        assert!(!matches(&until_epoch, "1970-01-01T00:00:00.0005Z"));
+        assert!(matches(&until_epoch, "1970-01-01T00:00:00Z"));
+        let late_evening = LogPredicate::DayRange {
+            start_ns: 23 * 3_600_000_000_000,
+            end_ns: 86_400_000_000_000,
+            start_inclusive: true,
+            end_inclusive: false,
+            offset_ns: 0,
+        };
+        assert!(matches(&late_evening, "1969-12-31T23:30:00Z"));
+        assert!(matches(&late_evening, "1970-01-01T23:30:00.0005Z"));
+        assert!(!matches(&late_evening, "1969-12-31T22:59:59.9995Z"));
+    }
+
+    /// Literal search finds the first occurrence from a byte offset,
+    /// multibyte text included (#253).
+    #[test]
+    fn literal_search_is_a_substring_search() {
+        let cancelled = AtomicBool::new(false);
+        let haystack = format!("é{}b", "a".repeat(200_000));
+        let needle = format!("{}b", "a".repeat(20_000));
+        assert_eq!(
+            next_literal_match(&haystack, &needle, 0, &cancelled).unwrap(),
+            Some(haystack.len() - needle.len())
+        );
+        assert_eq!(
+            next_literal_match("abab", "ab", 1, &cancelled).unwrap(),
+            Some(2)
+        );
+        assert_eq!(
+            next_literal_match("abab", "ab", 4, &cancelled).unwrap(),
+            None
+        );
+    }
     use serde_json::json;
 
     #[test]

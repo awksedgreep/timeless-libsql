@@ -57,13 +57,34 @@ pub(crate) fn day_range_matches(
     if start_ns > end_ns {
         return false;
     }
-    let (units_per_day, nanoseconds_per_unit) = match timestamp_unit {
-        TimestampUnit::Milliseconds => (86_400_000_i64, 1_000_000_i128),
-        TimestampUnit::Microseconds => (86_400_000_000_i64, 1_000_i128),
+    let nanoseconds_per_unit = match timestamp_unit {
+        TimestampUnit::Milliseconds => 1_000_000_i128,
+        TimestampUnit::Microseconds => 1_000_i128,
     };
-    let day_offset = (i128::from(timestamp % units_per_day) * nanoseconds_per_unit
-        + i128::from(offset_ns))
-        % NANOSECONDS_PER_DAY;
+    day_range_matches_ns(
+        i128::from(timestamp) * nanoseconds_per_unit,
+        start_ns,
+        end_ns,
+        start_inclusive,
+        end_inclusive,
+        offset_ns,
+    )
+}
+
+/// [`day_range_matches`] for an exact instant in nanoseconds. The time of
+/// day is Euclidean, so it is right before 1970 too.
+pub(crate) fn day_range_matches_ns(
+    timestamp_ns: i128,
+    start_ns: i64,
+    end_ns: i64,
+    start_inclusive: bool,
+    end_inclusive: bool,
+    offset_ns: i64,
+) -> bool {
+    if start_ns > end_ns {
+        return false;
+    }
+    let day_offset = (timestamp_ns + i128::from(offset_ns)).rem_euclid(NANOSECONDS_PER_DAY);
     let start_ns = i128::from(start_ns);
     let end_ns = i128::from(end_ns);
     (if start_inclusive {
@@ -84,14 +105,29 @@ pub(crate) fn week_range_matches(
     end_day: u8,
     offset_ns: i64,
 ) -> bool {
-    if start_day > end_day || end_day > 6 {
-        return false;
-    }
     let nanoseconds_per_unit = match timestamp_unit {
         TimestampUnit::Milliseconds => 1_000_000_i128,
         TimestampUnit::Microseconds => 1_000_i128,
     };
-    let adjusted_ns = i128::from(timestamp) * nanoseconds_per_unit + i128::from(offset_ns);
+    week_range_matches_ns(
+        i128::from(timestamp) * nanoseconds_per_unit,
+        start_day,
+        end_day,
+        offset_ns,
+    )
+}
+
+/// [`week_range_matches`] for an exact instant in nanoseconds.
+pub(crate) fn week_range_matches_ns(
+    timestamp_ns: i128,
+    start_day: u8,
+    end_day: u8,
+    offset_ns: i64,
+) -> bool {
+    if start_day > end_day || end_day > 6 {
+        return false;
+    }
+    let adjusted_ns = timestamp_ns + i128::from(offset_ns);
     // Unix epoch 1970-01-01 was Thursday (4 with Sunday numbered zero).
     // Euclidean division preserves the civil weekday for pre-epoch values.
     let days_since_epoch = adjusted_ns.div_euclid(NANOSECONDS_PER_DAY);
@@ -766,9 +802,14 @@ pub enum LogPredicate {
         field: LogField,
         kind: ValueTypeKind,
     },
+    /// `minimum`/`maximum` bound stored ticks; `minimum_ns`/`maximum_ns`
+    /// are the same window as exact inclusive nanoseconds, for rows whose
+    /// `_time` is finer than a tick (after `time_add` or an offset, #253).
     Timestamp {
         minimum: Option<i64>,
         maximum: Option<i64>,
+        minimum_ns: Option<i128>,
+        maximum_ns: Option<i128>,
     },
     /// VictoriaLogs `_time:day_range` semantics over the UTC time of day.
     /// The optional query offset is explicit request state; the process local
@@ -3873,8 +3914,9 @@ fn log_predicate_matches_resolved(
                     .is_some_and(|value| value.is_type(*kind)),
             )
         }
-        LogPredicate::Timestamp { minimum, maximum } => Ok(minimum
-            .is_none_or(|minimum| timestamp >= minimum)
+        LogPredicate::Timestamp {
+            minimum, maximum, ..
+        } => Ok(minimum.is_none_or(|minimum| timestamp >= minimum)
             && maximum.is_none_or(|maximum| timestamp <= maximum)),
         LogPredicate::DayRange {
             start_ns,
