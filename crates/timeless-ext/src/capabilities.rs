@@ -108,6 +108,9 @@ fn document() -> &'static str {
                     "format": "TRF1",
                     "max_work_points": true
                 },
+                "timeless_window": {
+                    "max_work_points": true
+                },
                 "timeless_window_batches": {
                     "format": "TWB1",
                     "max_work_points": true

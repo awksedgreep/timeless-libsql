@@ -2500,6 +2500,42 @@ mod schema_tests {
         assert_eq!(latest, 2.0);
     }
 
+    /// `max_work_points` bounds what the window kernel folds — every
+    /// window's samples, not just the samples read — in the row and batch
+    /// forms alike (#183).
+    #[test]
+    fn window_work_limit_counts_every_window_fold() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::register_telemetry(&db).unwrap();
+        db.execute_batch(
+            "CREATE VIRTUAL TABLE m USING timeless_metrics;
+             WITH RECURSIVE i(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM i WHERE n < 2000)
+             INSERT INTO m(name, ts, value, labels) SELECT 'g', n, n, '{}' FROM i;
+             INSERT INTO m(m) VALUES ('flush');",
+        )
+        .unwrap();
+        // 2,000 samples read and 2,000 grid points, but about two million
+        // samples folded.
+        for sql in [
+            "SELECT count(*) FROM timeless_window('m', 'g', NULL, 1, 2000, 1, 2000, 'p50', NULL, 5000)",
+            "SELECT count(*) FROM timeless_window_batches('m', 'g', NULL, 1, 2000, 1, 2000, 'p50', NULL, 5000)",
+        ] {
+            let error = db
+                .query_row(sql, [], |row| row.get::<_, i64>(0))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("window fold points"), "{sql}: {error}");
+        }
+        let rows: i64 = db
+            .query_row(
+                "SELECT count(*) FROM timeless_window('m', 'g', NULL, 1, 2000, 100, 100, 'p50', NULL, 5000)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 20);
+    }
+
     /// A constraint on a TVF argument column that is not its one `=` value
     /// is refused; it once returned no rows without an error (#182).
     #[test]

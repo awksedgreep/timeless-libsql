@@ -55,6 +55,12 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   second `=` such as `timeless_raw('m', ...) WHERE tbl = 'm'`, or
   `WHERE start > 5` — made the result silently empty. Such a constraint is
   now an error (#182).
+- `max_work_points` on `timeless_window_batches` bounded the samples read
+  but not the work of folding them: every window is folded afresh, so a
+  wide window on a fine step folds each sample many times, and a query
+  inside its limit could take seconds. The limit now also counts the
+  samples every window folds. The row form `timeless_window` takes the
+  same optional `max_work_points` argument (#183).
 
 ## [0.11.2] — 2026-12-05
 

@@ -624,7 +624,7 @@ constraint on row-oriented per-series modules where listed.
 | `timeless_latest` | `series_id, labels, ts, value` | `tbl` R, `metric` R, `filter` O, `start` R, `stop` R, `max_work_points` O; `series_id` O constraint. |
 | `timeless_latest_frame` | `frame` | Same hidden inputs as `timeless_latest`. |
 | `timeless_grid` | `labels, ts, value`; hidden `series_id` | `tbl` R, `metric` R, `filter` O, `start` R, `stop` R, `step` R, `lookback` R, `fill` O. |
-| `timeless_window` | `labels, ts, value`; hidden `series_id` | `tbl` R, `metric` R, `filter` O, `start` R, `stop` R, `step` R, `window` R, `agg` R, `fill` O. |
+| `timeless_window` | `labels, ts, value`; hidden `series_id` | `tbl` R, `metric` R, `filter` O, `start` R, `stop` R, `step` R, `window` R, `agg` R, `fill` O, `max_work_points` O. |
 | `timeless_window_batches` | `series_id, labels, buckets` | Window inputs plus `max_work_points` O. |
 | `timeless_rollup` | `labels, ts, value`; hidden `series_id` | `tbl` R, `metric` R, `filter` O, `resolution` R, `start` R, `stop` R, `agg` R. |
 | `timeless_rollup_batches` | `series_id, labels, buckets` | `tbl` R, `metric` R, `filter` O, `resolution` R, `start` R, `stop` R. |
@@ -647,7 +647,12 @@ every other NaN is a value.
 Grid/window `fill` is `none` (default sparse) or `null` (dense grid points for
 series present on the grid). `max_work_points` must be a positive integer and
 is an inclusive conservative pre-decode limit; failure returns no partial
-frame.
+frame. For `timeless_window` and `timeless_window_batches` it also bounds
+the samples folded, counted once for every window that holds them, after
+decoding and before any window is folded: a wide window on a fine step
+folds each sample many times. The row forms `timeless_grid` and
+`timeless_raw` take no work limit; use `timeless_window_batches` or
+`timeless_raw_frame` where a bound is needed.
 
 Latest queries count a metadata-only chunk candidate as one work point;
 candidates requiring payload decoding count their stored points. The check runs before payload reads. Catalog queries count

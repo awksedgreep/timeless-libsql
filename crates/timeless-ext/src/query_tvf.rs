@@ -1444,7 +1444,16 @@ impl KernelVTab for GridTab {
 // ---------------------------------------------------------------------------
 
 const WINDOW_ARGS: &[&str] = &[
-    "tbl", "metric", "filter", "start", "stop", "step", "window", "agg", "fill",
+    "tbl",
+    "metric",
+    "filter",
+    "start",
+    "stop",
+    "step",
+    "window",
+    "agg",
+    "fill",
+    "max_work_points",
 ];
 const WINDOW_BATCH_ARGS: &[&str] = &[
     "tbl",
@@ -1486,7 +1495,7 @@ unsafe impl<'vtab> VTab<'vtab> for WindowTab {
                 c"CREATE TABLE x(labels TEXT, ts INTEGER, value REAL, \
                             tbl HIDDEN, metric HIDDEN, filter HIDDEN, start HIDDEN, \
                             stop HIDDEN, step HIDDEN, window HIDDEN, agg HIDDEN, \
-                            fill HIDDEN, series_id HIDDEN)",
+                            fill HIDDEN, max_work_points HIDDEN, series_id HIDDEN)",
             ),
             WindowTab {
                 base: ffi::sqlite3_vtab::default(),
@@ -1518,9 +1527,17 @@ impl KernelVTab for WindowTab {
     fn run(db: *mut ffi::sqlite3, ka: &KernelArgs) -> Result<Vec<KernelRow>> {
         let op = parse_window_op(Self::MODULE, ka.agg_name.as_deref())?;
         run_kernel(db, ka, |engine, sids| {
-            engine
-                .query_window_op_batch_by_id(sids, ka.start, ka.stop, ka.step, ka.width, op)
-                .map_err(module_err)
+            match ka.max_work_points {
+                // The same bound as timeless_window_batches: decoded points,
+                // possible output points, and the points every window folds
+                // (#183).
+                Some(limit) => engine.query_window_op_batch_by_id_limited(
+                    sids, ka.start, ka.stop, ka.step, ka.width, op, limit,
+                ),
+                None => engine
+                    .query_window_op_batch_by_id(sids, ka.start, ka.stop, ka.step, ka.width, op),
+            }
+            .map_err(module_err)
         })
     }
 }

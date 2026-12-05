@@ -5169,6 +5169,36 @@ impl Engine {
         vals
     }
 
+    /// The samples [`Self::window_op_walk`] folds over every window: the
+    /// same two-pointer walk, counting instead of folding.
+    fn window_walk_work(
+        samples: &[(i64, f64)],
+        start: i64,
+        stop: i64,
+        step: i64,
+        window: i64,
+    ) -> u64 {
+        let n = samples.len();
+        let mut work = 0_u64;
+        let mut lo = 0usize;
+        let mut hi = 0usize;
+        let mut t = start;
+        loop {
+            while hi < n && samples[hi].0 <= t {
+                hi += 1;
+            }
+            while lo < n && (samples[lo].0 as i128) <= (t as i128) - (window as i128) {
+                lo += 1;
+            }
+            work = work.saturating_add(hi.saturating_sub(lo) as u64);
+            match t.checked_add(step) {
+                Some(next) if next <= stop => t = next,
+                _ => break,
+            }
+        }
+        work
+    }
+
     /// The window-operation walk over one series' ts-sorted samples.
     /// Prometheus stale markers are skipped.
     /// Folds each (t - window, t] window fresh, left-to-right — that IS
@@ -5436,7 +5466,9 @@ impl Engine {
         let mut result = Vec::with_capacity(series_ids.len());
         let buffered_points_considered = 0_u64;
         let mut returned_points = 0_u64;
-        for (&sid, chunks) in series_ids.iter().zip(matching) {
+        let mut series_samples = Vec::with_capacity(series_ids.len());
+        let mut fold_work = 0_u64;
+        for chunks in matching {
             let mut samples = Vec::new();
             let mut decoded = Vec::with_capacity(chunks.len());
             for meta in chunks {
@@ -5449,8 +5481,29 @@ impl Engine {
                 ));
             }
             Self::join_in_write_order(&mut samples, decoded);
-
             Self::sort_and_dedupe_last_write(&mut samples);
+            fold_work = fold_work
+                .saturating_add(Self::window_walk_work(&samples, start, stop, step, window));
+            series_samples.push(samples);
+        }
+        // Each window is folded afresh, so the CPU is the samples of every
+        // window, not the samples read: a wide window on a fine step folds
+        // each sample many times. Charge that before folding (#183).
+        if let Some(limit) = max_work_points.filter(|limit| fold_work > *limit) {
+            self.record_window_batch_query(
+                started,
+                series_ids.len(),
+                candidate_chunks,
+                payload_bytes,
+                decoded_points,
+                0,
+                0,
+            );
+            return Err(format!(
+                "window batch work point limit {limit} exceeded (window fold points: {fold_work})"
+            ));
+        }
+        for (&sid, samples) in series_ids.iter().zip(series_samples) {
             let points = Self::window_op_walk(&samples, start, stop, step, window, op);
             returned_points = returned_points.saturating_add(points.len() as u64);
             result.push((sid, points));
