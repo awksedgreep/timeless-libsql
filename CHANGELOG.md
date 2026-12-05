@@ -89,6 +89,12 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   restart. A NaN bound now makes the histogram invalid (the result is NaN),
   and a panicking read is reported to its caller as an internal error while
   its reader keeps serving (#161).
+- Native time bounds (`start`/`from`, `end`/`to` on export and range, and
+  `start`/`end` on `admin/delete`) silently fell back to their defaults, or
+  to whatever their leading digits read as, when they could not be parsed.
+  An RFC 3339 `start` on `admin/delete` therefore deleted from the epoch.
+  They now accept Unix seconds (fractions rounded down), RFC 3339, `now`, and
+  `-<duration>`, and any other value is a 400 (#162).
 
 ## [0.11.0] — 2026-12-04
 

@@ -1530,10 +1530,15 @@ pub(crate) fn export_request(params: &Params) -> Result<ReadRequest, String> {
     }
     let now = now_seconds();
     let start = parse_time(
+        "start",
         params.get("start"),
-        parse_time(params.get("from"), now.saturating_sub(3_600)),
-    );
-    let stop = parse_time(params.get("end"), parse_time(params.get("to"), now));
+        parse_time("from", params.get("from"), now.saturating_sub(3_600))?,
+    )?;
+    let stop = parse_time(
+        "end",
+        params.get("end"),
+        parse_time("to", params.get("to"), now)?,
+    )?;
     Ok(ReadRequest::native(NativeRequest::Export {
         metric,
         filter: FilterPlan::new(params.label_matchers(false, &[])?),
@@ -1562,10 +1567,15 @@ pub(crate) fn range_request(params: &Params) -> Result<ReadRequest, String> {
     let metric = required_metric(params)?;
     let now = now_seconds();
     let start = parse_time(
+        "start",
         params.get("start"),
-        parse_time(params.get("from"), now.saturating_sub(3_600)),
-    );
-    let stop = parse_time(params.get("end"), parse_time(params.get("to"), now));
+        parse_time("from", params.get("from"), now.saturating_sub(3_600))?,
+    )?;
+    let stop = parse_time(
+        "end",
+        params.get("end"),
+        parse_time("to", params.get("to"), now)?,
+    )?;
     let step = match params.get("step") {
         Some(value) => value
             .parse::<i64>()
@@ -3622,17 +3632,44 @@ fn decode_single_quoted(input: &str) -> Result<String, String> {
     Ok(output)
 }
 
-pub(crate) fn parse_time(value: Option<&str>, default: i64) -> i64 {
+/// A native route's time bound, in Unix seconds: `now`, `-<duration>`
+/// (before now, e.g. `-1h`), whole or fractional Unix seconds (rounded
+/// down), or an RFC 3339 timestamp. Absent, `default`.
+///
+/// Anything else is the request's error. It used to become the default,
+/// or whatever its leading digits read as, so an RFC 3339 `start` on
+/// admin/delete deleted from the epoch (#162).
+pub(crate) fn parse_time(name: &str, value: Option<&str>, default: i64) -> Result<i64, String> {
     let Some(value) = value else {
-        return default;
+        return Ok(default);
+    };
+    let invalid = || {
+        format!(
+            "invalid {name} {value:?}: expected Unix seconds, an RFC 3339 timestamp, now, or -<duration>"
+        )
     };
     if value == "now" {
-        return now_seconds();
+        return Ok(now_seconds());
     }
     if let Some(relative) = value.strip_prefix('-') {
-        return now_seconds().saturating_sub(parse_duration(relative).unwrap_or(0));
+        if let Some(seconds) = parse_duration(relative) {
+            return Ok(now_seconds().saturating_sub(seconds));
+        }
     }
-    parse_integer(Some(value)).unwrap_or(default)
+    if let Ok(seconds) = value.parse::<i64>() {
+        return Ok(seconds);
+    }
+    if let Ok(timestamp) = chrono::DateTime::parse_from_rfc3339(value) {
+        return Ok(timestamp.timestamp());
+    }
+    match value.parse::<f64>() {
+        Ok(seconds)
+            if seconds.is_finite() && seconds >= i64::MIN as f64 && seconds < i64::MAX as f64 =>
+        {
+            Ok(seconds.floor() as i64)
+        }
+        _ => Err(invalid()),
+    }
 }
 
 fn parse_prom_time(value: Option<&str>, default: i64) -> Result<i64, String> {
@@ -3725,20 +3762,6 @@ fn parse_duration(value: &str) -> Option<i64> {
         _ => return None,
     };
     number.checked_mul(multiplier)
-}
-
-fn parse_integer(value: Option<&str>) -> Option<i64> {
-    let value = value?;
-    let bytes = value.as_bytes();
-    let sign = usize::from(matches!(bytes.first(), Some(b'+' | b'-')));
-    let digits = bytes[sign..]
-        .iter()
-        .take_while(|byte| byte.is_ascii_digit())
-        .count();
-    if digits == 0 {
-        return None;
-    }
-    value[..sign + digits].parse().ok()
 }
 
 pub(crate) fn now_seconds() -> i64 {
@@ -9923,6 +9946,40 @@ fn comma(output: &mut Vec<u8>, index: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Native time bounds are read exactly or refused (#162).
+    #[test]
+    fn native_time_bounds_are_strict() {
+        assert_eq!(parse_time("start", None, 42), Ok(42));
+        assert_eq!(
+            parse_time("start", Some("1700000000"), 0),
+            Ok(1_700_000_000)
+        );
+        assert_eq!(
+            parse_time("start", Some("1700000000.9"), 0),
+            Ok(1_700_000_000)
+        );
+        assert_eq!(parse_time("start", Some("-1.5"), 0), Ok(-2));
+        assert_eq!(
+            parse_time("start", Some("2023-11-14T22:13:20Z"), 0),
+            Ok(1_700_000_000)
+        );
+        let now = now_seconds();
+        let hour_ago = parse_time("start", Some("-1h"), 0).unwrap();
+        assert!((now - 3_600 - 1..=now - 3_600 + 1).contains(&hour_ago));
+        for bad in [
+            "garbage",
+            "-xyz",
+            "2023-11-14",
+            "1700000000abc",
+            "",
+            "NaN",
+            "1e400",
+        ] {
+            let error = parse_time("start", Some(bad), 0).unwrap_err();
+            assert!(error.starts_with("invalid start"), "{bad}: {error}");
+        }
+    }
 
     /// A NaN bucket bound made the classic-histogram sort panic once a group
     /// held more than 20 buckets, killing the reader thread for good (#161).

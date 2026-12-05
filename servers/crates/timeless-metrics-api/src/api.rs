@@ -808,8 +808,14 @@ async fn admin_delete(
             )
         }
     };
-    let start = query::parse_time(params.get("start"), 0);
-    let stop = query::parse_time(params.get("end"), query::now_seconds());
+    let start = match query::parse_time("start", params.get("start"), 0) {
+        Ok(start) => start,
+        Err(error) => return client_error(error),
+    };
+    let stop = match query::parse_time("end", params.get("end"), query::now_seconds()) {
+        Ok(stop) => stop,
+        Err(error) => return client_error(error),
+    };
     if start > stop {
         return client_error("end must not be before start".to_string());
     }

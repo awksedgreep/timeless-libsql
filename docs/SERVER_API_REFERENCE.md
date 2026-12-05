@@ -150,8 +150,10 @@ POST /api/v1/admin/delete?match[]={node="app@ohm"}&start=1700000000&end=17000010
 ```
 
 One `match[]` selector is required (`{node="ohm"}` — global scope — or
-`m{node="ohm"}` — one exact metric). `start`/`end` are epoch seconds; missing
-ends are unbounded (`0` and now). The delete is chunk-granular: a chunk
+`m{node="ohm"}` — one exact metric). `start`/`end` take the native time forms
+(Unix seconds, fractions rounded down, RFC 3339, `now`, or `-<duration>`);
+missing ends are unbounded (`0` and now). An unreadable bound is a 400 and
+deletes nothing. The delete is chunk-granular: a chunk
 straddling either edge is deleted whole, so the effective window is widened
 to whole chunks. Matching is by label, applied to the catalog's series —
 the command does not rewrite a series it cannot identify. The response is
@@ -301,8 +303,10 @@ parameter. Unknown Prometheus/MetricsQL parameters fail explicitly.
 
 - Native latest requires `metric`; other non-reserved parameters are exact
   label matchers.
-- Native export requires `metric`; `start`/`from` and `end`/`to` are epoch
-  seconds and default to the previous hour and now.
+- Native export requires `metric`; `start`/`from` and `end`/`to` default to
+  the previous hour and now. They accept Unix seconds (fractions rounded
+  down), RFC 3339, `now`, or `-<duration>` before now (`s`, `m`, `h`, `d`,
+  `w`, e.g. `-6h`); any other value is a 400.
 - Native range requires `metric`; accepts the same bounds, a positive
   whole-second `step`, and
   `aggregate=avg|min|max|sum|count|last|first|rate`. Label values beginning

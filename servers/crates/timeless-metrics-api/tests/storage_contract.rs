@@ -1842,6 +1842,32 @@ async fn admin_delete_removes_the_scope_window_only() {
     assert_eq!(again.0, StatusCode::OK, "{}", again.1);
     assert_eq!(again.1["chunks_deleted"], 0);
 
+    // An RFC 3339 bound is a bound: a window after every sample deletes
+    // nothing. It used to read as the epoch and delete everything (#162).
+    let later = post_query(
+        &app,
+        "/api/v1/admin/delete?match%5B%5D={node%3D%22wall%22}&start=2026-01-01T00:00:00Z",
+    )
+    .await;
+    assert_eq!(later.0, StatusCode::OK, "{}", later.1);
+    assert_eq!(later.1["chunks_deleted"], 0);
+    // An unreadable bound is refused, not taken for the epoch.
+    for bad_start in ["yesterday", "-xyz", "1700000000abc"] {
+        let refused = post_query(
+            &app,
+            &format!("/api/v1/admin/delete?match%5B%5D={{node%3D%22wall%22}}&start={bad_start}"),
+        )
+        .await;
+        assert_eq!(
+            refused.0,
+            StatusCode::BAD_REQUEST,
+            "{bad_start}: {}",
+            refused.1
+        );
+    }
+    let kept = get_json(&app, "/api/v1/series?metric=recorded_metric").await;
+    assert_eq!(kept.1["data"].as_array().unwrap().len(), 1, "{}", kept.1);
+
     // A second selector is rejected: the scope is one match[].
     let bad = post_query(
         &app,
