@@ -542,10 +542,18 @@ async fn tail(storage: Storage, limits: LogsQueryLimits, form: QueryForm) -> Res
         values: BTreeMap::new(),
         limits,
     };
-    if let Err(error) =
-        resolve_query_backed_predicate(&storage, &mut predicate, &mut resolution).await
+    // Subqueries run under the query deadline, and their failures map as a
+    // query's do: limits are 4xx, contention a retryable 503 (#254).
+    let deadline = tokio::time::Instant::now() + limits.deadline;
+    match tokio::time::timeout_at(
+        deadline,
+        resolve_query_backed_predicate(&storage, &mut predicate, &mut resolution),
+    )
+    .await
     {
-        return server_error("query_execution", error);
+        Err(_) => return timeout_error(limits.deadline),
+        Ok(Err(error)) => return query_execution_error(error),
+        Ok(Ok(())) => {}
     }
     let predicate = match predicate {
         crate::LogPredicate::True => None,

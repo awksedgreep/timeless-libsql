@@ -21478,3 +21478,43 @@ async fn issue_130_exact_match_on_a_configured_index_key_decodes_only_its_blocks
     let rows = pipeline_rows(&app, "kind:=\"exit\" | stats count() n").await;
     assert_eq!(rows[0]["n"], 7_997);
 }
+
+/// A tail's query-backed filter runs as a query does: a work limit is a 4xx,
+/// not a 500 (#254).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TIMELESS_EXT_TEST_PATH pointing at libtimeless_ext"]
+async fn tail_subqueries_map_limits_like_queries() {
+    let extension = std::env::var("TIMELESS_EXT_TEST_PATH")
+        .expect("TIMELESS_EXT_TEST_PATH must point at libtimeless_ext");
+    let temp = tempfile::tempdir().unwrap();
+    let storage = Storage::start(temp.path().join("logs.db"), extension.into(), 1, 8).unwrap();
+    let rows = (0..8)
+        .map(|index| LogEntry {
+            ts: 1_800_000_000_000_000 + index,
+            level: 1,
+            severity: "info".into(),
+            message: format!("row {index}"),
+            metadata_json: format!(r#"{{"service":"svc-{index}"}}"#),
+        })
+        .collect();
+    storage.ingest(rows).await.unwrap();
+    storage.flush().await.unwrap();
+    let response = router_with_limits(
+        storage.clone(),
+        LogsQueryLimits {
+            max_work_rows: 2,
+            ..LogsQueryLimits::default()
+        },
+    )
+    .oneshot(
+        Request::builder()
+            .method("GET")
+            .uri("/select/logsql/tail?query=service:in(*%20|%20fields%20service)")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    storage.shutdown().await.unwrap();
+}

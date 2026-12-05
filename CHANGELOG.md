@@ -69,6 +69,9 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   window. `_time:day_range` was wrong before 1970, and an `offset` finer
   than the table's unit was truncated. Literal `replace` and `split` now use
   a linear substring search instead of trying every position (#253).
+- A live tail's `in(...)` subquery ran with no deadline and returned 500
+  for every failure; it now runs under the query deadline and maps errors
+  as queries do (422 for a work limit, 503 for storage contention) (#254).
 ## [0.11.7] — 2026-12-05
 
 ### Fixed
