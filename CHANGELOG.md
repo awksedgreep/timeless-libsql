@@ -32,6 +32,13 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   the rollup ladder, and the flush interval is reloaded with the other
   settings at the start of each write transaction, so another connection's
   change is seen too (#166).
+- The metrics scraper buffered a whole response before checking its 10 MiB
+  cap, so any target could grow the server by gigabytes. It now stops
+  reading at the cap (#167).
+- The metrics scraper followed redirects, past the address validation and
+  pinning that keep scrapes away from link-local and instance-metadata
+  addresses. Redirects are no longer followed; a 3xx is a failed scrape
+  (#168).
 
 ## [0.11.1] — 2026-12-05
 

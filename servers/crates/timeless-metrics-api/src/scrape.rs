@@ -259,6 +259,25 @@ impl ScrapeController {
     }
 }
 
+/// The HTTP client of one scrape loop, pinned to the validated addresses.
+fn scrape_client(
+    host: &str,
+    pinned: &[std::net::SocketAddr],
+    timeout: Duration,
+) -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .resolve_to_addrs(host, pinned)
+        // Only the configured host is validated and pinned: a redirect
+        // could send the scrape anywhere, the link-local and metadata
+        // ranges included (#168). A 3xx is reported like any other non-2xx.
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+        .build()
+}
+
+/// The most a scrape response may hold.
+const MAX_SCRAPE_BODY: usize = 10 * 1024 * 1024;
+
 async fn scrape_loop(storage: Storage, controller: ScrapeController, target: ScrapeTarget) {
     let interval = Duration::from_secs(target.scrape_interval_secs.clamp(1, MAX_INTERVAL_SECS));
     // Resolve and validate before the first request, then pin the connection
@@ -278,13 +297,11 @@ async fn scrape_loop(storage: Storage, controller: ScrapeController, target: Scr
         }
     };
     let (host, _) = split_address(&target.address, &target.scheme);
-    let client = match reqwest::Client::builder()
-        .resolve_to_addrs(&host, &pinned)
-        .timeout(Duration::from_secs(
-            target.scrape_timeout_secs.clamp(1, MAX_TIMEOUT_SECS),
-        ))
-        .build()
-    {
+    let client = match scrape_client(
+        &host,
+        &pinned,
+        Duration::from_secs(target.scrape_timeout_secs.clamp(1, MAX_TIMEOUT_SECS)),
+    ) {
         Ok(client) => client,
         Err(error) => {
             controller
@@ -376,14 +393,28 @@ async fn scrape_once(client: &reqwest::Client, target: &ScrapeTarget) -> Result<
     if !status.is_success() {
         return Err(format!("scrape returned HTTP {status}"));
     }
-    let body = response
-        .bytes()
-        .await
-        .map_err(|error| format!("read scrape response: {error}"))?;
-    if body.len() > 10 * 1024 * 1024 {
-        return Err("scrape response exceeds 10 MiB".into());
+    // Read up to the cap and no further: buffering the whole body before
+    // checking let any target grow the server by gigabytes (#167).
+    let too_large = || format!("scrape response exceeds {} MiB", MAX_SCRAPE_BODY >> 20);
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_SCRAPE_BODY as u64)
+    {
+        return Err(too_large());
     }
-    Ok(decorate_body(body, &target.labels))
+    let mut response = response;
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| format!("read scrape response: {error}"))?
+    {
+        if body.len() + chunk.len() > MAX_SCRAPE_BODY {
+            return Err(too_large());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(decorate_body(Bytes::from(body), &target.labels))
 }
 
 fn decorate_body(body: Bytes, labels: &BTreeMap<String, String>) -> Bytes {
@@ -622,6 +653,96 @@ fn default_enabled() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Serve one canned HTTP response per connection on a loopback port.
+    async fn serve(response: Vec<u8>, extra: usize) -> std::net::SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let response = response.clone();
+                tokio::spawn(async move {
+                    let mut request = [0_u8; 4096];
+                    let _ = socket.read(&mut request).await;
+                    let _ = socket.write_all(&response).await;
+                    // Then keep streaming, past any cap, until the reader
+                    // goes away.
+                    let block = vec![b'#'; 64 * 1024];
+                    let mut sent = 0;
+                    while sent < extra && socket.write_all(&block).await.is_ok() {
+                        sent += block.len();
+                    }
+                });
+            }
+        });
+        address
+    }
+
+    fn target(address: std::net::SocketAddr) -> ScrapeTarget {
+        ScrapeTarget {
+            id: 1,
+            job_name: "test".into(),
+            scheme: "http".into(),
+            address: address.to_string(),
+            metrics_path: "/metrics".into(),
+            scrape_interval_secs: 15,
+            scrape_timeout_secs: 5,
+            labels: BTreeMap::new(),
+            auth: None,
+            enabled: true,
+        }
+    }
+
+    async fn scrape(address: std::net::SocketAddr) -> Result<Bytes, String> {
+        let client = scrape_client("127.0.0.1", &[address], Duration::from_secs(5)).unwrap();
+        scrape_once(&client, &target(address)).await
+    }
+
+    /// A redirect is not followed: only the configured host was validated
+    /// and pinned, and the next hop could be instance metadata (#168).
+    #[tokio::test]
+    async fn a_redirect_is_reported_not_followed() {
+        let elsewhere = serve(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nleak 1".to_vec(),
+            0,
+        )
+        .await;
+        let redirect = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://{elsewhere}/metrics\r\nContent-Length: 0\r\n\r\n"
+        );
+        let address = serve(redirect.into_bytes(), 0).await;
+        let error = scrape(address).await.unwrap_err();
+        assert!(error.contains("302"), "{error}");
+    }
+
+    /// The body is read up to the cap and no further, whether or not the
+    /// target declares its length (#167: the whole body was buffered first).
+    #[tokio::test]
+    async fn an_oversized_body_stops_at_the_cap() {
+        let streamed = serve(
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nup 1\n".to_vec(),
+            4 * MAX_SCRAPE_BODY,
+        )
+        .await;
+        let error = scrape(streamed).await.unwrap_err();
+        assert!(error.contains("exceeds 10 MiB"), "{error}");
+
+        let declared = serve(
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", 1_u64 << 40).into_bytes(),
+            0,
+        )
+        .await;
+        let error = scrape(declared).await.unwrap_err();
+        assert!(error.contains("exceeds 10 MiB"), "{error}");
+
+        let fine = serve(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nup 1\n".to_vec(),
+            0,
+        )
+        .await;
+        assert_eq!(scrape(fine).await.unwrap(), Bytes::from_static(b"up 1\n"));
+    }
 
     #[test]
     fn decorates_without_overwriting_existing_labels() {

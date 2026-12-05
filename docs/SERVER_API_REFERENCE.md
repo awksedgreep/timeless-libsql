@@ -414,7 +414,10 @@ restart. Versions cannot move backward. A set has at most 10,000 targets;
 IDs are unique and positive; job and address are nonempty; intervals are
 1–86,400 seconds; timeouts are 1–300 seconds and no longer than the interval;
 label names contain only ASCII letters, digits, and underscore. HTTP and
-HTTPS are supported. Each response is capped at 10 MiB. Bearer auth takes
+HTTPS are supported. Each response is capped at 10 MiB, and the server stops
+reading at the cap. Redirects are not followed: the target's address is
+validated and pinned, and a 3xx response is reported as a failed scrape, so a
+target must be configured at its final URL. Bearer auth takes
 precedence over optional basic-auth username/password. Configured labels do
 not overwrite labels already present in a sample.
 
