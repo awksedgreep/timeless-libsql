@@ -2534,7 +2534,7 @@ unsafe impl VTabCursor for RawCursor<'_> {
                     rows.push((*sid, labels_json.clone(), ts, value));
                 }
             }
-            rows[first..].sort_by(|a, b| (a.2, a.0).cmp(&(b.2, b.0)));
+            rows[first..].sort_by_key(|row| (row.2, row.0));
             if let Some(capacity) = capacity {
                 rows.truncate(capacity);
             }
