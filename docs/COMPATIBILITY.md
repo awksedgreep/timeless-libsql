@@ -229,6 +229,13 @@ pages/WAL records. A host may use SQLite backup, libSQL replication, or sqld
 around the complete database. Timeless does not claim that copying only
 virtual rows or shadow-table subsets creates a compatible replica.
 
+**Host SQLite requirement.** Supported hosts are SQLite 3.38 or newer and
+current libSQL (the release gates run Homebrew SQLite 3.54 and libSQL).
+Older hosts are not supported. The extension may still load in one, but
+features built on newer SQLite APIs fall back or are missing: for example,
+`message_contains IN (...)` needs `sqlite3_vtab_in` (3.38) to return each
+row once. New work targets current releases and states its requirement here.
+
 See the [upgrade guide](UPGRADE.md) before replacing artifacts, the
 [SQL API reference](SQL_API_REFERENCE.md) for the exact public surface, and
 the [embedded Rust](EMBEDDED_RUST.md), [sqld](SQLD.md), and

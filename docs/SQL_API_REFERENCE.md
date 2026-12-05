@@ -362,8 +362,10 @@ SQLite itself folds two different literal or bound equalities on the one
 column (`message_contains = 'a' AND message_contains = 'b'`) to false before
 the table sees them, so require a second needle with `message LIKE '%b%'`
 instead. `message_contains IN (...)`, and an `OR` of equalities on that one
-column, which SQLite rewrites to `IN`, return a row once per needle it
-contains; use an `OR` of `message LIKE` patterns to count each row once.
+column, which SQLite rewrites to `IN`, return each row containing any of the
+needles once. That takes SQLite 3.38 or newer (libSQL included); an older
+host returns a row once per needle it contains, so there use an `OR` of
+`message LIKE` patterns.
 
 Values follow SQLite's column affinities: `ts` accepts an integer, integral
 text, or an integral REAL (`'103'`, `104.0`); `level`, `message`, and index-key

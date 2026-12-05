@@ -81,6 +81,7 @@ mod sql_value;
 mod table_args;
 mod traces_vtab;
 mod upgrade;
+mod vtab_in;
 mod vtab_tx;
 
 #[cfg(feature = "entrypoints")]
@@ -158,6 +159,7 @@ unsafe extern "C" fn init_common(
     pz_err_msg: *mut *mut c_char,
     p_api: *mut ffi::sqlite3_api_routines,
 ) -> c_int {
+    vtab_in::remember_api(p_api);
     Connection::extension_init2(db, pz_err_msg, p_api, extension_init)
 }
 

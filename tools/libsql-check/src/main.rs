@@ -142,6 +142,16 @@ async fn verify_production_surfaces(connection: &Connection) -> Result<()> {
         scalar_i64(connection, "SELECT count(*) FROM logs").await?,
         1
     );
+    // message_contains IN reaches sqlite3_vtab_in through the host's API
+    // table (#262): a row containing two needles is returned once.
+    assert_eq!(
+        scalar_i64(
+            connection,
+            "SELECT count(*) FROM logs WHERE message_contains IN ('rich', 'log')"
+        )
+        .await?,
+        1
+    );
     assert_eq!(
         scalar_i64(connection, "SELECT count(*) FROM traces").await?,
         1

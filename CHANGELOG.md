@@ -85,6 +85,14 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   OR status = 'error'`) dropped or repeated rows: SQLite runs it as one scan
   per branch merged by rowid, and the rowid was the scan position. Rowids
   now come from the row's content, as the logs table's do since #230 (#261).
+- `message_contains IN (...)` (and an `OR` of `message_contains`
+  equalities) returned a row once per needle it contains. The logs table now
+  takes the whole list in one call through `sqlite3_vtab_in`, read from the
+  host's API table without rusqlite's `modern_sqlite`, so loading into
+  libSQL and older SQLite still works; hosts older than SQLite 3.38 keep the
+  old behaviour. The libSQL gate checks it (#262).
+- The compatibility contract now states the host requirement: SQLite 3.38
+  or newer, or current libSQL. Older hosts are unsupported.
 ## [0.11.7] — 2026-12-05
 
 ### Fixed
