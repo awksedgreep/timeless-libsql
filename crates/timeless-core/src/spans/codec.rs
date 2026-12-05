@@ -93,7 +93,7 @@
 use timeless_codec::{
     check_block_range, check_entry_count, decode_fixed_bytes, decode_i64, decode_str,
     decode_str_selected, decode_u8, encode_fixed_bytes, encode_i64, encode_str, encode_u8,
-    zstd_compress, zstd_decompress, Reader,
+    zstd_compress, zstd_decompress, zstd_decompress_capped, Reader, DECOMPRESS_MAX_BYTES,
 };
 
 pub use crate::blocks::codec::{CODEC_COLUMNAR, CODEC_COLUMNAR_V2, CODEC_RAW, CODEC_ZSTD};
@@ -136,6 +136,35 @@ const COLUMN_NAMES: [&str; N_COLUMNS] = [
     "resource_dropped_attributes_count column",
     "scope_dropped_attributes_count column",
 ];
+
+/// The most a zstd column `index` (in [`COLUMN_NAMES`] order, which the
+/// v1 layout shares) can inflate to for `n` spans: its exact width for a
+/// fixed-width column, presence bytes plus ids for parents, and the shared
+/// cap for text. A corrupt frame cannot make a fixed column allocate the
+/// text cap (#280).
+fn column_cap(index: usize, n: usize) -> Result<usize, String> {
+    let width = match index {
+        0 => 16,
+        1 | 7 | 8 => 8,
+        2 => 9,
+        5 | 6 => 1,
+        16..=19 | 22 | 23 => 4,
+        _ => return Ok(DECOMPRESS_MAX_BYTES),
+    };
+    n.checked_mul(width)
+        .map(|cap| cap.min(DECOMPRESS_MAX_BYTES))
+        .ok_or_else(|| {
+            format!(
+                "span block: {n} spans overflow the {} size",
+                COLUMN_NAMES[index]
+            )
+        })
+}
+
+/// Inflate zstd column `index` within [`column_cap`].
+fn inflate_column(data: &[u8], index: usize, n: usize) -> Result<Vec<u8>, String> {
+    zstd_decompress_capped(data, COLUMN_NAMES[index], column_cap(index, n)?)
+}
 
 const V1_COLUMN_NAMES: [&str; V1_N_COLUMNS] = [
     "trace_id column",
@@ -677,7 +706,7 @@ fn decode_columnar_column(
             selected,
         ))),
         2 => {
-            let raw = zstd_decompress(stored[2], COLUMN_NAMES[2])?;
+            let raw = inflate_column(stored[2], 2, n)?;
             Ok(ProjectedColumn::Parents(selected_parents(
                 &raw, n, selected,
             )?))
@@ -1103,7 +1132,7 @@ fn decode_span_block_v2_v3(bytes: &[u8]) -> Result<Vec<SpanEntry>, String> {
     ) = if codec == CODEC_COLUMNAR || codec == CODEC_COLUMNAR_V2 {
         let trace_flat = decode_fixed_bytes(stored[0], n, 16)?;
         let span_flat = decode_fixed_bytes(stored[1], n, 8)?;
-        let parent_raw = zstd_decompress(stored[2], COLUMN_NAMES[2])?;
+        let parent_raw = inflate_column(stored[2], 2, n)?;
         let parents = parse_parents(&parent_raw, n)?;
         let names = decode_str(stored[3], n)?;
         let services = decode_str(stored[4], n)?;
@@ -1137,7 +1166,7 @@ fn decode_span_block_v2_v3(bytes: &[u8]) -> Result<Vec<SpanEntry>, String> {
             stored
                 .iter()
                 .enumerate()
-                .map(|(i, c)| zstd_decompress(c, COLUMN_NAMES[i]))
+                .map(|(i, c)| inflate_column(c, i, n))
                 .collect::<Result<_, _>>()?
         } else {
             stored.iter().map(|c| c.to_vec()).collect()
@@ -1254,7 +1283,7 @@ fn decode_span_block_v2_v3(bytes: &[u8]) -> Result<Vec<SpanEntry>, String> {
                 .enumerate()
                 .map(|(offset, column)| {
                     if codec == CODEC_ZSTD {
-                        zstd_decompress(column, COLUMN_NAMES[14 + offset])
+                        inflate_column(column, 14 + offset, n)
                     } else {
                         Ok(column.to_vec())
                     }
@@ -1333,7 +1362,7 @@ fn decode_span_block_v1(bytes: &[u8]) -> Result<Vec<SpanEntry>, String> {
     if codec == CODEC_COLUMNAR || codec == CODEC_COLUMNAR_V2 {
         let trace_flat = decode_fixed_bytes(stored[0], n, 16)?;
         let span_flat = decode_fixed_bytes(stored[1], n, 8)?;
-        let parent_raw = zstd_decompress(stored[2], V1_COLUMN_NAMES[2])?;
+        let parent_raw = inflate_column(stored[2], 2, n)?;
         let parents = parse_parents(&parent_raw, n)?;
         let names = decode_str(stored[3], n)?;
         let services = decode_str(stored[4], n)?;
@@ -1399,7 +1428,7 @@ fn decode_span_block_v1(bytes: &[u8]) -> Result<Vec<SpanEntry>, String> {
         stored
             .iter()
             .enumerate()
-            .map(|(i, c)| zstd_decompress(c, V1_COLUMN_NAMES[i]))
+            .map(|(i, c)| inflate_column(c, i, n))
             .collect::<Result<_, _>>()?
     } else {
         stored.iter().map(|c| c.to_vec()).collect()

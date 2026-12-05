@@ -2428,3 +2428,46 @@ fn ordered_stream_matches_the_bounded_order_with_bounded_memory() {
         }
     }
 }
+
+/// A zstd column inflates no further than the column can hold: a small
+/// frame of zeros in a fixed-width column fails at decompression instead
+/// of allocating the text cap first (#280).
+#[test]
+fn fixed_width_columns_inflate_within_their_width() {
+    let entry = span(1, 1, Some(2), "op", "svc", 1, 1, 10, &[]);
+    let (bytes, _) = encode_span_block(std::slice::from_ref(&entry), CODEC_ZSTD, 7).unwrap();
+    const HEADER: usize = 22;
+    let lengths: Vec<usize> = (0..24)
+        .map(|i| {
+            let at = HEADER + 4 * i;
+            u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize
+        })
+        .collect();
+    let mut columns = Vec::new();
+    let mut at = HEADER + 4 * 24;
+    for length in &lengths {
+        columns.push(bytes[at..at + length].to_vec());
+        at += length;
+    }
+    for (column, name) in [
+        (0, "trace_id"),
+        (2, "parent_id"),
+        (7, "start_ts"),
+        (16, "trace_flags"),
+    ] {
+        let mut columns = columns.clone();
+        columns[column] = zstd_compress(&vec![0_u8; 1 << 20], 3).unwrap();
+        let mut corrupt = bytes[..HEADER].to_vec();
+        for column in &columns {
+            corrupt.extend_from_slice(&(column.len() as u32).to_le_bytes());
+        }
+        for column in &columns {
+            corrupt.extend_from_slice(column);
+        }
+        let error = decode_span_block(&corrupt).unwrap_err();
+        assert!(
+            error.contains(&format!("zstd decompress of {name} column")),
+            "{name}: {error}"
+        );
+    }
+}

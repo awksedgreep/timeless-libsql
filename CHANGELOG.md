@@ -67,6 +67,10 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   character panicked the request handler; ids are now checked digit by digit
   and answered with the OTLP 400 (a leading `+` in a byte pair is refused
   too) (#282).
+- Traces: a small corrupt span block could force about 1.6 GB of allocation
+  on read, because every zstd column inflated to the 64 MiB text cap before
+  fixed-width lengths were checked. Fixed-width columns now inflate only up
+  to `n × width`, and parent ids up to `n × 9` (#280).
 
 ## [0.11.9] — 2026-12-05
 
