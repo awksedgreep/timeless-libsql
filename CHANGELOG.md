@@ -49,6 +49,10 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
 - With `message_contains`, `max_work_entries` was charged after a
   non-template block had been decoded in full; that decode is now charged
   before it runs (#249).
+- Trigram pruning for `message LIKE` assumed SQLite's ASCII-only LIKE, so
+  with ICU or an application `like()` it could skip a block holding a
+  Unicode case variant. It now prunes only for ASCII patterns under the
+  built-in LIKE (#250).
 ## [0.11.7] — 2026-12-05
 
 ### Fixed

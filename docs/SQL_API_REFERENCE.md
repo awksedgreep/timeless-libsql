@@ -390,6 +390,9 @@ Creation arguments:
   cannot push every cutoff past the real data; that row, and the block it
   was flushed in, outlive retention instead.
 - `message_index=none|trigram`: optional conservative trigram block pruning.
+  `message LIKE` prunes only for an ASCII pattern on a connection whose
+  `like()` is SQLite's built-in one; under ICU or an application `like()`,
+  every block stays a candidate.
 - `timestamp_unit=ms|us`: persisted row and batch timestamp unit; default
   `ms`.
 

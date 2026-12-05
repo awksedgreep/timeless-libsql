@@ -224,6 +224,25 @@ fn real_timestamp_bound(value: f64, strict: bool, lower: bool) -> RealBound {
     }
 }
 
+/// Whether `db`'s LIKE is SQLite's built-in one, which folds ASCII case
+/// only. ICU, or an application's like(), may match what trigram pruning
+/// would skip. When unsure, says no.
+fn builtin_like(db: *mut ffi::sqlite3) -> bool {
+    if db.is_null() {
+        return false;
+    }
+    let Ok(conn) = (unsafe { Connection::from_handle(db) }) else {
+        return false;
+    };
+    conn.query_row(
+        "SELECT 'aXc' LIKE 'A_c' AND 'abc' LIKE '%B%' \
+         AND NOT ('\u{c9}' LIKE '\u{e9}') AND NOT ('\u{212a}' LIKE 'k')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )
+    .unwrap_or(false)
+}
+
 fn parse_metadata(text: &str) -> std::result::Result<ParsedMetadata, String> {
     let value: serde_json::Value =
         serde_json::from_str(text).map_err(|error| format!("invalid JSON: {error}"))?;
@@ -1746,8 +1765,18 @@ unsafe impl VTabCursor for LogsCursor<'_> {
         // F6: the LIKE pattern, for trigram block pruning only (SQLite
         // rechecks rows — omit was never set). NULL pattern: LIKE NULL
         // matches nothing, but leave that to SQLite's recheck.
+        // Trigram pruning assumes SQLite's built-in LIKE: ASCII case
+        // folding, `%` and `_`. A non-ASCII pattern, or a connection whose
+        // like() was replaced (ICU folds `É` to `é`), prunes nothing (#250).
         let message_like_prune: Option<String> = if idx_num & BIT_MSG_LIKE != 0 {
-            args.get(next())?
+            match args.get::<rusqlite::types::Value>(next())? {
+                rusqlite::types::Value::Text(pattern)
+                    if pattern.is_ascii() && builtin_like(self.db) =>
+                {
+                    Some(pattern)
+                }
+                _ => None,
+            }
         } else {
             None
         };
@@ -2592,5 +2621,59 @@ mod schema_tests {
         assert_eq!(run("ts < -1e30").0, "");
         assert_eq!(run("ts = 7 AND ts >= 3").0, "7");
         assert!(integer_blocks < 5, "{integer_blocks}");
+    }
+
+    /// LIKE trigram pruning applies only under SQLite's built-in LIKE and
+    /// an ASCII pattern; an ICU-style like() keeps every block (#250).
+    #[test]
+    fn like_pruning_yields_to_a_replaced_like() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::register_telemetry(&db).unwrap();
+        db.execute_batch(
+            "CREATE VIRTUAL TABLE logs USING timeless_logs(message_index='trigram');
+             INSERT INTO logs(ts, level, message) VALUES (1, 'info', 'plain words only');
+             INSERT INTO logs(logs) VALUES ('flush');
+             INSERT INTO logs(ts, level, message) VALUES (2, 'info', '\u{212a}elvin CAFÉ');
+             INSERT INTO logs(logs) VALUES ('flush');",
+        )
+        .unwrap();
+        let blocks = |db: &Connection, pattern: &str| -> (i64, i64) {
+            let n: i64 = db
+                .query_row(
+                    "SELECT count(*) FROM (SELECT ts FROM logs WHERE message LIKE ?1)",
+                    [pattern],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let blocks: i64 = db
+                .query_row(
+                    "SELECT decoded_entries FROM timeless_log_query_stats('logs')",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            (n, blocks)
+        };
+        // Built-in LIKE: ASCII patterns prune.
+        assert_eq!(blocks(&db, "%plain%"), (1, 1));
+        // A Unicode-folding like(), as ICU installs.
+        db.create_scalar_function(
+            "like",
+            2,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8
+                | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+            |ctx| {
+                let pattern: String = ctx.get::<String>(0)?.to_lowercase();
+                let text: String = ctx.get::<String>(1)?.to_lowercase();
+                let parts: Vec<&str> = pattern.split('%').collect();
+                Ok(match parts.as_slice() {
+                    ["", middle, ""] => text.contains(middle),
+                    _ => text == pattern,
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(blocks(&db, "%kelvin%"), (1, 2));
+        assert_eq!(blocks(&db, "%café%"), (1, 2));
     }
 }
