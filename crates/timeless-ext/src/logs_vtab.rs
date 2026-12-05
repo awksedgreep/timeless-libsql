@@ -769,10 +769,11 @@ impl LogsTab {
             // indexed key skip every block written before the change — the
             // entries survive, but queries stop finding them.
             //
-            // The connection keeps the allowlist it loaded at xConnect; the
-            // persisted value is what the next connect reads. Callers that
-            // need the new keys applied to *their* session reconnect after
-            // this returns.
+            // The engine switches to the new allowlist at once, so later
+            // flushes from every session post the new keys (#215). The
+            // connection's hidden columns stay those it declared at
+            // xConnect; callers that need columns for the new keys
+            // reconnect after this returns.
             let parsed = parse_index_keys_value(&self.table_name, keys.trim())
                 .map_err(|e| module_err(format!("reindex: {e}")))?;
 

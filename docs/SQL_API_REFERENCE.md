@@ -378,7 +378,8 @@ distinctions. Writes are append-only. Commands are `flush`, `optimize`,
 `optimize:<positive max source entries>`, `prune:<timestamp>`,
 `reindex:<keys>` (rewrite every block's postings against a new `index_keys`
 allowlist, persist it, and reconcile owned fields/services companions atomically;
-flush pending writes first and reconnect existing sessions to load the new
+blocks flushed afterwards on any session are indexed under the new list, and
+a rollback restores the old one; reconnect existing sessions to load the new
 hidden-column layout), `retention:<n>[s|m|h|d]` (persist a
 new retention window and apply it to the live engine; enforcement happens at
 the next flush/optimize boundary), and `message_index:<none|trigram>`

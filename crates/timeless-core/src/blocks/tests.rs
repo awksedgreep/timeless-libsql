@@ -3190,3 +3190,43 @@ fn a_flush_larger_than_one_block_stays_readable() {
     engine.optimize().unwrap();
     assert_eq!(engine.count(&full_range_query()).unwrap(), total as u64);
 }
+
+/// Blocks flushed by the reindexing engine after a reindex carry postings for
+/// the new keys, so the next process (which loads the new list) still finds
+/// them; the live engine used to keep flushing under the list it was built
+/// with (#215).
+#[test]
+fn blocks_flushed_after_reindex_use_the_new_keys() {
+    let store = Arc::new(MemBlockStore::new());
+    let live =
+        BlockEngine::new(Box::new(SharedStore(store.clone())), config(&["service"])).unwrap();
+    live.push(entry(10, 3, "before", &[("host", "web-1")]))
+        .unwrap();
+    live.flush().unwrap();
+    let keys = vec!["service".to_string(), "host".to_string()];
+    live.reindex(&keys).unwrap();
+    assert_eq!(*live.index_keys(), keys);
+    live.push(entry(20, 3, "after", &[("host", "web-1")]))
+        .unwrap();
+    live.flush().unwrap();
+    let q = LogQuery {
+        metadata_eq: vec![("host".into(), "web-1".into())],
+        ..full_range_query()
+    };
+    assert_eq!(live.query(&q).unwrap().len(), 2);
+    drop(live);
+
+    let next =
+        BlockEngine::new(Box::new(SharedStore(store)), config(&["service", "host"])).unwrap();
+    assert_eq!(next.query(&q).unwrap().len(), 2, "both blocks carry host:");
+}
+
+/// A reindex rolled back with the host transaction puts the live list back.
+#[test]
+fn a_rolled_back_reindex_restores_the_live_keys() {
+    let engine = BlockEngine::new(Box::new(MemBlockStore::new()), config(&["service"])).unwrap();
+    engine.txn_begin();
+    engine.reindex(&["host".to_string()]).unwrap();
+    engine.txn_rollback();
+    assert_eq!(*engine.index_keys(), vec!["service".to_string()]);
+}

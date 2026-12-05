@@ -65,6 +65,11 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   every query overlapping it and every optimize then failed. Flush now
   splits such a run into blocks of at most that size, and the encoders
   refuse a larger block (#214).
+- `reindex:` on a logs table rewrote existing postings and saved the new
+  `index_keys`, but the live engine kept flushing under the old list, so
+  blocks written afterwards lacked postings for the new keys and the next
+  connection pruned them from queries. The engine now switches to the new
+  list at once (and back again if the reindex is rolled back) (#215).
 
 ## [0.11.4] — 2026-12-05
 

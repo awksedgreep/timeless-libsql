@@ -14,7 +14,7 @@ use std::cmp::Ordering as CmpOrdering;
 use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 use super::codec::{
@@ -621,6 +621,10 @@ struct TxnFrame {
     /// rolled-back prune does not leave the floor ahead of the data the
     /// rollback brought back.
     retention_floor_before: Option<i64>,
+    /// Index keys before the first reindex in this frame: the rewritten
+    /// postings and `_meta` roll back with the host, and so must the live
+    /// list (#215).
+    index_keys_before: Option<Arc<Vec<String>>>,
 }
 
 #[derive(Default)]
@@ -660,6 +664,11 @@ pub struct BlockEngine {
     /// optimize() and prune() plan from this; the QUERY path asks the
     /// store instead (posting lists live store-side).
     index: Mutex<Vec<IndexEntry>>,
+    /// The live index-key allowlist: `config.index_keys` at construction,
+    /// replaced by reindex. Flush terms and query planning read it, so a
+    /// reindex takes effect for every session of this engine at once
+    /// instead of leaving blocks flushed under the old list (#215).
+    index_keys: Mutex<Arc<Vec<String>>>,
     /// True between txn_begin and txn_commit/txn_rollback; an atomic so
     /// the no-transaction fast path costs one load (see TxnJournal).
     txn_active: AtomicBool,
@@ -723,12 +732,14 @@ impl BlockEngine {
             .collect();
 
         let auto_optimize_seed = config.auto_optimize_interval_flushes;
+        let index_keys = Arc::new(config.index_keys.clone());
         Ok(BlockEngine {
             store,
             config,
             transition: RwLock::new(()),
             buffer: Mutex::new(Vec::new()),
             index: Mutex::new(index),
+            index_keys: Mutex::new(index_keys),
             txn_active: AtomicBool::new(false),
             txn: Mutex::new(TxnJournal::default()),
             retention_native: AtomicI64::new(0),
@@ -764,6 +775,15 @@ impl BlockEngine {
 
     fn transition_read(&self) -> RwLockReadGuard<'_, ()> {
         self.transition.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn index_keys_lock(&self) -> std::sync::MutexGuard<'_, Arc<Vec<String>>> {
+        self.index_keys.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The live index-key allowlist.
+    pub fn index_keys(&self) -> Arc<Vec<String>> {
+        Arc::clone(&self.index_keys_lock())
     }
 
     fn transition_write(&self) -> RwLockWriteGuard<'_, ()> {
@@ -945,6 +965,7 @@ impl BlockEngine {
         frame.removed.clear();
         frame.retention_before = None;
         frame.retention_floor_before = None;
+        frame.index_keys_before = None;
         frame
     }
 
@@ -954,6 +975,9 @@ impl BlockEngine {
         }
         if let Some(floor) = frame.retention_floor_before.take() {
             self.retention_floor.store(floor, Ordering::Relaxed);
+        }
+        if let Some(keys) = frame.index_keys_before.take() {
+            *self.index_keys_lock() = keys;
         }
         let TxnFrame {
             buffer_mark,
@@ -993,6 +1017,9 @@ impl BlockEngine {
         }
         if parent.retention_floor_before.is_none() {
             parent.retention_floor_before = child.retention_floor_before.take();
+        }
+        if parent.index_keys_before.is_none() {
+            parent.index_keys_before = child.index_keys_before.take();
         }
     }
 
@@ -1317,7 +1344,7 @@ impl BlockEngine {
     /// index_keys allowlist. Deduplicated + sorted (a block-level index
     /// only cares that the term occurs at all).
     fn extract_terms(&self, entries: &[LogEntry]) -> Vec<String> {
-        self.extract_terms_with(entries, &self.config.index_keys)
+        self.extract_terms_with(entries, &self.index_keys())
     }
 
     /// As extract_terms, against an explicit allowlist. reindex() passes the
@@ -1398,6 +1425,9 @@ impl BlockEngine {
     ///
     /// Returns the number of blocks rewritten.
     pub fn reindex(&self, index_keys: &[String]) -> Result<usize, String> {
+        // Exclusive: no flush may write blocks under the old list while
+        // existing ones are rewritten under the new one.
+        let _transition = self.transition_write();
         let blocks = self.store.scan()?;
         let mut rewritten = 0usize;
 
@@ -1412,6 +1442,11 @@ impl BlockEngine {
 
         self.store
             .save_meta("index_keys", index_keys.join(",").as_bytes())?;
+        let mut journal = self.txn_guard();
+        let before = std::mem::replace(&mut *self.index_keys_lock(), Arc::new(index_keys.to_vec()));
+        if let Some(journal) = journal.as_deref_mut() {
+            journal.index_keys_before.get_or_insert(before);
+        }
 
         Ok(rewritten)
     }
@@ -1436,8 +1471,7 @@ impl BlockEngine {
     }
 
     /// Persist the `message_index` choice for future connects (live
-    /// connections keep the setting they loaded — same contract as
-    /// reindex()).
+    /// connections keep the setting they loaded).
     pub fn save_message_index_meta(&self, value: &str) -> Result<(), String> {
         self.store.save_meta("message_index", value.as_bytes())
     }
@@ -3165,8 +3199,9 @@ impl BlockEngine {
             }
             terms.push(format!("level:{}", level_name(lvl)));
         }
+        let index_keys = self.index_keys();
         for (k, v) in &q.metadata_eq {
-            if self.config.index_keys.iter().any(|ik| ik == k) {
+            if index_keys.iter().any(|ik| ik == k) {
                 terms.push(format!("{k}:{v}"));
             }
             // Non-indexed keys contribute no term — they are exact-
@@ -3289,10 +3324,11 @@ impl BlockEngine {
         if step <= 0 {
             return Err(format!("step must be positive, got {step}"));
         }
-        if group_by != "level" && !self.config.index_keys.iter().any(|k| k == group_by) {
+        let index_keys = self.index_keys();
+        if group_by != "level" && !index_keys.iter().any(|k| k == group_by) {
             return Err(format!(
                 "unknown group_by {group_by:?}; expected 'level' or a declared index key ({})",
-                self.config.index_keys.join(", ")
+                index_keys.join(", ")
             ));
         }
         let (start, stop) = (filter.ts_min, filter.ts_max);
