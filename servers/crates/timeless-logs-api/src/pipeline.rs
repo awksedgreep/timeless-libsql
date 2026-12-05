@@ -11745,7 +11745,7 @@ fn prefix_matches(value: &str, prefix: &str, phrase: bool) -> bool {
             .any(|word| word.starts_with(prefix));
     }
     let require_start_boundary = prefix.chars().next().is_some_and(word_character);
-    value.match_indices(prefix).any(|(start, _)| {
+    overlapping_match_starts(value, prefix).any(|start| {
         !require_start_boundary
             || start == 0
             || value[..start]
@@ -11770,13 +11770,30 @@ fn sequence_matches(value: &str, phrases: &[String]) -> bool {
     true
 }
 
+/// Every byte offset where `needle` occurs, overlapping ones included: a hit
+/// that fails a word-boundary check must not hide one starting inside it, as
+/// `match_indices` did (`"ab-ab"` in `"xab-ab-ab"`), where VictoriaLogs
+/// resumes one character later (#236).
+fn overlapping_match_starts<'a>(
+    value: &'a str,
+    needle: &'a str,
+) -> impl Iterator<Item = usize> + 'a {
+    let mut from = 0usize;
+    std::iter::from_fn(move || {
+        let start = from + value.get(from..)?.find(needle)?;
+        from = start + value[start..].chars().next().map_or(1, char::len_utf8);
+        Some(start)
+    })
+}
+
 fn phrase_match_end(value: &str, phrase: &str) -> Option<usize> {
     if phrase.is_empty() {
         return None;
     }
     let require_start_boundary = phrase.chars().next().is_some_and(word_character);
     let require_end_boundary = phrase.chars().next_back().is_some_and(word_character);
-    value.match_indices(phrase).find_map(|(start, matched)| {
+    overlapping_match_starts(value, phrase).find_map(|start| {
+        let matched = phrase;
         let start_ok = !require_start_boundary
             || start == 0
             || value[..start]
@@ -17383,5 +17400,19 @@ mod tests {
         ] {
             assert_eq!(run_pipe_over_rows(query, 200, budget), Ok(200), "{query}");
         }
+    }
+
+    /// A boundary-failing hit does not hide an overlapping one (#236).
+    #[test]
+    fn phrase_and_prefix_matching_try_overlapping_hits() {
+        assert!(phrase_matches("xab-ab-ab", "ab-ab"));
+        assert!(sequence_matches(
+            "xab-ab-ab end",
+            &["ab-ab".into(), "end".into()]
+        ));
+        assert!(prefix_matches("xab-ab-abc", "ab-ab", true));
+        assert!(!phrase_matches("xab-abx", "ab-ab"));
+        assert!(phrase_matches("ééé é", "é"));
+        assert!(!phrase_matches("", "a"));
     }
 }

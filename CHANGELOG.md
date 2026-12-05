@@ -26,6 +26,10 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
 - Any LogsQL word starting with `range` (`ranges`, `host:rangeland`) was
   rejected as a malformed numeric range; only `range(` and `range[` open
   one now (#241).
+- LogsQL phrase, `seq`, `contains_*` and phrase-prefix filters skipped a
+  match overlapping an earlier hit that failed the word-boundary check, so
+  `"ab-ab"` did not match `xab-ab-ab`. Every overlapping hit is tried, as in
+  VictoriaLogs (#236).
 
 ## [0.11.6] — 2026-12-05
 
