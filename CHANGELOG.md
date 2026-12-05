@@ -71,6 +71,11 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   persisted chunk". A multi-row INSERT inside a savepoint, or nested
   savepoints rolled back to the outer one, was enough (#158). Tables already
   affected need their orphaned chunks removed.
+- Metrics retention measured its cutoff from the newest stored timestamp with
+  no bound, so one sample in the wrong unit (milliseconds in a seconds
+  table) deleted every series and every windowed rollup at the next flush.
+  The high water is now held to one day past the wall clock; such a sample
+  outlives retention instead, and `prune-after` remains its repair (#159).
 
 ## [0.11.0] — 2026-12-04
 

@@ -6464,6 +6464,9 @@ impl Engine {
     /// is released (delete_before takes it again); must never run under
     /// an engine lock. Manual `prune:<ts>` is unaffected.
     pub fn apply_retention(&self) -> EngineResult<usize> {
+        /// How far past the wall clock a stored timestamp may move the
+        /// retention high water.
+        const RETENTION_FUTURE_SLACK_SECS: i64 = 86_400;
         let retention = self.retention_native.load(Ordering::Relaxed);
         let tiers: Vec<RollupTier> = self
             .rollup_tiers()
@@ -6493,6 +6496,20 @@ impl Engine {
         let Some(high_water) = self.raw_high_water() else {
             return Ok(0); // empty table
         };
+        // Retention is measured from the newest stored timestamp, but never
+        // from further ahead than a day past the wall clock: one sample in
+        // the wrong unit (milliseconds in this seconds table) would put the
+        // high water decades ahead and every cutoff past all real data.
+        // Such a sample then outlives retention, as before; `prune-after`
+        // is its repair.
+        let high_water = high_water.min(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(i64::MAX, |now| {
+                    i64::try_from(now.as_secs()).unwrap_or(i64::MAX)
+                })
+                .saturating_add(RETENTION_FUTURE_SLACK_SECS),
+        );
         if floor != i64::MIN && high_water < floor.saturating_add(slice) {
             return Ok(0); // hasn't advanced meaningfully since last time
         }

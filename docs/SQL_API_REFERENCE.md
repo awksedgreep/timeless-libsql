@@ -205,6 +205,9 @@ projection follows SQLite's NaN behavior.
 Creation arguments:
 
 - `retention=<n>[s|m|h|d]`: raw data-time window; a bare integer is seconds.
+  The window is measured back from the newest stored timestamp, but never
+  from more than a day past the wall clock, so a stray far-future sample
+  cannot push every cutoff past the real data.
 - `flush_interval=off|<n>[s|m|h]`: whether the table maintains itself, and
   how often. Points are stored when their transaction commits whatever this
   says (see [Transactions, durability, and

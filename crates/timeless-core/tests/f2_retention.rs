@@ -377,3 +377,35 @@ fn a_rolled_back_write_does_not_move_the_cutoff() {
     drop(engine);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// One sample in the wrong unit (milliseconds in this seconds table) lands
+/// decades ahead. Retention measured from it put every cutoff past all real
+/// data and deleted the table (#159); the high water is held to a day past
+/// the wall clock, so the stray sample only outlives retention.
+#[test]
+fn a_far_future_sample_does_not_make_retention_delete_real_data() {
+    let dir = temp_dir("future");
+    let labels: HashMap<String, String> = HashMap::new();
+    let engine = Engine::in_memory(dir, 100_000, 0, 3, 64 << 20, false).unwrap();
+    engine.set_retention(Some(30 * 86_400));
+    let real = engine.resolve_cached("cpu", &labels).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    for minute in 0..100 {
+        engine.write_point(real, now - 3_600 + minute * 30, minute as f64);
+    }
+    engine.flush_all().unwrap();
+    let stray = engine.resolve_cached("mem", &labels).unwrap();
+    engine.write_point(stray, now * 1_000, 1.0);
+    engine.flush_all().unwrap();
+    engine.apply_retention().unwrap();
+
+    assert_eq!(count_points(&engine, real), 100, "recent real data is kept");
+    assert_eq!(
+        count_points(&engine, stray),
+        1,
+        "the stray sample is not retention's to remove"
+    );
+}
