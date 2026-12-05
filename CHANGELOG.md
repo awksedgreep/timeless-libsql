@@ -41,6 +41,10 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
 - A sample at a timestamp so near `i64::MIN` that its rollup bucket cannot
   be represented made every rollup call fail, so no series in the table was
   rolled up. Such a sample now stays raw and the rest roll up (#179).
+- An embedded host that buffered more than 2^20 points for one series wrote
+  them as one chunk, which no read could decode ("chunk claims ... points"),
+  and compaction failed on it too. A flush now splits such a partition into
+  chunks the read path accepts (#180).
 
 ## [0.11.2] — 2026-12-05
 

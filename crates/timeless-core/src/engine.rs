@@ -2809,8 +2809,7 @@ impl Engine {
             if let Some((timestamps, values)) =
                 self.drain_partition_if(&key, |buf| buf.timestamps.len() >= self.min_flush_size)
             {
-                let cp = self.compress_partition(&key, &timestamps, &values)?;
-                batch.push(cp);
+                batch.extend(self.compress_partition(&key, &timestamps, &values)?);
                 count += 1;
             } else {
                 self.clear_flush_queued(&key);
@@ -2829,9 +2828,10 @@ impl Engine {
         if let Some((timestamps, values)) =
             self.drain_partition_if(key, |buf| !buf.timestamps.is_empty())
         {
-            let cp = self.compress_partition(key, &timestamps, &values)?;
-            let meta = self.put_single_chunk(&cp)?;
-            self.index_insert_new(vec![(*key, meta)]);
+            for cp in self.compress_partition(key, &timestamps, &values)? {
+                let meta = self.put_single_chunk(&cp)?;
+                self.index_insert_new(vec![(*key, meta)]);
+            }
         }
         Ok(())
     }
@@ -2889,7 +2889,7 @@ impl Engine {
             if let Some((timestamps, values)) = self.drain_partition_if(key, |buf| {
                 self.idle_secs(buf, now) >= max_idle_secs && !buf.timestamps.is_empty()
             }) {
-                compressed.push(self.compress_partition(key, &timestamps, &values)?);
+                compressed.extend(self.compress_partition(key, &timestamps, &values)?);
                 evicted += 1;
             }
         }
@@ -3010,7 +3010,7 @@ impl Engine {
                 self.drain_partition_if(&key, |buf| !buf.timestamps.is_empty())
             {
                 freed += partition_vec_memory(&timestamps, &values);
-                compressed.push(self.compress_partition(&key, &timestamps, &values)?);
+                compressed.extend(self.compress_partition(&key, &timestamps, &values)?);
             }
         }
 
@@ -3061,14 +3061,15 @@ impl Engine {
             if let Some((timestamps, values)) =
                 self.drain_partition_if(&key, |buf| !buf.timestamps.is_empty())
             {
-                let cp = self.compress_partition(&key, &timestamps, &values)?;
-                // A store whose chunks are rows gains nothing from a call
-                // per partition, and pays a stats update and generation bump
-                // for each: batch them all.
-                if !rows && len >= self.min_flush_size {
-                    new_individual.push((key, self.put_single_chunk(&cp)?));
-                } else {
-                    small_compressed.push(cp);
+                for cp in self.compress_partition(&key, &timestamps, &values)? {
+                    // A store whose chunks are rows gains nothing from a
+                    // call per partition, and pays a stats update and
+                    // generation bump for each: batch them all.
+                    if !rows && len >= self.min_flush_size {
+                        new_individual.push((key, self.put_single_chunk(&cp)?));
+                    } else {
+                        small_compressed.push(cp);
+                    }
                 }
             }
         }
@@ -3099,12 +3100,38 @@ impl Engine {
         key: &PartitionKey,
         timestamps: &[i64],
         values: &[f64],
-    ) -> EngineResult<EncodedChunk> {
-        if self.defer_compression {
-            self.encode_partition(key, timestamps, values, ENC_RAW, self.compression_level)
+    ) -> EngineResult<Vec<EncodedChunk>> {
+        let encoding = if self.defer_compression {
+            ENC_RAW
         } else {
-            self.encode_partition(key, timestamps, values, ENC_PCO, self.compression_level)
+            ENC_PCO
+        };
+        if timestamps.len() <= timeless_codec::MAX_BLOCK_ENTRIES {
+            return Ok(vec![self.encode_partition(
+                key,
+                timestamps,
+                values,
+                encoding,
+                self.compression_level,
+            )?]);
         }
+        // A chunk the read path accepts holds at most MAX_BLOCK_ENTRIES
+        // points; one partition larger than that was written whole and
+        // could never be read back (#180). Sort and dedupe first, then
+        // split, so the pieces do not overlap.
+        let mut points: Vec<(i64, f64)> = timestamps
+            .iter()
+            .copied()
+            .zip(values.iter().copied())
+            .collect();
+        Self::sort_and_dedupe_last_write(&mut points);
+        points
+            .chunks(timeless_codec::MAX_BLOCK_ENTRIES)
+            .map(|slice| {
+                let (ts, vals): (Vec<i64>, Vec<f64>) = slice.iter().copied().unzip();
+                self.encode_partition(key, &ts, &vals, encoding, self.compression_level)
+            })
+            .collect()
     }
 
     /// Fold values into (min, max, sum) with explicit NaN semantics:

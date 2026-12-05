@@ -203,3 +203,31 @@ fn compaction_does_not_resurrect_an_overwritten_value() {
         e.shutdown().unwrap();
     }
 }
+
+/// A partition larger than one chunk may hold is split as it is flushed:
+/// it was written whole, and then no read could decode it (#180).
+#[test]
+fn an_oversized_partition_is_split_into_readable_chunks() {
+    let n = (1_i64 << 20) + 10;
+    for defer in [false, true] {
+        let dir = temp_dir(&format!("oversized_{defer}"));
+        let e = Engine::in_memory(&dir, usize::MAX, 1, 1, usize::MAX, defer).unwrap();
+        let sid = e.resolve_cached("big", &HashMap::new()).unwrap();
+        // Newest first, and one duplicate, so the split follows the sort.
+        for ts in (0..n).rev() {
+            e.write_point(sid, ts, ts as f64);
+        }
+        e.write_point(sid, 5, -5.0);
+        e.flush_all().unwrap();
+        let points = e.query_range_by_id(sid, i64::MIN, i64::MAX).unwrap();
+        assert_eq!(points.len() as i64, n, "defer {defer}");
+        assert_eq!(points[5], (5, -5.0));
+        assert_eq!(points.last(), Some(&(n - 1, (n - 1) as f64)));
+        e.compact_partitions(i64::MAX).unwrap();
+        assert_eq!(
+            e.query_range_by_id(sid, i64::MIN, i64::MAX).unwrap().len() as i64,
+            n
+        );
+        e.shutdown().unwrap();
+    }
+}
