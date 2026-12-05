@@ -3295,3 +3295,33 @@ fn bucket_counts_decode_optimized_rich_blocks() {
         vec![(0, "critical".to_string(), 1000)]
     );
 }
+
+/// A zero-padded number longer than 19 digits rides the template's numeric
+/// column, and a needle spelling it is found there (#232).
+#[test]
+fn message_search_finds_long_zero_padded_numbers_in_template_blocks() {
+    let engine = BlockEngine::new(Box::new(MemBlockStore::new()), config(&[])).unwrap();
+    for i in 0..512i64 {
+        engine
+            .push(LogEntry {
+                ts: 1_785_600_000_000_000 + i,
+                level: 1,
+                severity: Some("info".into()),
+                message: format!("txn x{i:022}y committed"),
+                metadata: vec![("host".into(), "a".into())],
+                metadata_json: Some("{\"host\":\"a\"}".into()),
+            })
+            .unwrap();
+    }
+    engine.flush().unwrap();
+    engine.optimize().unwrap();
+    for needle in ["x0000000000000000000042y", "0000000000000000000042y c"] {
+        let q = LogQuery {
+            message_contains: Some(needle.into()),
+            ..full_range_query()
+        };
+        let rows = engine.query_after_snapshot(&q, || {}).unwrap();
+        assert_eq!(rows.len(), 1, "{needle}");
+        assert_eq!(rows[0].message, "txn x0000000000000000000042y committed");
+    }
+}

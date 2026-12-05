@@ -835,7 +835,9 @@ pub fn column_may_contain(bytes: &[u8], needle: &str) -> Result<bool, String> {
                 continue;
             }
             let run = &needle[start..i];
-            let num_ok = run.len() <= 19
+            // Any run num_run_ok stored: up to 255 digits, zero padding
+            // included, not just the 19 an unpadded i64 has (#232).
+            let num_ok = run.len() <= 255
                 && run
                     .parse::<i64>()
                     .ok()
@@ -935,7 +937,7 @@ fn template_feasible(
         }
     }
     for run in &parts.inner_runs {
-        let num_ok = run.len() <= 19
+        let num_ok = run.len() <= 255
             && run.parse::<i64>().ok().is_some_and(|v| {
                 t_nums
                     .iter()

@@ -69,6 +69,9 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   as a trigram marker. `tg` and keys containing `:` are now refused by
   `CREATE VIRTUAL TABLE` and `reindex:`; an existing table keeps opening,
   and should `reindex:` away from such a key (#233).
+- `message_contains` missed a zero-padded number longer than 19 digits in an
+  optimized (template) block, because its pruning compared such digit runs
+  only against values of at most 19 digits (#232).
 
 ## [0.11.6] — 2026-12-05
 
