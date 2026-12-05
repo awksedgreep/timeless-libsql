@@ -519,6 +519,12 @@ explicitly. Missing, JSON null, empty string, string `"1"`, integer `1`, real
 `1.0`, and boolean `true` remain distinct. Stored arrays and objects never
 match this equality primitive.
 
+The table evaluates `attribute_filter` itself; SQLite cannot. AND it with the
+scan's other filters, or OR it only with constraints the table indexes
+(`start_ts`, `duration_ns`, `service`, `name`, `kind`, `status`, `trace_id`).
+A query that would make SQLite compare it, such as an OR with `name LIKE`, fails
+with an error instead of returning no rows for that branch.
+
 Every persisted block has one fixed 4,096-byte probabilistic negative filter
 per configured field. A negative result skips that block; every survivor is
 decoded and rechecked exactly, so collisions can cost work but cannot change

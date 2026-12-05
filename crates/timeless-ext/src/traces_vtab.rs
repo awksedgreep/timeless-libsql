@@ -1062,7 +1062,15 @@ unsafe impl<'vtab> VTab<'vtab> for TracesTab {
             claim(info, offset_c, 0);
         }
 
-        let projection = SpanColumnMask::from_col_used(info.col_used()).bits() as c_int;
+        // Rowids hash the projected columns (#274), which every scan of a
+        // statement shares. A query naming attribute_filter needs identity
+        // columns too: that predicate reads attributes, outside the hash.
+        let col_used = info.col_used();
+        let mut projection = SpanColumnMask::from_col_used(col_used);
+        if col_used & (1 << COL_ATTRIBUTE_FILTER) != 0 {
+            projection = projection.union(ROWID_IDENTITY);
+        }
+        let projection = projection.bits() as c_int;
         mask |= projection << PROJECTION_SHIFT;
         info.set_idx_num(mask);
         let bounded_plan = bounded_order.map(|order| match (order, offset_c.is_some()) {
@@ -1131,6 +1139,11 @@ unsafe impl<'vtab> VTab<'vtab> for TracesTab {
             10.0
         } else if mask & pruning_mask != 0 || attribute_c.is_some() {
             1e3
+        } else if mask & (BIT_DURATION_LO | BIT_DURATION_HI) != 0 {
+            // Decodes the duration column before the rest. Below a bare
+            // scan, so an OR with an attribute_filter branch can still be
+            // split into a MULTI-INDEX OR (#274).
+            1e5
         } else {
             1e6
         });
@@ -1151,6 +1164,7 @@ unsafe impl<'vtab> VTab<'vtab> for TracesTab {
             stream: None,
             current: None,
             attribute_filter: None,
+            projection: SpanColumnMask::ALL,
             phantom: PhantomData,
         })
     }
@@ -1558,6 +1572,8 @@ pub struct TracesCursor<'vtab> {
     pos: usize,
     /// Content rowids, stable across the scans of one statement (#261).
     rowids: crate::rowid::ContentRowids,
+    /// This scan's projection, which its rowids hash (#274).
+    projection: SpanColumnMask,
     /// Unbounded plans decode one block at a time. `current` is the sole row
     /// exposed to SQLite; stopping a SELECT early cannot leave a database-
     /// sized result vector behind the extension boundary.
@@ -1796,6 +1812,7 @@ unsafe impl VTabCursor for TracesCursor<'_> {
             None
         };
         let projection = SpanColumnMask::from_bits((idx_num >> PROJECTION_SHIFT) as u16);
+        self.projection = projection;
 
         let plan = plan_str.and_then(|plan| {
             plan.strip_suffix(PLAN_ATTRIBUTE_SUFFIX)
@@ -1955,7 +1972,19 @@ unsafe impl VTabCursor for TracesCursor<'_> {
             }
             COL_ATTRIBUTE_FILTER => match &self.attribute_filter {
                 Some(filter) => ctx.set_result(filter),
-                None => ctx.set_result(&Null),
+                // An UPDATE reads every column it leaves unchanged; the
+                // table rejects the UPDATE itself.
+                None if ctx.no_change() => Ok(()),
+                // Otherwise SQLite asks for the value only to compare it
+                // itself: the filter was not pushed to this scan (an OR
+                // branch it could not split, a non-equality, a join value),
+                // and a NULL would drop every row silently (#274).
+                None => Err(module_err(
+                    "attribute_filter must be an equality the traces table can evaluate: \
+                     AND it with the scan's other filters, or OR it only with indexable \
+                     constraints"
+                        .into(),
+                )),
             },
             // The hidden command column reads as NULL.
             _ => ctx.set_result(&Null),
@@ -1970,7 +1999,96 @@ unsafe impl VTabCursor for TracesCursor<'_> {
                 .get(self.pos)
                 .ok_or_else(|| module_err("traces cursor has no current row".into()))?,
         };
-        Ok(self.rowids.rowid(row))
+        Ok(self.rowids.rowid(ProjectedRow(row, self.projection)))
+    }
+}
+
+/// Identity columns a rowid also hashes when the query names
+/// attribute_filter, whose predicate the projection cannot see (#274).
+const ROWID_IDENTITY: SpanColumnMask = SpanColumnMask::TRACE_ID
+    .union(SpanColumnMask::SPAN_ID)
+    .union(SpanColumnMask::START_TS);
+
+/// Hash a span's projected columns for its rowid (#274).
+///
+/// A MULTI-INDEX OR runs one scan per branch and merges them by rowid, so a
+/// span must hash alike in each. A decoded row also carries the columns its
+/// own predicates read, which differ by branch: only the projection, taken
+/// from SQLite's colUsed and shared by every scan of the statement, is
+/// hashed. Each branch is a predicate over those columns, so spans equal on
+/// all of them match the same branches; occurrence order tells them apart.
+fn hash_projected(
+    row: &SpanEntry,
+    projection: SpanColumnMask,
+    hasher: &mut impl std::hash::Hasher,
+) {
+    use std::hash::Hash;
+    let has = |column: SpanColumnMask| projection.contains(column);
+    if has(SpanColumnMask::TRACE_ID) {
+        row.trace_id.hash(hasher);
+    }
+    if has(SpanColumnMask::SPAN_ID) {
+        row.span_id.hash(hasher);
+    }
+    if has(SpanColumnMask::PARENT_SPAN_ID) {
+        row.parent_span_id.hash(hasher);
+    }
+    if has(SpanColumnMask::NAME) {
+        row.name.hash(hasher);
+    }
+    if has(SpanColumnMask::SERVICE) {
+        row.service.hash(hasher);
+    }
+    if has(SpanColumnMask::KIND) {
+        row.kind.hash(hasher);
+    }
+    if has(SpanColumnMask::STATUS) {
+        row.status.hash(hasher);
+    }
+    if has(SpanColumnMask::START_TS) {
+        row.start_ts.hash(hasher);
+    }
+    if has(SpanColumnMask::DURATION_NS) {
+        row.duration_ns.hash(hasher);
+    }
+    if has(SpanColumnMask::ATTRIBUTES) {
+        row.attributes.hash(hasher);
+    }
+    if has(SpanColumnMask::STATUS_DESCRIPTION) {
+        row.status_description.hash(hasher);
+    }
+    if has(SpanColumnMask::EVENTS) {
+        row.events.hash(hasher);
+    }
+    if has(SpanColumnMask::RESOURCE) {
+        row.resource.hash(hasher);
+    }
+    if has(SpanColumnMask::INSTRUMENTATION_SCOPE) {
+        row.instrumentation_scope.hash(hasher);
+    }
+    if has(SpanColumnMask::FIDELITY_V2) {
+        (
+            &row.links,
+            &row.trace_state,
+            row.trace_flags,
+            row.dropped_attributes_count,
+            row.dropped_events_count,
+            row.dropped_links_count,
+            &row.resource_schema_url,
+            &row.scope_schema_url,
+            row.resource_dropped_attributes_count,
+            row.scope_dropped_attributes_count,
+        )
+            .hash(hasher);
+    }
+}
+
+/// A row's projected columns, hashable for [`crate::rowid::ContentRowids`].
+struct ProjectedRow<'a>(&'a SpanEntry, SpanColumnMask);
+
+impl std::hash::Hash for ProjectedRow<'_> {
+    fn hash<H: std::hash::Hasher>(&self, hasher: &mut H) {
+        hash_projected(self.0, self.1, hasher);
     }
 }
 
@@ -2949,6 +3067,53 @@ mod schema_spike_tests {
 #[cfg(all(test, feature = "embedded"))]
 mod or_plan_tests {
     use super::*;
+
+    /// OR branches that project different columns agree on rowids (#274).
+    #[test]
+    fn or_branches_with_different_projections_return_each_span_once() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::register_telemetry(&db).unwrap();
+        db.execute_batch(
+            r#"CREATE VIRTUAL TABLE traces USING timeless_traces(attribute_indexes='[{"scope":"span","path":"/http.method"}]');
+             INSERT INTO traces(trace_id, span_id, name, service, start_ts, duration_ns, attributes) VALUES
+               (printf('%032x', 1), printf('%016x', 1), 'a', 's', 100, 10, '{"http.method":"GET"}'),
+               (printf('%032x', 2), printf('%016x', 2), 'b', 's', 200, 20, '{"http.method":"POST"}'),
+               (printf('%032x', 3), printf('%016x', 3), 'c', 's', 300, 30, '{"http.method":"GET"}');"#,
+        )
+        .unwrap();
+        let starts = |sql: &str| -> String {
+            db.query_row(
+                &format!(
+                    "SELECT coalesce(group_concat(start_ts), '') FROM \
+                     (SELECT start_ts FROM traces WHERE {sql} ORDER BY start_ts)"
+                ),
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        let get = r#"attribute_filter = '{"scope":"span","path":"/http.method","value":"GET"}'"#;
+        for _ in 0..2 {
+            assert_eq!(starts(&format!("{get} OR start_ts < 250")), "100,200,300");
+            assert_eq!(
+                starts(&format!("{get} OR duration_ns >= 20")),
+                "100,200,300"
+            );
+            assert_eq!(starts("name = 'a' OR duration_ns < 25"), "100,200");
+            db.execute("INSERT INTO traces(traces) VALUES ('flush')", [])
+                .unwrap();
+        }
+        // An OR SQLite cannot split would compare the hidden input itself.
+        let unsplit = db.query_row(
+            &format!("SELECT count(*) FROM traces WHERE {get} OR name LIKE 'b%'"),
+            [],
+            |row| row.get::<_, i64>(0),
+        );
+        assert!(unsplit
+            .unwrap_err()
+            .to_string()
+            .contains("attribute_filter must be"));
+    }
 
     /// Filters and inserts take SQL affinities, REAL bounds prune like
     /// INTEGER ones, and `start_ts =` prunes blocks (#273).

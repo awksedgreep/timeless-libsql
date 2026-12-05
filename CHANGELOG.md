@@ -32,6 +32,13 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   `'1000'` and `1000.0` insert as integers, and a value SQLite must recheck no
   longer lets a pushed LIMIT stop early. `start_ts = v` now prunes blocks like
   a range (#273).
+- Traces table: an OR between `attribute_filter` (or `duration_ns`) and
+  another column returned a span twice once flushed, because the branches
+  decoded different columns and hashed them into different rowids. Rowids now
+  hash only the columns the query uses, which every branch shares. An OR with a `duration_ns`
+  branch is split instead of scanned, and a query that would leave SQLite to
+  compare `attribute_filter` itself fails instead of dropping that branch's
+  rows (#274).
 
 ## [0.11.9] — 2026-12-05
 
