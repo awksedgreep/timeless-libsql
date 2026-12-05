@@ -553,7 +553,11 @@ async fn ingest_otlp(
         body.to_vec()
     };
     let wire_decode = wire_started.elapsed();
+    let decompressed_len = decoded.len();
 
+    // Held until the request is admitted: bounds how many parsed requests
+    // wait for the writer at once (#267).
+    let _parse_permit = storage.parse_permit(decompressed_len).await;
     let parse_started = Instant::now();
     let parsed = if protobuf {
         otlp::parse_protobuf(&decoded)
@@ -578,39 +582,91 @@ async fn ingest_otlp(
         storage.record_ingest_rejection(span_count, body_bytes);
         return encoding.error(StatusCode::BAD_REQUEST, error);
     }
-    let encode_started = Instant::now();
-    let batch = match otlp::encode_rich_batch(&spans) {
-        Ok(batch) => batch,
-        Err(error) => {
-            storage.record_ingest_rejection(span_count, body_bytes);
-            eprintln!("timeless-traces-api: OTLP batch encoding failed: {error}");
+    // Every stored span carries its resource and scope, so a small request
+    // can expand to far more bytes than it was sent as. Refuse one that
+    // expands past the cap before anything is admitted (#267).
+    let sizes: Vec<usize> = spans.iter().map(otlp::encoded_span_bytes).collect();
+    let expanded: usize = sizes.iter().sum();
+    if expanded > MAX_EXPANDED_REQUEST_BYTES {
+        storage.record_ingest_rejection(span_count, body_bytes);
+        return encoding.error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!(
+                "OTLP request expands to {expanded} bytes of spans; the limit is \
+                 {MAX_EXPANDED_REQUEST_BYTES}"
+            ),
+        );
+    }
+    drop(decoded);
+    // Encode and admit in bounded chunks, each charged to the queue gate at
+    // its encoded size, so the request never holds more than one chunk
+    // beyond its parsed spans (#267).
+    let decompressed_body_bytes = decompressed_len;
+    let mut start = 0;
+    let mut first = true;
+    // An empty export is still one (empty) admission, counted as a request.
+    while first || start < spans.len() {
+        let mut end = start;
+        let mut chunk_bytes = 0usize;
+        while end < spans.len()
+            && end - start < INGEST_CHUNK_SPANS
+            && (end == start || chunk_bytes + sizes[end] <= INGEST_CHUNK_BYTES)
+        {
+            chunk_bytes += sizes[end];
+            end += 1;
+        }
+        let chunk = &spans[start..end];
+        let encode_started = Instant::now();
+        let batch = match otlp::encode_rich_batch(chunk) {
+            Ok(batch) => batch,
+            Err(error) => {
+                storage.record_ingest_rejection(
+                    span_count - start,
+                    if first { body_bytes } else { 0 },
+                );
+                eprintln!("timeless-traces-api: OTLP batch encoding failed: {error}");
+                return encoding.error(StatusCode::INTERNAL_SERVER_ERROR, "internal ingest error");
+            }
+        };
+        let timings = if first {
+            IngestTimings {
+                parse,
+                wire_decode,
+                batch_encode: encode_started.elapsed(),
+                decompressed_body_bytes,
+            }
+        } else {
+            IngestTimings {
+                batch_encode: encode_started.elapsed(),
+                ..IngestTimings::default()
+            }
+        };
+        let chunk_body_bytes = if first { body_bytes } else { 0 };
+        let submitted = storage
+            .submit_otlp_chunk(batch, chunk.len(), chunk_body_bytes, timings, first)
+            .await;
+        if let Err(error) = submitted {
+            eprintln!("timeless-traces-api: OTLP storage failed: {error}");
             return encoding.error(StatusCode::INTERNAL_SERVER_ERROR, "internal ingest error");
         }
-    };
-    let batch_encode = encode_started.elapsed();
-    let timings = IngestTimings {
-        parse,
-        wire_decode,
-        batch_encode,
-        decompressed_body_bytes: decoded.len(),
-    };
-    match storage
-        .submit_otlp_batch(batch, span_count, body_bytes, timings)
-        .await
-    {
-        Ok(()) => {
-            // Published only once the batch is durably accepted, so a live
-            // subscriber never sees a span a search would not return. An idle
-            // hub costs one atomic load.
-            storage.tail_hub().publish(&spans);
-            encoding.success()
-        }
-        Err(error) => {
-            eprintln!("timeless-traces-api: OTLP storage failed: {error}");
-            encoding.error(StatusCode::INTERNAL_SERVER_ERROR, "internal ingest error")
-        }
+        // Published only once the chunk is durably accepted, so a live
+        // subscriber never sees a span a search would not return. An idle
+        // hub costs one atomic load.
+        storage.tail_hub().publish(chunk);
+        first = false;
+        start = end;
     }
+    encoding.success()
 }
+
+/// The most bytes one OTLP request may expand to once every span carries
+/// its resource and scope (#267).
+const MAX_EXPANDED_REQUEST_BYTES: usize = 256 * 1024 * 1024;
+/// A request is encoded and admitted in chunks of at most this many spans
+/// (the extension's authoritative buffer size) ...
+const INGEST_CHUNK_SPANS: usize = 8_192;
+/// ... and this many encoded bytes, unless one span alone is larger.
+const INGEST_CHUNK_BYTES: usize = 16 * 1024 * 1024;
 
 // -- Live tail (/select/timeless/api/spans/tail) -----------------------------
 //

@@ -88,6 +88,10 @@ pub(crate) fn register(db: &Connection) -> Result<()> {
 
 /// Engine parameters (see SpanEngineConfig for what each knob means).
 const FLUSH_THRESHOLD: usize = 8192; // buffered spans before auto-flush
+/// Buffered span bytes that also trigger a flush: large spans (a big
+/// resource on every span) would otherwise hold gigabytes until 8,192 had
+/// arrived (#267).
+const FLUSH_THRESHOLD_BYTES: u64 = 32 * 1024 * 1024;
 const ZSTD_LEVEL: i32 = 7;
 pub(crate) const MERGE_TARGET_ENTRIES: usize = 8192;
 /// Auto-optimize riding the flush path — same rationale and cadence as
@@ -291,6 +295,7 @@ impl TracesTab {
                 Box::new(store),
                 SpanEngineConfig {
                     flush_threshold: FLUSH_THRESHOLD,
+                    flush_threshold_bytes: FLUSH_THRESHOLD_BYTES,
                     zstd_level: ZSTD_LEVEL,
                     merge_target_entries: MERGE_TARGET_ENTRIES,
                     merge_max_ts_span: MERGE_MAX_TS_SPAN,
@@ -447,6 +452,7 @@ impl TracesTab {
                 Box::new(store),
                 SpanEngineConfig {
                     flush_threshold: FLUSH_THRESHOLD,
+                    flush_threshold_bytes: FLUSH_THRESHOLD_BYTES,
                     zstd_level: ZSTD_LEVEL,
                     merge_target_entries: MERGE_TARGET_ENTRIES,
                     merge_max_ts_span: MERGE_MAX_TS_SPAN,

@@ -40,6 +40,20 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   stored and were lost at close. The table now refuses such a span at
   INSERT, and the traces server answers the OTLP request with 400, which
   exporters do not retry, instead of 500 (#266).
+- Traces server: a 44 KB gzip request could take the server to 3.3 GB.
+  Every span held its own copy of its resource and scope attributes, and the
+  queue gate charged only the compressed wire size. Now:
+  - spans share their group's resource and scope in memory;
+  - a request that expands past 256 MiB of stored span data fails with 413
+    before anything is stored;
+  - a larger request is admitted in batches of at most 8,192 spans or 16 MiB,
+    each charged to the gate at its encoded size;
+  - at most 20 MiB of decompressed requests are parsed at once;
+  - the extension's span buffer also flushes at 32 MiB, not only at 8,192
+    spans.
+
+  Six concurrent 10 MiB requests now peak at 1.1 GB instead of 3.25 GB
+  (#267).
 
 ## [0.11.8] — 2026-12-05
 

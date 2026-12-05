@@ -373,6 +373,75 @@ async fn dashboard_search_and_trace_return_complete_native_rich_spans() {
     storage.shutdown().await.unwrap();
 }
 
+/// Every stored span carries its resource, so a small request can expand
+/// far past its wire size. One that expands past the cap is refused before
+/// anything is stored; a large one under it is admitted in chunks and every
+/// span is stored (#267).
+#[tokio::test]
+async fn resource_expansion_is_capped_and_large_requests_are_chunked() {
+    let extension = required_extension();
+    let directory = TempDir::new().unwrap();
+    let database = directory.path().join("expansion.db");
+    let storage = Storage::start(database.clone(), extension.clone(), 1, 4, None).unwrap();
+    let app = router(storage.clone());
+    let request = |big: usize, count: usize| {
+        let mut body = minimal_json_request(1, count);
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        let mut value = value;
+        value["resourceSpans"][0]["resource"] = serde_json::json!({
+            "attributes": [
+                {"key": "service.name", "value": {"stringValue": "svc"}},
+                {"key": "big", "value": {"stringValue": "x".repeat(big)}}
+            ]
+        });
+        body = serde_json::to_vec(&value).unwrap();
+        gzip(&body)
+    };
+
+    // 4,100 spans x 64 KiB of resource: about 269 MB once expanded.
+    let (status, _) = post(
+        &app,
+        &request(65_536, 4_100),
+        "application/json",
+        Some("gzip"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(storage.stats().await.unwrap().admitted_spans, 0);
+
+    // 60 spans x 1 MiB: about 63 MB, several 16 MiB chunks.
+    let (status, _) = post(
+        &app,
+        &request(1 << 20, 60),
+        "application/json",
+        Some("gzip"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let stats = storage.stats().await.unwrap();
+    assert_eq!(stats.admitted_spans, 60);
+    // One rejected and one accepted request, however many chunks.
+    assert_eq!(stats.api_ingest_requests, 2);
+    assert_eq!(stats.api_rejected_requests, 1);
+    assert!(stats.admitted_requests > 1, "{}", stats.admitted_requests);
+    storage.shutdown().await.unwrap();
+    drop(storage);
+    let conn = Connection::open(&database).unwrap();
+    unsafe {
+        conn.load_extension_enable().unwrap();
+        conn.load_extension(&extension, None::<&str>).unwrap();
+    }
+    let (count, distinct): (i64, i64) = conn
+        .query_row(
+            "SELECT count(*), count(DISTINCT span_id) FROM traces \
+             WHERE json_extract(resource, '$.big') = ?1",
+            ["x".repeat(1 << 20)],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((count, distinct), (60, 60));
+}
+
 async fn post(
     app: &axum::Router,
     body: &[u8],

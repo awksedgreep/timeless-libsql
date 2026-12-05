@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::io::Read;
+use std::sync::Arc;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -20,29 +21,33 @@ pub(crate) struct Span {
     duration_ns: i64,
     attributes: String,
     events: String,
-    resource: String,
-    scope: String,
+    /// Shared by every span of one resource (scope) group: stored once per
+    /// span, but not copied per span in memory (#267).
+    resource: Arc<str>,
+    scope: Arc<str>,
     links: String,
     trace_state: String,
     trace_flags: u32,
     dropped_attributes_count: u32,
     dropped_events_count: u32,
     dropped_links_count: u32,
-    resource_schema_url: String,
-    scope_schema_url: String,
+    resource_schema_url: Arc<str>,
+    scope_schema_url: Arc<str>,
     resource_dropped_attributes_count: u32,
     scope_dropped_attributes_count: u32,
 }
 
+/// One resource group's canonical attributes JSON and schema URL, built
+/// once and shared by its spans.
 struct ResourceContext {
-    attributes: Map<String, Value>,
-    schema_url: String,
+    json: Arc<str>,
+    schema_url: Arc<str>,
     dropped_attributes_count: u32,
 }
 
 struct ScopeContext {
-    value: Map<String, Value>,
-    schema_url: String,
+    json: Arc<str>,
+    schema_url: Arc<str>,
     dropped_attributes_count: u32,
 }
 
@@ -70,12 +75,13 @@ pub(crate) fn parse_json(body: &[u8]) -> Result<Vec<Span>, String> {
             }
         };
         let resource = ResourceContext {
-            attributes: resource_value.0,
+            json: canonical_object(resource_value.0)?.into(),
             schema_url: optional_string(
                 resource_spans.get("schemaUrl"),
                 "resourceSpans.schemaUrl",
             )?
-            .unwrap_or_default(),
+            .unwrap_or_default()
+            .into(),
             dropped_attributes_count: resource_value.1,
         };
         let scope_spans = match resource_spans.get("scopeSpans") {
@@ -87,9 +93,10 @@ pub(crate) fn parse_json(body: &[u8]) -> Result<Vec<Span>, String> {
             let (scope_value, scope_dropped_attributes_count) =
                 json_scope(scope_spans.get("scope"))?;
             let scope = ScopeContext {
-                value: scope_value,
+                json: canonical_object(scope_value)?.into(),
                 schema_url: optional_string(scope_spans.get("schemaUrl"), "scopeSpans.schemaUrl")?
-                    .unwrap_or_default(),
+                    .unwrap_or_default()
+                    .into(),
                 dropped_attributes_count: scope_dropped_attributes_count,
             };
             let spans = match scope_spans.get("spans") {
@@ -116,18 +123,19 @@ pub(crate) fn parse_protobuf(body: &[u8]) -> Result<Vec<Span>, String> {
     for (resource_index, resource_spans) in request.resource_spans.into_iter().enumerate() {
         let resource_value = resource_spans.resource.unwrap_or_default();
         let resource = ResourceContext {
-            attributes: protobuf_attributes(
+            json: canonical_object(protobuf_attributes(
                 resource_value.attributes,
                 &format!("resourceSpans[{resource_index}].resource.attributes"),
-            )?,
-            schema_url: resource_spans.schema_url,
+            )?)?
+            .into(),
+            schema_url: resource_spans.schema_url.into(),
             dropped_attributes_count: resource_value.dropped_attributes_count,
         };
         for (scope_index, scope_spans) in resource_spans.scope_spans.into_iter().enumerate() {
             let (scope_value, scope_dropped_attributes_count) = protobuf_scope(scope_spans.scope)?;
             let scope = ScopeContext {
-                value: scope_value,
-                schema_url: scope_spans.schema_url,
+                json: canonical_object(scope_value)?.into(),
+                schema_url: scope_spans.schema_url.into(),
                 dropped_attributes_count: scope_dropped_attributes_count,
             };
             for (span_index, span) in scope_spans.spans.into_iter().enumerate() {
@@ -227,6 +235,33 @@ pub(crate) fn validate_storage_limits(spans: &[Span]) -> Result<(), String> {
     Ok(())
 }
 
+/// The bytes one span adds to an [`encode_rich_batch`] blob: the size the
+/// request really costs once every span carries its resource and scope
+/// (#267).
+pub(crate) fn encoded_span_bytes(span: &Span) -> usize {
+    // trace/span/parent ids, kind, status, start, duration, six u32 columns
+    const FIXED: usize = 16 + 8 + 8 + 1 + 1 + 8 + 8 + 6 * 4;
+    // eleven text columns, each with a u32 length; the service column
+    // carries the 7-byte "unknown" fallback
+    const TEXT_LENGTHS: usize = 11 * 4 + "unknown".len();
+    FIXED
+        + TEXT_LENGTHS
+        + [
+            span.name.len(),
+            span.attributes.len(),
+            span.status_description.len(),
+            span.events.len(),
+            span.resource.len(),
+            span.scope.len(),
+            span.links.len(),
+            span.trace_state.len(),
+            span.resource_schema_url.len(),
+            span.scope_schema_url.len(),
+        ]
+        .iter()
+        .sum::<usize>()
+}
+
 pub(crate) fn encode_rich_batch(spans: &[Span]) -> Result<Vec<u8>, String> {
     let count = u32::try_from(spans.len())
         .map_err(|_| "OTLP request contains more than u32::MAX spans".to_owned())?;
@@ -260,8 +295,8 @@ pub(crate) fn encode_rich_batch(spans: &[Span]) -> Result<Vec<u8>, String> {
         spans.iter().map(|span| span.status_description.as_str()),
     )?;
     text_column(&mut out, spans.iter().map(|span| span.events.as_str()))?;
-    text_column(&mut out, spans.iter().map(|span| span.resource.as_str()))?;
-    text_column(&mut out, spans.iter().map(|span| span.scope.as_str()))?;
+    text_column(&mut out, spans.iter().map(|span| &*span.resource))?;
+    text_column(&mut out, spans.iter().map(|span| &*span.scope))?;
     text_column(&mut out, spans.iter().map(|span| span.links.as_str()))?;
     text_column(&mut out, spans.iter().map(|span| span.trace_state.as_str()))?;
     u32_column(&mut out, spans.iter().map(|span| span.trace_flags));
@@ -273,12 +308,9 @@ pub(crate) fn encode_rich_batch(spans: &[Span]) -> Result<Vec<u8>, String> {
     u32_column(&mut out, spans.iter().map(|span| span.dropped_links_count));
     text_column(
         &mut out,
-        spans.iter().map(|span| span.resource_schema_url.as_str()),
+        spans.iter().map(|span| &*span.resource_schema_url),
     )?;
-    text_column(
-        &mut out,
-        spans.iter().map(|span| span.scope_schema_url.as_str()),
-    )?;
+    text_column(&mut out, spans.iter().map(|span| &*span.scope_schema_url))?;
     u32_column(
         &mut out,
         spans
@@ -334,8 +366,8 @@ fn json_span(
         duration_ns: duration,
         attributes: canonical_object(attributes)?,
         events: canonical_array(events)?,
-        resource: canonical_object(resource.attributes.clone())?,
-        scope: canonical_object(scope.value.clone())?,
+        resource: Arc::clone(&resource.json),
+        scope: Arc::clone(&scope.json),
         links: canonical_array(links)?,
         trace_state: optional_string(span.get("traceState"), "traceState")?.unwrap_or_default(),
         trace_flags: json_u32(span.get("flags"), "flags")?,
@@ -345,8 +377,8 @@ fn json_span(
         )?,
         dropped_events_count: json_u32(span.get("droppedEventsCount"), "droppedEventsCount")?,
         dropped_links_count: json_u32(span.get("droppedLinksCount"), "droppedLinksCount")?,
-        resource_schema_url: resource.schema_url.clone(),
-        scope_schema_url: scope.schema_url.clone(),
+        resource_schema_url: Arc::clone(&resource.schema_url),
+        scope_schema_url: Arc::clone(&scope.schema_url),
         resource_dropped_attributes_count: resource.dropped_attributes_count,
         scope_dropped_attributes_count: scope.dropped_attributes_count,
     })
@@ -403,16 +435,16 @@ fn protobuf_span(
         duration_ns: duration,
         attributes: canonical_object(attributes)?,
         events: canonical_array(events)?,
-        resource: canonical_object(resource.attributes.clone())?,
-        scope: canonical_object(scope.value.clone())?,
+        resource: Arc::clone(&resource.json),
+        scope: Arc::clone(&scope.json),
         links: canonical_array(links)?,
         trace_state: span.trace_state,
         trace_flags: span.flags,
         dropped_attributes_count: span.dropped_attributes_count,
         dropped_events_count: span.dropped_events_count,
         dropped_links_count: span.dropped_links_count,
-        resource_schema_url: resource.schema_url.clone(),
-        scope_schema_url: scope.schema_url.clone(),
+        resource_schema_url: Arc::clone(&resource.schema_url),
+        scope_schema_url: Arc::clone(&scope.schema_url),
         resource_dropped_attributes_count: resource.dropped_attributes_count,
         scope_dropped_attributes_count: scope.dropped_attributes_count,
     })
@@ -518,11 +550,11 @@ pub(crate) fn tail_row(span: &Span) -> Option<Value> {
     );
     row.insert(
         "resource_schema_url".into(),
-        Value::String(span.resource_schema_url.clone()),
+        Value::String(span.resource_schema_url.to_string()),
     );
     row.insert(
         "scope_schema_url".into(),
-        Value::String(span.scope_schema_url.clone()),
+        Value::String(span.scope_schema_url.to_string()),
     );
     row.insert(
         "resource_dropped_attributes_count".into(),

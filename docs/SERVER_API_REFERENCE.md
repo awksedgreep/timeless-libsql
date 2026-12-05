@@ -504,15 +504,27 @@ are in the [LogsQL matrix](LOGSQL_FEATURE_MATRIX.md) and
 `POST /insert/opentelemetry/v1/traces` accepts OTLP JSON by default and OTLP
 protobuf for `Content-Type: application/x-protobuf`. Both encodings support
 `Content-Encoding: gzip` (or uncompressed `identity`); other content encodings
-return HTTP 415. The handler validates the complete request,
-encodes one public rich-span-v2 batch, and waits for its SQLite insertion
-statement before returning a full-success export response: `{}` for JSON or
-an empty protobuf message, with the matching response content type. Empty
-exports succeed. A span whose name or `service.name` is over 65,535 bytes
-fails the request with HTTP 400. Errors use `google.rpc.Status` in the same encoding, including
-pre-handler authentication and body-limit failures. That statement may leave
-spans in the extension's authoritative 8,192-span buffer; call flush when a
-durability barrier is required. There is no server-owned span buffer.
+return HTTP 415. The handler validates the complete request, encodes it as
+public rich-span-v2 batches, and waits for their SQLite insertion statements
+before returning a full-success export response: `{}` for JSON or an empty
+protobuf message, with the matching response content type. Empty exports
+succeed. A span whose name or `service.name` is over 65,535 bytes fails the
+request with HTTP 400.
+
+Every stored span carries its resource and scope attributes, so a request
+can expand far beyond its wire size (a large resource shared by many small
+spans). A request whose spans expand to more than 256 MiB fails with HTTP
+413 before anything is stored. Otherwise its spans are admitted in batches
+of at most 8,192 spans or 16 MiB, each charged to the writer queue's byte gate
+at its encoded size. Requests are parsed and admitted at most 20 MiB of
+decompressed body at a time; others wait. If admission fails partway (the
+server is shutting down, the writer has stopped), the batches already admitted
+stay admitted; the error response does not mean nothing was written.
+
+Errors use `google.rpc.Status` in the same encoding, including pre-handler
+authentication and body-limit failures. An insertion statement may leave
+spans in the extension's authoritative buffer; call flush when a durability
+barrier is required. There is no server-owned span buffer.
 
 Jaeger search accepts `service`, `operation`, microsecond `start` and `end`,
 non-negative `limit` (default 100), and `minDuration`/`maxDuration` duration

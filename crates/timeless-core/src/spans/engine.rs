@@ -42,6 +42,10 @@ use super::{
 pub struct SpanEngineConfig {
     /// Buffered spans that trigger an automatic flush inside push().
     pub flush_threshold: usize,
+    /// Buffered span bytes (`SpanEntry::raw_ingest_bytes`) that also
+    /// trigger it, so a few large spans (a big resource repeated on every
+    /// span) do not hold gigabytes until the count threshold (#267).
+    pub flush_threshold_bytes: u64,
     /// zstd level for compressed blocks (7 = the measured sweet spot;
     /// codec 4's per-column zstd strategies use it too).
     pub zstd_level: i32,
@@ -72,6 +76,7 @@ impl Default for SpanEngineConfig {
     fn default() -> Self {
         SpanEngineConfig {
             flush_threshold: 8192,
+            flush_threshold_bytes: 32 * 1024 * 1024,
             zstd_level: 7,
             merge_target_entries: 8192,
             merge_max_ts_span: i64::MAX,
@@ -527,6 +532,9 @@ pub struct SpanBlockEngine {
     /// Spans pushed but not yet flushed. Queryable (same
     /// queryable-before-flush property as every timeless engine).
     buffer: Mutex<Vec<SpanEntry>>,
+    /// `raw_ingest_bytes` of the buffered spans, updated under the buffer
+    /// lock; drives the byte flush threshold.
+    buffered_bytes: AtomicU64,
     /// In-memory metadata index of every persisted block; optimize()
     /// and prune() plan from this, the query path asks the store.
     index: Mutex<Vec<IndexEntry>>,
@@ -571,6 +579,7 @@ impl SpanBlockEngine {
             config,
             transition: RwLock::new(()),
             buffer: Mutex::new(Vec::new()),
+            buffered_bytes: AtomicU64::new(0),
             index: Mutex::new(index),
             index_generation: Mutex::new(generation),
             txn_active: AtomicBool::new(false),
@@ -879,6 +888,7 @@ impl SpanBlockEngine {
             let mut buf = self.buffer_lock();
             buf.truncate(*buffer_mark);
             buf.append(saved);
+            self.recount_buffered_bytes(&buf);
         }
         {
             let mut index = self.index_lock();
@@ -907,6 +917,15 @@ impl SpanBlockEngine {
         }
     }
 
+    /// Recompute the buffered byte total after the buffer was rebuilt
+    /// (prune, rollback); call with the buffer lock held.
+    fn recount_buffered_bytes(&self, buf: &[SpanEntry]) {
+        self.buffered_bytes.store(
+            buf.iter().map(SpanEntry::raw_ingest_bytes).sum(),
+            Ordering::Relaxed,
+        );
+    }
+
     /// Append one span. The SQLite boundary has already validated and
     /// canonicalized its JSON fields; the engine validates compact
     /// enums and auto-flushes at the authoritative threshold.
@@ -914,8 +933,10 @@ impl SpanBlockEngine {
         validate_span(&entry)?;
         let should_flush = {
             let mut buf = self.buffer_lock();
+            let bytes = entry.raw_ingest_bytes();
             buf.push(entry);
-            buf.len() >= self.config.flush_threshold
+            let total = self.buffered_bytes.fetch_add(bytes, Ordering::Relaxed) + bytes;
+            buf.len() >= self.config.flush_threshold || total >= self.config.flush_threshold_bytes
         };
         if should_flush {
             self.flush()?;
@@ -932,10 +953,12 @@ impl SpanBlockEngine {
             validate_span(entry)?;
         }
         let n = entries.len();
+        let bytes: u64 = entries.iter().map(SpanEntry::raw_ingest_bytes).sum();
         let should_flush = {
             let mut buf = self.buffer_lock();
             buf.extend(entries);
-            buf.len() >= self.config.flush_threshold
+            let total = self.buffered_bytes.fetch_add(bytes, Ordering::Relaxed) + bytes;
+            buf.len() >= self.config.flush_threshold || total >= self.config.flush_threshold_bytes
         };
         if should_flush {
             self.flush()?;
@@ -1079,6 +1102,7 @@ impl SpanBlockEngine {
         }
         let n = buf.len();
         buf.clear();
+        self.buffered_bytes.store(0, Ordering::Relaxed);
         drop(buf);
         drop(j);
         self.note_own_write()?;
@@ -1823,6 +1847,7 @@ impl SpanBlockEngine {
                 }
             }
             buf.retain(|e| e.start_ts >= cutoff);
+            self.recount_buffered_bytes(&buf);
         }
         if victims.is_empty() {
             return Ok(0);
@@ -1867,6 +1892,7 @@ impl SpanBlockEngine {
                 }
             }
             buf.retain(|e| e.start_ts <= cutoff);
+            self.recount_buffered_bytes(&buf);
         }
         let victims: Vec<IndexEntry> = self
             .index_lock()

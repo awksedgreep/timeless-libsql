@@ -480,7 +480,8 @@ for a stray far-future span),
 `retention:<n>[s|m|h|d]` (records a new retention window for the whole table
 and applies it to the live engine at once; enforcement happens at the next
 flush/optimize boundary — the same boundary the CREATE-time window uses).
-The authoritative ingest buffer is 8,192 spans.
+The authoritative ingest buffer flushes at 8,192 spans or 32 MiB of span
+data, whichever comes first.
 Flush and optimize persist exact duration extrema per block. Inclusive
 `duration_ns` lower/upper predicates use those extrema to reject a block only
 when it cannot contain a match; exact filtering still occurs per span. Older

@@ -400,6 +400,10 @@ struct StorageInner {
     retention: Option<Duration>,
     queue_capacity: usize,
     gate: BytesGate,
+    /// Bounds the decompressed bytes of requests being parsed and admitted
+    /// at once: a parsed request holds far more memory than its body while
+    /// it waits for the writer (#267).
+    parse_gate: BytesGate,
     shutting_down: AtomicBool,
     tail: Arc<crate::tail::TailHub>,
     /// Set once by the server after the exporter starts; stats read it.
@@ -408,6 +412,10 @@ struct StorageInner {
 
 #[derive(Clone)]
 pub struct Storage(Arc<StorageInner>);
+
+/// Decompressed request bytes that may be parsed and admitted at once: two
+/// maximum-size requests (#267).
+const PARSE_BUDGET_BYTES: u64 = 2 * crate::api::MAX_BODY_BYTES as u64;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct IngestTimings {
@@ -589,6 +597,7 @@ impl Storage {
             retention,
             queue_capacity: queue_batches,
             gate: BytesGate::new(queue_bytes as u64),
+            parse_gate: BytesGate::new(PARSE_BUDGET_BYTES),
             shutting_down: AtomicBool::new(false),
             backup_guard: timeless_api_common::SingleFlight::new(),
             tail: crate::tail::TailHub::new(),
@@ -626,6 +635,12 @@ impl Storage {
     /// Production OTLP admission waits for the single SQLite batch statement
     /// to finish. A successful HTTP response cannot conceal a writer failure,
     /// and the bytes gate is held across the entire queue stay.
+    /// Hold while parsing and admitting one request of `bytes`
+    /// decompressed bytes (#267).
+    pub async fn parse_permit(&self, bytes: usize) -> timeless_api_common::GatePermit {
+        self.0.parse_gate.acquire(bytes).await
+    }
+
     pub async fn submit_otlp_batch(
         &self,
         blob: Vec<u8>,
@@ -633,8 +648,23 @@ impl Storage {
         body_bytes: usize,
         timings: IngestTimings,
     ) -> Result<(), String> {
+        self.submit_otlp_chunk(blob, spans, body_bytes, timings, true)
+            .await
+    }
+
+    /// One chunk of an OTLP request (#267): the handler admits a large
+    /// request as several batches. `first` marks the chunk that counts the
+    /// request and carries its body bytes and timings.
+    pub async fn submit_otlp_chunk(
+        &self,
+        blob: Vec<u8>,
+        spans: usize,
+        body_bytes: usize,
+        timings: IngestTimings,
+        first: bool,
+    ) -> Result<(), String> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.admit_batch(blob, spans, body_bytes, timings, true, Some(reply_tx))
+        self.admit_batch(blob, spans, body_bytes, timings, first, Some(reply_tx))
             .await?;
         reply_rx
             .await
@@ -660,7 +690,10 @@ impl Storage {
         // writer has applied the batch; the fire-and-forget seam can
         // only hold it across the enqueue, so its bytes are released
         // early by design.
-        let gate_permit = self.0.gate.acquire(body_bytes).await;
+        // Charge what the queue really holds: the encoded batch, which for
+        // a gzip request or shared resources far exceeds the wire bytes
+        // (#267).
+        let gate_permit = self.0.gate.acquire(blob.len().max(body_bytes)).await;
         let permit = self
             .0
             .writer

@@ -2317,3 +2317,39 @@ fn an_engine_reloads_its_index_after_another_engine_writes() {
     assert_eq!(names, vec!["fresh".to_string()]);
     assert_eq!(a.ts_range(), (Some(10_000), Some(10_000)));
 }
+
+/// Large spans flush by bytes, not only at the span-count threshold, so a
+/// big resource repeated on every span cannot hold gigabytes in the buffer
+/// (#267). A prune that empties the buffer resets the byte count.
+#[test]
+fn buffered_bytes_trigger_a_flush() {
+    let config = SpanEngineConfig {
+        flush_threshold_bytes: 10_000,
+        ..SpanEngineConfig::default()
+    };
+    let engine = SpanBlockEngine::new(Box::new(MemSpanStore::new()), config).unwrap();
+    let big = |n: u8, ts: i64| {
+        let mut entry = span(1, n, None, "op", "svc", 1, 0, ts, &[]);
+        entry.resource = format!(r#"{{"big":"{}"}}"#, "x".repeat(4_000)).into();
+        entry
+    };
+    engine.push(big(1, 10)).unwrap();
+    engine.push(big(2, 20)).unwrap();
+    assert_eq!(engine.buffered_count(), 2);
+    engine.push(big(3, 30)).unwrap(); // past 10,000 bytes
+    assert_eq!(engine.buffered_count(), 0);
+    assert_eq!(engine.stats().0, 1);
+
+    engine.push(big(4, 40)).unwrap();
+    engine.push(big(5, 50)).unwrap();
+    engine.prune(1_000).unwrap(); // empties the buffer
+    engine.push(big(6, 60)).unwrap();
+    engine.push(big(7, 70)).unwrap();
+    assert_eq!(
+        engine.buffered_count(),
+        2,
+        "prune must reset the byte count"
+    );
+    engine.push_batch(vec![big(8, 80), big(9, 90)]).unwrap();
+    assert_eq!(engine.buffered_count(), 0);
+}
