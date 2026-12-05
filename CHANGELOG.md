@@ -45,6 +45,11 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   request's deadline, so a few hundred KiB held a server thread for seconds
   and 1.6 MB for nearly two minutes. Both scans are now linear, and a query
   longer than 256 KiB is refused with a 400 before parsing (#169).
+- On the MetricsQL route, a prefix aggregation whose argument used MetricsQL
+  syntax — `sum by (job) (rate(x[5m]))` with the window defaulted, or
+  `topk by (job) (1, ...)` — failed with "invalid promql query". The
+  argument list keeps its parentheses and each argument is lowered on its
+  own (#170).
 
 ## [0.11.1] — 2026-12-05
 

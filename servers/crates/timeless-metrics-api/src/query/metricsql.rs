@@ -2087,6 +2087,9 @@ fn rewrite_nested(
     let mut quote = None;
     let mut escaped = false;
     let mut comment = false;
+    // Where the last `by (...)` / `without (...)` group closed: an
+    // anonymous paren right after one is an aggregation's argument list.
+    let mut grouping_close = None;
     while index < bytes.len() {
         let byte = bytes[index];
         if comment {
@@ -2121,6 +2124,12 @@ fn rewrite_nested(
                 let inner = &input[index + 1..close];
                 let identifier = previous_identifier(input, index);
                 let identifier_name = identifier.map(|(_, value)| value.to_ascii_lowercase());
+                let aggregation_arguments = identifier.is_none()
+                    && grouping_close
+                        .is_some_and(|after: usize| input[after..index].trim().is_empty());
+                if matches!(identifier_name.as_deref(), Some("by" | "without")) {
+                    grouping_close = Some(close + 1);
+                }
                 let special_call =
                     identifier.is_some_and(|(_, name)| is_metricsql_special_call(name));
                 if special_call || contains_custom_syntax(inner) {
@@ -2145,7 +2154,10 @@ fn rewrite_nested(
                         output.push('(');
                         output.push_str(inner);
                         output.push(')');
-                    } else if identifier_name.is_some() {
+                    } else if identifier_name.is_some() || aggregation_arguments {
+                        // A call's arguments, or a prefix aggregation's
+                        // (`topk by (job) (1, rate(x))`, #170): each
+                        // argument is lowered on its own.
                         output.push('(');
                         for (argument_index, argument) in split_arguments(inner)?.iter().enumerate()
                         {
@@ -2161,8 +2173,13 @@ fn rewrite_nested(
                         }
                         output.push(')');
                     } else {
+                        // Keep the parentheses: in `sum by (job) (expr)` the
+                        // aggregation needs its argument parenthesized, and
+                        // a bare placeholder there was a syntax error (#170).
                         let plan = lower_expr(inner, context, depth + 1)?;
+                        output.push('(');
                         output.push_str(&store_placeholder(context, plan));
+                        output.push(')');
                     }
                     copied = close + 1;
                 }
@@ -4490,6 +4507,24 @@ fn strip_nan_points(mut series: Vec<IntermediateSeries>) -> Vec<IntermediateSeri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The prefix aggregation form takes a parenthesized MetricsQL argument;
+    /// these all failed with "invalid promql query" (#170).
+    #[test]
+    fn prefix_aggregations_take_metricsql_arguments() {
+        for query in [
+            "sum by (job) (rate(req_total[5m]))",
+            "histogram_quantile(0.9, sum by (le) (rate(x[5m])))",
+            "sum without (instance) (increase(x[1h]))",
+            "topk by (job) (1, rate(x[5m]))",
+            "sum by (job) (rate(req_total))",
+            "sum by (job) ((a, b))",
+        ] {
+            if let Err(error) = lower(query, 300_000, 60_000) {
+                panic!("{query}: {error}");
+            }
+        }
+    }
 
     /// See the PromQL test: a NaN bound is an invalid histogram (#161).
     #[test]
