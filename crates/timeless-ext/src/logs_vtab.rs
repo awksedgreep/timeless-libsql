@@ -78,6 +78,8 @@ pub(crate) fn register(db: &Connection, query_reports: Arc<LogQueryReportState>)
 const FLUSH_THRESHOLD: usize = 8192; // buffered entries before auto-flush
 const ZSTD_LEVEL: i32 = 7;
 pub(crate) const MERGE_TARGET_ENTRIES: usize = 8192;
+/// optimize() also bounds merges by decoded bytes (#312).
+pub(crate) const MERGE_TARGET_BYTES: u64 = 32 * 1024 * 1024;
 /// Auto-optimize riding the flush path (the embedded Elixir engines send
 /// 'flush' on a 1s heartbeat but never 'optimize' — compression must not
 /// depend on the host knowing to schedule it). 30 flushes ≈ the API
@@ -302,6 +304,7 @@ impl LogsTab {
     ) -> Result<()> {
         let _bind = DbGuard::bind(handle);
         let host = unsafe { Connection::from_handle(handle) }?;
+        crate::shadow_block_store::ensure_block_sizes_table(&host, database, table)?;
         shadow_meta::ensure_instance_id(&host, database, table).map_err(module_err)?;
         Ok(())
     }
@@ -321,6 +324,7 @@ impl LogsTab {
         table: &str,
     ) -> Result<Arc<SharedEngine<BlockEngine>>> {
         let host = unsafe { Connection::from_handle(handle) }?;
+        shadow_block_store::require_block_sizes(&host, database, table)?;
         let instance_id =
             shadow_meta::require_instance_id(&host, database, table).map_err(module_err)?;
         let store = ShadowBlockStore::new(database, table);
@@ -347,6 +351,7 @@ impl LogsTab {
                     flush_threshold: FLUSH_THRESHOLD,
                     zstd_level: ZSTD_LEVEL,
                     merge_target_entries: MERGE_TARGET_ENTRIES,
+                    merge_target_bytes: MERGE_TARGET_BYTES,
                     merge_max_ts_span: timestamp_unit.hour,
                     native_per_second: timestamp_unit.per_second,
                     merge_span_growth_limit: MERGE_SPAN_GROWTH_LIMIT,
@@ -402,6 +407,8 @@ impl LogsTab {
             // a non-empty db; see metrics_vtab.rs for the rationale).
             let _ = host.execute_batch(&sql_ident::incremental_auto_vacuum(&database));
             host.execute_batch(&shadow_block_store::ddl(&database, &table))?;
+        } else {
+            shadow_block_store::require_block_sizes(&host, &database, &table)?;
         }
         let instance_id = if is_create {
             shadow_meta::ensure_instance_id(&host, &database, &table)
@@ -555,6 +562,7 @@ impl LogsTab {
                     flush_threshold: FLUSH_THRESHOLD,
                     zstd_level: ZSTD_LEVEL,
                     merge_target_entries: MERGE_TARGET_ENTRIES,
+                    merge_target_bytes: MERGE_TARGET_BYTES,
                     merge_max_ts_span: timestamp_unit.hour,
                     native_per_second: timestamp_unit.per_second,
                     merge_span_growth_limit: MERGE_SPAN_GROWTH_LIMIT,

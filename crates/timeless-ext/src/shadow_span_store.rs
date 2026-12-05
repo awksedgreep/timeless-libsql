@@ -61,6 +61,7 @@ pub(crate) fn ddl(database: &str, table: &str) -> String {
     let durations = sql_ident::qualified_shadow(database, table, "duration_bounds");
     let attributes = sql_ident::qualified_shadow(database, table, "attribute_blooms");
     let meta = sql_ident::qualified_shadow(database, table, "meta");
+    let sizes = crate::shadow_block_store::block_sizes_ddl(database, table);
     format!(
         r#"
 CREATE TABLE IF NOT EXISTS {blocks} (
@@ -97,6 +98,7 @@ CREATE TABLE IF NOT EXISTS {attributes} (
   checksum     BLOB NOT NULL,
   PRIMARY KEY(scope, path, block_id)
 ) WITHOUT ROWID;
+{sizes}
 CREATE TABLE IF NOT EXISTS {meta} (k TEXT PRIMARY KEY, v BLOB);
 INSERT OR IGNORE INTO {meta}(k, v) VALUES
   ('stats_block_bytes', 0),
@@ -174,6 +176,7 @@ pub(crate) fn require_read_schema(
         .map_err(|_| upgrade())?;
     conn.prepare(&format!("SELECT block_id FROM {attributes} LIMIT 0"))
         .map_err(|_| upgrade())?;
+    crate::shadow_block_store::require_block_sizes(conn, database, table)?;
     Ok(())
 }
 
@@ -185,8 +188,9 @@ pub(crate) fn drop_ddl(database: &str, table: &str) -> String {
     let durations = sql_ident::qualified_shadow(database, table, "duration_bounds");
     let attributes = sql_ident::qualified_shadow(database, table, "attribute_blooms");
     let meta = sql_ident::qualified_shadow(database, table, "meta");
+    let sizes = sql_ident::qualified_shadow(database, table, "block_sizes");
     format!(
-        r#"DROP TABLE IF EXISTS {blocks}; DROP TABLE IF EXISTS {terms}; DROP TABLE IF EXISTS {traces}; DROP TABLE IF EXISTS {durations}; DROP TABLE IF EXISTS {attributes}; DROP TABLE IF EXISTS {meta};"#
+        r#"DROP TABLE IF EXISTS {sizes}; DROP TABLE IF EXISTS {blocks}; DROP TABLE IF EXISTS {terms}; DROP TABLE IF EXISTS {traces}; DROP TABLE IF EXISTS {durations}; DROP TABLE IF EXISTS {attributes}; DROP TABLE IF EXISTS {meta};"#
     )
 }
 
@@ -223,6 +227,10 @@ pub(crate) struct ShadowSpanStore {
     /// list (ids are i64s we produced ourselves — injection-safe).
     delete_blocks_prefix: String,
     delete_terms_prefix: String,
+    /// The per-block decoded sizes optimize() plans by (#312).
+    insert_size_sql: String,
+    delete_sizes_prefix: String,
+    sizes_table: String,
     delete_traces_prefix: String,
     delete_durations_prefix: String,
     delete_attribute_blooms_prefix: String,
@@ -248,7 +256,11 @@ impl ShadowSpanStore {
         let durations = sql_ident::qualified_shadow(database, table, "duration_bounds");
         let attributes = sql_ident::qualified_shadow(database, table, "attribute_blooms");
         let meta = sql_ident::qualified_shadow(database, table, "meta");
+        let sizes = sql_ident::qualified_shadow(database, table, "block_sizes");
         ShadowSpanStore {
+            insert_size_sql: format!("INSERT INTO {sizes} (block_id, raw_bytes) VALUES (?1, ?2)"),
+            delete_sizes_prefix: format!("DELETE FROM {sizes} WHERE block_id IN ("),
+            sizes_table: sizes.clone(),
             insert_block_sql: format!(
                 "INSERT INTO {blocks} (ts_min, ts_max, entry_count, codec, data) \
                  VALUES (?1, ?2, ?3, ?4, ?5)"
@@ -275,8 +287,9 @@ impl ShadowSpanStore {
             // scan() runs at every xConnect: metadata only, never blobs.
             scan_sql: format!(
                 "SELECT b.id, b.ts_min, b.ts_max, b.entry_count, b.codec, \
-                        d.duration_min, d.duration_max \
-                 FROM {blocks} b LEFT JOIN {durations} d ON d.block_id = b.id"
+                        d.duration_min, d.duration_max, COALESCE(s.raw_bytes, 0) \
+                 FROM {blocks} b LEFT JOIN {durations} d ON d.block_id = b.id \
+                 LEFT JOIN {sizes} s ON s.block_id = b.id"
             ),
             validate_duration_sql: format!(
                 "SELECT d.block_id, d.duration_min, d.duration_max \
@@ -314,17 +327,18 @@ impl ShadowSpanStore {
             stats_fallback_sql: format!(
                 "SELECT COALESCE(SUM(length(data)),0), \
                         COALESCE(SUM(CASE WHEN codec=1 THEN length(data) ELSE 0 END),0), \
-                        COALESCE(SUM(CASE WHEN codec=1 OR entry_count < {target} \
+                        COALESCE(SUM(CASE WHEN codec=1 OR (entry_count < {target} AND COALESCE(s.raw_bytes,0) < {target_bytes}) \
                                           THEN entry_count ELSE 0 END),0), \
-                        COALESCE(SUM(CASE WHEN codec=1 OR entry_count < {target} \
+                        COALESCE(SUM(CASE WHEN codec=1 OR (entry_count < {target} AND COALESCE(s.raw_bytes,0) < {target_bytes}) \
                                           THEN length(data) ELSE 0 END),0), \
                         (SELECT COUNT(*) FROM {durations}), \
                         (SELECT COUNT(*) FROM {terms}), \
                         (SELECT COUNT(*) FROM {traces}), \
                         (SELECT COUNT(*) FROM {attributes}), \
                         (SELECT COALESCE(SUM(length(bits)),0) FROM {attributes}) \
-                 FROM {blocks}",
+                 FROM {blocks} b LEFT JOIN {sizes} s ON s.block_id = b.id",
                 target = crate::traces_vtab::MERGE_TARGET_ENTRIES,
+                target_bytes = crate::traces_vtab::MERGE_TARGET_BYTES,
             ),
             initialize_stats_sql: format!(
                 "INSERT OR IGNORE INTO {meta}(k,v) VALUES \
@@ -493,8 +507,12 @@ impl ShadowSpanStore {
         let bytes = i64::try_from(block.data.len())
             .map_err(|_| "trace block bytes exceed i64::MAX".to_string())?;
         let raw = block.meta.codec == 1;
-        let optimize_source =
-            raw || (block.meta.entry_count as usize) < crate::traces_vtab::MERGE_TARGET_ENTRIES;
+        let optimize_source = raw
+            || timeless_core::blocks::below_merge_target(
+                &block.meta,
+                crate::traces_vtab::MERGE_TARGET_ENTRIES,
+                crate::traces_vtab::MERGE_TARGET_BYTES,
+            );
         let terms = i64::try_from(block.terms.len())
             .map_err(|_| "trace term count exceeds i64::MAX".to_string())?;
         let traces = i64::try_from(block.trace_ids.len())
@@ -528,9 +546,9 @@ impl ShadowSpanStore {
         let sql = format!(
             "SELECT COALESCE(SUM(length(data)),0), \
                     COALESCE(SUM(CASE WHEN codec=1 THEN length(data) ELSE 0 END),0), \
-                    COALESCE(SUM(CASE WHEN codec=1 OR entry_count < {target} \
+                    COALESCE(SUM(CASE WHEN codec=1 OR (entry_count < {target} AND COALESCE(s.raw_bytes,0) < {target_bytes}) \
                                       THEN entry_count ELSE 0 END),0), \
-                    COALESCE(SUM(CASE WHEN codec=1 OR entry_count < {target} \
+                    COALESCE(SUM(CASE WHEN codec=1 OR (entry_count < {target} AND COALESCE(s.raw_bytes,0) < {target_bytes}) \
                                       THEN length(data) ELSE 0 END),0), \
                     (SELECT COUNT(*) FROM {durations} WHERE block_id IN ({ids})), \
                     (SELECT COUNT(*) FROM {terms} WHERE block_id IN ({ids})), \
@@ -538,8 +556,11 @@ impl ShadowSpanStore {
                     (SELECT COUNT(*) FROM {attributes} WHERE block_id IN ({ids})), \
                     (SELECT COALESCE(SUM(length(bits)),0) FROM {attributes} \
                        WHERE block_id IN ({ids})) \
-             FROM {blocks} WHERE id IN ({ids})",
+             FROM {blocks} b LEFT JOIN {sizes} s ON s.block_id = b.id \
+             WHERE b.id IN ({ids})",
             target = crate::traces_vtab::MERGE_TARGET_ENTRIES,
+            target_bytes = crate::traces_vtab::MERGE_TARGET_BYTES,
+            sizes = self.sizes_table,
             blocks = self.blocks_table,
             terms = self.terms_table,
             traces = self.traces_table,
@@ -656,6 +677,12 @@ impl ShadowSpanStore {
         // `id INTEGER PRIMARY KEY` aliases the rowid, so
         // last_insert_rowid() IS the id we just wrote.
         let id = conn.last_insert_rowid();
+        crate::shadow_block_store::insert_block_size(
+            conn,
+            &self.insert_size_sql,
+            id,
+            block.meta.raw_bytes,
+        )?;
 
         if let Some(bounds) = duration_bounds {
             conn.prepare_cached(&self.insert_duration_sql)
@@ -716,6 +743,8 @@ impl ShadowSpanStore {
             .map_err(|e| format!("trace-index delete failed: {e}"))?;
         conn.execute(&format!("{}{})", self.delete_durations_prefix, list), [])
             .map_err(|e| format!("duration-bound delete failed: {e}"))?;
+        conn.execute(&format!("{}{})", self.delete_sizes_prefix, list), [])
+            .map_err(|e| format!("block-size delete failed: {e}"))?;
         conn.execute(
             &format!("{}{})", self.delete_attribute_blooms_prefix, list),
             [],
@@ -741,6 +770,9 @@ impl ShadowSpanStore {
                     ts_max: r.get(2)?,
                     entry_count: r.get::<_, i64>(3)? as u32,
                     codec: r.get::<_, i64>(4)? as u8,
+                    // Queries never plan merges; only scan() feeds the
+                    // optimize index.
+                    raw_bytes: 0,
                 },
             ))
         })
@@ -948,6 +980,7 @@ impl SpanBlockStore for ShadowSpanStore {
                         ts_max: r.get(2)?,
                         entry_count: r.get::<_, i64>(3)? as u32,
                         codec: r.get::<_, i64>(4)? as u8,
+                        raw_bytes: r.get::<_, i64>(7)?.max(0) as u64,
                     },
                     BlockLoc { id },
                 ))

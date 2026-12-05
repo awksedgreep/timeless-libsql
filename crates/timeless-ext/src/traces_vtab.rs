@@ -94,6 +94,9 @@ const FLUSH_THRESHOLD: usize = 8192; // buffered spans before auto-flush
 const FLUSH_THRESHOLD_BYTES: u64 = 32 * 1024 * 1024;
 const ZSTD_LEVEL: i32 = 7;
 pub(crate) const MERGE_TARGET_ENTRIES: usize = 8192;
+/// optimize() also bounds merges by decoded bytes, the same order as the
+/// flush threshold (#312).
+pub(crate) const MERGE_TARGET_BYTES: u64 = 32 * 1024 * 1024;
 /// Auto-optimize riding the flush path — same rationale and cadence as
 /// logs_vtab: hosts only guarantee a flush heartbeat, never an optimize
 /// schedule, so compression must not depend on one.
@@ -276,6 +279,7 @@ impl TracesTab {
         let host = unsafe { Connection::from_handle(handle) }?;
         shadow_span_store::ensure_duration_bounds_table(&host, database, table)?;
         shadow_span_store::ensure_attribute_blooms_table(&host, database, table)?;
+        crate::shadow_block_store::ensure_block_sizes_table(&host, database, table)?;
         shadow_meta::ensure_instance_id(&host, database, table).map_err(module_err)?;
         Ok(())
     }
@@ -305,6 +309,7 @@ impl TracesTab {
                     flush_threshold_bytes: FLUSH_THRESHOLD_BYTES,
                     zstd_level: ZSTD_LEVEL,
                     merge_target_entries: MERGE_TARGET_ENTRIES,
+                    merge_target_bytes: MERGE_TARGET_BYTES,
                     merge_max_ts_span: MERGE_MAX_TS_SPAN,
                     native_per_second: 1_000_000_000,
                     attribute_indexes,
@@ -462,6 +467,7 @@ impl TracesTab {
                     flush_threshold_bytes: FLUSH_THRESHOLD_BYTES,
                     zstd_level: ZSTD_LEVEL,
                     merge_target_entries: MERGE_TARGET_ENTRIES,
+                    merge_target_bytes: MERGE_TARGET_BYTES,
                     merge_max_ts_span: MERGE_MAX_TS_SPAN,
                     native_per_second: 1_000_000_000,
                     attribute_indexes,

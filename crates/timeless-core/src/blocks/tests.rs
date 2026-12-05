@@ -1595,6 +1595,59 @@ fn size_tiered_optimize_bounds_repeated_tail_rewrites() {
     assert_eq!(engine.optimize().unwrap(), (0, 0));
 }
 
+/// Merges stop at the byte target as well as the entry target (#312).
+#[test]
+fn optimize_bounds_merges_by_decoded_bytes() {
+    const TARGET: u64 = 32 * 1024;
+    let make = |bytes| {
+        BlockEngine::new(
+            Box::new(MemBlockStore::new()),
+            BlockEngineConfig {
+                merge_target_bytes: bytes,
+                ..config(&[])
+            },
+        )
+        .unwrap()
+    };
+    let payload = "y".repeat(1_000);
+    let fill = |engine: &BlockEngine, optimize_each: bool| {
+        for cycle in 0..40i64 {
+            for row in 0..8i64 {
+                engine
+                    .push(entry(cycle * 8 + row, 1, &format!("{row} {payload}"), &[]))
+                    .unwrap();
+            }
+            engine.flush().unwrap();
+            if optimize_each {
+                engine.optimize().unwrap();
+            }
+        }
+        for _ in 0..8 {
+            engine.optimize().unwrap();
+        }
+    };
+
+    let engine = make(TARGET);
+    fill(&engine, true);
+    assert!(engine.profile().optimize_merge_groups > 0);
+    let metas = engine.block_metas();
+    assert!(metas.len() >= 8, "{} blocks", metas.len());
+    for meta in &metas {
+        assert!(meta.raw_bytes > 0);
+        assert!(meta.raw_bytes <= TARGET + TARGET / 4, "{meta:?}");
+    }
+    assert_eq!(engine.optimize_backlog().merge_ready_groups, 0);
+    assert_eq!(engine.optimize().unwrap(), (0, 0));
+    assert_eq!(engine.query(&full_range_query()).unwrap().len(), 320);
+
+    let unbounded = make(0);
+    fill(&unbounded, false);
+    assert!(unbounded
+        .block_metas()
+        .iter()
+        .any(|meta| meta.raw_bytes > TARGET + TARGET / 4));
+}
+
 #[test]
 fn size_tiered_optimize_consolidates_just_over_target_half_tiers() {
     let engine = BlockEngine::new(Box::new(MemBlockStore::new()), config(&[])).unwrap();

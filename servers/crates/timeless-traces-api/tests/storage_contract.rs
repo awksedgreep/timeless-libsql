@@ -1244,3 +1244,48 @@ async fn a_new_database_is_created_with_incremental_auto_vacuum() {
         .unwrap();
     assert_eq!(mode, 2, "2 is INCREMENTAL");
 }
+
+/// A database from before the block-size table (#312) boots: the writer
+/// runs `timeless_upgrade` before the table is opened.
+#[tokio::test]
+async fn a_database_without_block_sizes_is_upgraded_at_start() {
+    let extension = required_extension();
+    let directory = TempDir::new().unwrap();
+    let database = directory.path().join("traces.db");
+    let start = || {
+        Storage::start(
+            database.clone(),
+            extension.clone(),
+            1,
+            8,
+            Some(DEFAULT_RETENTION),
+        )
+        .unwrap()
+    };
+    let storage = start();
+    let spans = vec![RichSpan::fixture()];
+    storage
+        .submit_batch(rich_batch(&spans), spans.len(), 1)
+        .await
+        .unwrap();
+    storage.flush().await.unwrap();
+    storage.shutdown().await.unwrap();
+    drop(storage);
+    Connection::open(&database)
+        .unwrap()
+        .execute_batch("DROP TABLE traces_block_sizes")
+        .unwrap();
+
+    let storage = start();
+    assert_eq!(storage.stats().await.unwrap().blocks, 1);
+    storage.shutdown().await.unwrap();
+    let tables: i64 = Connection::open(&database)
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE name = 'traces_block_sizes'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(tables, 1);
+}

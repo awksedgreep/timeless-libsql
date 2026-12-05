@@ -24,7 +24,7 @@ use super::codec::{
 };
 use super::{
     canonical_severity, level_from_name, level_name, BlockLoc, BlockMeta, BlockStore, EncodedBlock,
-    LogEntry,
+    LogEntry, MergeTarget,
 };
 
 /// Tuning knobs. All ts_* values are in the SAME opaque unit as
@@ -39,6 +39,11 @@ pub struct BlockEngineConfig {
     /// donor's merge_compaction_target_size; larger = better dictionary
     /// window, up to diminishing returns around a few thousand).
     pub merge_target_entries: usize,
+    /// optimize() also bounds merges by decoded bytes (`BlockMeta::raw_bytes`):
+    /// a group stops at this many, a block this large is no longer a merge
+    /// source, and a merge may overshoot by a quarter, like the entry
+    /// target (#312). 0 disables the byte bound.
+    pub merge_target_bytes: u64,
     /// HARD CAP on the ts span (ts_max - ts_min) of a block produced by
     /// MERGING multiple blocks. PLAN.md "Pruning & retention": pruning
     /// deletes whole blocks by ts_max, so a merged block straddling a
@@ -107,6 +112,7 @@ impl Default for BlockEngineConfig {
             flush_threshold: 8192,
             zstd_level: 7,
             merge_target_entries: 8192,
+            merge_target_bytes: 32 * 1024 * 1024,
             merge_max_ts_span: i64::MAX,
             merge_span_growth_limit: 2,
             message_trigrams: false,
@@ -848,6 +854,11 @@ impl BlockEngine {
 
     fn transition_write(&self) -> RwLockWriteGuard<'_, ()> {
         self.transition.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn block_metas(&self) -> Vec<BlockMeta> {
+        self.index_lock().iter().map(|entry| entry.meta).collect()
     }
 
     fn index_lock(&self) -> std::sync::MutexGuard<'_, Vec<IndexEntry>> {
@@ -1633,8 +1644,7 @@ impl BlockEngine {
             .index_lock()
             .iter()
             .filter(|entry| {
-                is_raw_codec(entry.meta.codec)
-                    || (entry.meta.entry_count as usize) < self.config.merge_target_entries
+                is_raw_codec(entry.meta.codec) || self.merge_target().admits(&entry.meta)
             })
             .copied()
             .collect();
@@ -1728,17 +1738,20 @@ impl BlockEngine {
         let mut groups = Vec::new();
         let mut current = Vec::new();
         let mut current_entries = 0usize;
+        let mut current_bytes = 0u64;
+        let target = self.merge_target();
         let (mut current_min, mut current_max) = (0i64, 0i64);
         for entry in entries {
             let fits = current.is_empty()
-                || (current_entries.saturating_add(entry.meta.entry_count as usize)
-                    <= self.config.merge_target_entries
-                    && Self::merged_span_fits(
-                        current_min,
-                        current_max,
-                        entry.meta,
-                        self.config.merge_max_ts_span,
-                    ));
+                || (target.holds_raw(
+                    current_entries.saturating_add(entry.meta.entry_count as usize),
+                    current_bytes.saturating_add(entry.meta.raw_bytes),
+                ) && Self::merged_span_fits(
+                    current_min,
+                    current_max,
+                    entry.meta,
+                    self.config.merge_max_ts_span,
+                ));
             if !fits {
                 groups.push(OptimizeGroup {
                     sources: std::mem::take(&mut current),
@@ -1746,6 +1759,7 @@ impl BlockEngine {
                     kind: OptimizeKind::RawCompression,
                 });
                 current_entries = 0;
+                current_bytes = 0;
             }
             if current.is_empty() {
                 current_min = entry.meta.ts_min;
@@ -1755,6 +1769,7 @@ impl BlockEngine {
                 current_max = current_max.max(entry.meta.ts_max);
             }
             current_entries = current_entries.saturating_add(entry.meta.entry_count as usize);
+            current_bytes = current_bytes.saturating_add(entry.meta.raw_bytes);
             current.push(entry);
         }
         if !current.is_empty() {
@@ -1828,25 +1843,37 @@ impl BlockEngine {
             .is_some_and(|segment_max| {
                 segment_max <= store_newest.saturating_sub(self.config.merge_max_ts_span)
             });
-        entries.sort_by_key(|entry| (entry.meta.entry_count, entry.meta.ts_min, entry.meta.ts_max));
+        let target = self.merge_target();
+        entries.sort_by_key(|entry| {
+            (
+                target.meta_weight(&entry.meta),
+                entry.meta.ts_min,
+                entry.meta.ts_max,
+            )
+        });
         let mut current = Vec::new();
         let mut current_entries = 0usize;
+        let mut current_bytes = 0u64;
         // A hard target ceiling strands two valid half-full tiers whenever
         // their combined size lands just above the target (for example,
         // 4,300 + 4,300 with an 8,192 target). A small bounded overshoot lets
         // equal-size tiers reach their required 2x growth and become terminal
         // blocks without reopening the append-to-tail amplification path.
-        let merge_limit = self
-            .config
-            .merge_target_entries
-            .saturating_add(self.config.merge_target_entries.div_ceil(4));
         for entry in entries {
             let count = entry.meta.entry_count as usize;
-            if !current.is_empty() && current_entries.saturating_add(count) > merge_limit {
+            let bytes = entry.meta.raw_bytes;
+            if !current.is_empty()
+                && !target.holds_merge(
+                    current_entries.saturating_add(count),
+                    current_bytes.saturating_add(bytes),
+                )
+            {
                 self.push_compressed_group(std::mem::take(&mut current), partition, closed, groups);
                 current_entries = 0;
+                current_bytes = 0;
             }
             current_entries = current_entries.saturating_add(count);
+            current_bytes = current_bytes.saturating_add(bytes);
             current.push(entry);
         }
         self.push_compressed_group(current, partition, closed, groups);
@@ -1867,17 +1894,10 @@ impl BlockEngine {
         // or repeated tail-appends rewrite the same data endlessly.
         // Closed windows coalesce unconditionally — final compaction.
         if !closed {
-            let entries = sources
-                .iter()
-                .map(|entry| entry.meta.entry_count as usize)
-                .sum::<usize>();
-            let largest = sources
-                .iter()
-                .map(|entry| entry.meta.entry_count as usize)
-                .max()
-                .unwrap_or(0);
-            let minimum_fill = self.config.merge_target_entries.div_ceil(2);
-            if entries < minimum_fill || entries < largest.saturating_mul(2) {
+            if !self
+                .merge_target()
+                .filled(sources.iter().map(|entry| &entry.meta))
+            {
                 return;
             }
             // Time locality (merge_span_growth_limit). The sort above pairs
@@ -1897,6 +1917,13 @@ impl BlockEngine {
             partition,
             kind: OptimizeKind::CompressedMerge,
         });
+    }
+
+    fn merge_target(&self) -> MergeTarget {
+        MergeTarget {
+            entries: self.config.merge_target_entries,
+            bytes: self.config.merge_target_bytes,
+        }
     }
 
     /// Would merging `sources` widen the block far past the span its
@@ -1939,10 +1966,7 @@ impl BlockEngine {
         let candidates: Vec<IndexEntry> = self
             .index_lock()
             .iter()
-            .filter(|e| {
-                is_raw_codec(e.meta.codec)
-                    || (e.meta.entry_count as usize) < self.config.merge_target_entries
-            })
+            .filter(|e| is_raw_codec(e.meta.codec) || self.merge_target().admits(&e.meta))
             .copied()
             .collect();
         if candidates.is_empty() {

@@ -14,6 +14,17 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
 
 ## [Unreleased]
 
+### Changed
+
+- Logs and traces: `optimize` capped a merge by entry count alone, so 8,192
+  large spans (a 64 KiB resource each) were decoded and re-encoded as one
+  group of about 512 MB. Merges now also stop at 32 MiB of decoded data, and
+  a block that large is no longer merged further. Block sizes live in a new
+  private `<table>_block_sizes` shadow table. Tables from older extensions
+  refuse to open until `SELECT timeless_upgrade('<table>')` is run; the
+  logs and traces servers run it at startup. Blocks written before the
+  upgrade are planned by entry count, as before (#312).
+
 ### Fixed
 
 - Traces: a write on the scanning connection between two rows of an

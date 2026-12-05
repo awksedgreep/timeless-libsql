@@ -1511,6 +1511,98 @@ fn size_tiered_optimize_bounds_repeated_span_tail_rewrites() {
     assert_eq!(engine.optimize().unwrap(), (0, 0));
 }
 
+/// Merges stop at the byte target as well as the entry target (#312):
+/// 320 spans of about 1 KiB would merge into one block by entry count;
+/// with a 32 KiB byte target every block stays within the 40 KiB ceiling,
+/// and optimize converges instead of rewriting byte-full blocks.
+#[test]
+fn optimize_bounds_merges_by_decoded_bytes() {
+    const TARGET: u64 = 32 * 1024;
+    let engine = SpanBlockEngine::new(
+        Box::new(MemSpanStore::new()),
+        SpanEngineConfig {
+            merge_target_bytes: TARGET,
+            auto_optimize_interval_flushes: 0,
+            ..SpanEngineConfig::default()
+        },
+    )
+    .unwrap();
+    let payload = "x".repeat(1_000);
+    let mut ts = 0i64;
+    for cycle in 0..40u8 {
+        for row in 0..8u8 {
+            engine
+                .push(span(
+                    cycle,
+                    row,
+                    None,
+                    "heavy span",
+                    "api",
+                    1,
+                    1,
+                    ts,
+                    &[("payload", &payload)],
+                ))
+                .unwrap();
+            ts += 1;
+        }
+        engine.flush().unwrap();
+        engine.optimize().unwrap();
+    }
+    for _ in 0..8 {
+        engine.optimize().unwrap();
+    }
+
+    assert!(engine.optimize_profile().optimize_merge_groups > 0);
+    let metas = engine.block_metas();
+    let total: u64 = metas.iter().map(|meta| meta.raw_bytes).sum();
+    assert!(total > 300 * 1_000, "{total}");
+    assert!(metas.len() >= 8, "{} blocks", metas.len());
+    for meta in &metas {
+        assert!(meta.raw_bytes > 0);
+        assert!(meta.raw_bytes <= TARGET + TARGET / 4, "{meta:?}");
+    }
+    assert_eq!(engine.optimize_backlog().merge_ready_groups, 0);
+    assert_eq!(engine.optimize().unwrap(), (0, 0));
+    assert_eq!(engine.query(&full_range_query()).unwrap().len(), 320);
+
+    // Without the byte bound the same spans merge by entry count alone.
+    let unbounded = SpanBlockEngine::new(
+        Box::new(MemSpanStore::new()),
+        SpanEngineConfig {
+            merge_target_bytes: 0,
+            auto_optimize_interval_flushes: 0,
+            ..SpanEngineConfig::default()
+        },
+    )
+    .unwrap();
+    for row in 0..320i64 {
+        unbounded
+            .push(span(
+                (row / 8) as u8,
+                (row % 8) as u8,
+                None,
+                "heavy span",
+                "api",
+                1,
+                1,
+                row,
+                &[("payload", &payload)],
+            ))
+            .unwrap();
+        if row % 8 == 7 {
+            unbounded.flush().unwrap();
+        }
+    }
+    for _ in 0..8 {
+        unbounded.optimize().unwrap();
+    }
+    assert!(unbounded
+        .block_metas()
+        .iter()
+        .any(|meta| meta.raw_bytes > TARGET + TARGET / 4));
+}
+
 #[test]
 fn size_tiered_span_optimize_consolidates_just_over_half_tiers() {
     let engine =

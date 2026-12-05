@@ -2611,6 +2611,26 @@ fn open_connection(
             timestamp_unit.sql_name()
         ))
         .map_err(|e| format!("initialize logs database: {e}"))?;
+        // Additive shadow-schema upgrades for a database made by an older
+        // extension (the block-size table, #312): the table refuses to open
+        // without them, and the writer runs before any reader. Idempotent.
+        // Only for an existing virtual table; a plain table named `logs` is
+        // left to the capability check below.
+        let timeless_table: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema \
+                 WHERE type = 'table' AND name = 'logs' \
+                 AND sql LIKE 'CREATE VIRTUAL TABLE%')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| format!("inspect logs shadow schema: {error}"))?;
+        if timeless_table {
+            conn.query_row("SELECT timeless_upgrade('logs')", [], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(|error| format!("upgrade logs shadow schema: {error}"))?;
+        }
         // This server schedules its own budgeted optimize every 30 s
         // (Config::optimize_interval -> schedule_optimize -> the writer
         // queue), so the extension's flush-path pass would compact the same

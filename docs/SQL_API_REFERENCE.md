@@ -152,6 +152,11 @@ logs, or traces owns the table, applies only that module's idempotent additive
 upgrade, and returns the module name. Run it before opening the table on a
 read-only replica; unknown tables and non-additive corruption still fail.
 
+Logs and traces tables created before 0.11.10 need this upgrade. It adds the
+block-size table that `optimize` uses to cap a merge at 32 MiB of decoded
+data as well as 8,192 entries (see the
+[upgrade guide](UPGRADE.md#block-size-table-in-01110)).
+
 ## Shared SQL conventions
 
 All three stored signal modules support the `schema` maintenance command:

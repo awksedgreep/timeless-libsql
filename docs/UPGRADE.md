@@ -279,6 +279,23 @@ This fixes attached-database queries and preserves binding through standalone
 opens and backup copies. Load the updated extension wherever these catalogs
 are queried before upgrading them.
 
+## Block-size table in 0.11.10
+
+Logs and traces tables gain a private `<table>_block_sizes` shadow table that
+records each block's decoded size. `optimize` uses it to cap merges at 32 MiB
+of decoded data as well as 8,192 entries. A table created by an older
+extension refuses to open until it is upgraded. Run this on a writable
+connection, once per table, before any read-only replica opens it:
+
+```sql
+SELECT timeless_upgrade('logs');
+SELECT timeless_upgrade('traces');
+```
+
+The logs and traces servers run this upgrade at writer startup themselves.
+Blocks written before the upgrade have no size row. Until `optimize`
+rewrites them, they are planned by entry count alone, as before.
+
 ## 2. Drain and create the rollback point
 
 For a Rust signal server, stop producers, call its flush route

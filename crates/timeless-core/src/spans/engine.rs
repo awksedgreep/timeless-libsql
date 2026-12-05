@@ -27,6 +27,8 @@ use std::sync::Arc;
 use std::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Instant;
 
+use crate::blocks::MergeTarget;
+
 use super::codec::{
     decode_span_block, decode_span_block_projected, encode_span_block, SpanPredicateRow,
     CODEC_COLUMNAR_V2, CODEC_RAW,
@@ -52,6 +54,11 @@ pub struct SpanEngineConfig {
     pub zstd_level: i32,
     /// optimize() aims for merged blocks of ~this many spans.
     pub merge_target_entries: usize,
+    /// optimize() also bounds merges by decoded bytes (`BlockMeta::raw_bytes`):
+    /// a group stops at this many, a block this large is no longer a merge
+    /// source, and a merge may overshoot by a quarter, like the entry
+    /// target (#312). 0 disables the byte bound.
+    pub merge_target_bytes: u64,
     /// HARD CAP on the ts span of a MERGED block — the retention
     /// boundary rule (PLAN.md "Pruning & retention"), same as logs.
     /// Default uncapped (unit-agnostic engine can't pick a default).
@@ -80,6 +87,7 @@ impl Default for SpanEngineConfig {
             flush_threshold_bytes: 32 * 1024 * 1024,
             zstd_level: 7,
             merge_target_entries: 8192,
+            merge_target_bytes: 32 * 1024 * 1024,
             merge_max_ts_span: i64::MAX,
             native_per_second: 0,
             attribute_indexes: Vec::new(),
@@ -733,6 +741,11 @@ impl SpanBlockEngine {
         self.transition.write().unwrap_or_else(|e| e.into_inner())
     }
 
+    #[cfg(test)]
+    pub(crate) fn block_metas(&self) -> Vec<BlockMeta> {
+        self.index_lock().iter().map(|entry| entry.meta).collect()
+    }
+
     fn index_lock(&self) -> std::sync::MutexGuard<'_, Vec<IndexEntry>> {
         self.index.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -1334,8 +1347,7 @@ impl SpanBlockEngine {
             .index_lock()
             .iter()
             .filter(|entry| {
-                entry.meta.codec == CODEC_RAW
-                    || (entry.meta.entry_count as usize) < self.config.merge_target_entries
+                entry.meta.codec == CODEC_RAW || self.merge_target().admits(&entry.meta)
             })
             .copied()
             .collect();
@@ -1415,17 +1427,20 @@ impl SpanBlockEngine {
         let mut groups = Vec::new();
         let mut current = Vec::new();
         let mut current_entries = 0usize;
+        let mut current_bytes = 0u64;
+        let target = self.merge_target();
         let (mut current_min, mut current_max) = (0i64, 0i64);
         for entry in entries {
             let fits = current.is_empty()
-                || (current_entries.saturating_add(entry.meta.entry_count as usize)
-                    <= self.config.merge_target_entries
-                    && Self::merged_span_fits(
-                        current_min,
-                        current_max,
-                        entry.meta,
-                        self.config.merge_max_ts_span,
-                    ));
+                || (target.holds_raw(
+                    current_entries.saturating_add(entry.meta.entry_count as usize),
+                    current_bytes.saturating_add(entry.meta.raw_bytes),
+                ) && Self::merged_span_fits(
+                    current_min,
+                    current_max,
+                    entry.meta,
+                    self.config.merge_max_ts_span,
+                ));
             if !fits {
                 groups.push(SpanOptimizeGroup {
                     sources: std::mem::take(&mut current),
@@ -1433,6 +1448,7 @@ impl SpanBlockEngine {
                     kind: SpanOptimizeKind::RawCompression,
                 });
                 current_entries = 0;
+                current_bytes = 0;
             }
             if current.is_empty() {
                 current_min = entry.meta.ts_min;
@@ -1442,6 +1458,7 @@ impl SpanBlockEngine {
                 current_max = current_max.max(entry.meta.ts_max);
             }
             current_entries = current_entries.saturating_add(entry.meta.entry_count as usize);
+            current_bytes = current_bytes.saturating_add(entry.meta.raw_bytes);
             current.push(entry);
         }
         if !current.is_empty() {
@@ -1493,20 +1510,32 @@ impl SpanBlockEngine {
         partition: Option<u8>,
         groups: &mut Vec<SpanOptimizeGroup>,
     ) {
-        entries.sort_by_key(|entry| (entry.meta.entry_count, entry.meta.ts_min, entry.meta.ts_max));
+        let target = self.merge_target();
+        entries.sort_by_key(|entry| {
+            (
+                target.meta_weight(&entry.meta),
+                entry.meta.ts_min,
+                entry.meta.ts_max,
+            )
+        });
         let mut current = Vec::new();
         let mut current_entries = 0usize;
-        let merge_limit = self
-            .config
-            .merge_target_entries
-            .saturating_add(self.config.merge_target_entries.div_ceil(4));
+        let mut current_bytes = 0u64;
         for entry in entries {
             let count = entry.meta.entry_count as usize;
-            if !current.is_empty() && current_entries.saturating_add(count) > merge_limit {
+            let bytes = entry.meta.raw_bytes;
+            if !current.is_empty()
+                && !target.holds_merge(
+                    current_entries.saturating_add(count),
+                    current_bytes.saturating_add(bytes),
+                )
+            {
                 self.push_compressed_group(std::mem::take(&mut current), partition, groups);
                 current_entries = 0;
+                current_bytes = 0;
             }
             current_entries = current_entries.saturating_add(count);
+            current_bytes = current_bytes.saturating_add(bytes);
             current.push(entry);
         }
         self.push_compressed_group(current, partition, groups);
@@ -1521,22 +1550,22 @@ impl SpanBlockEngine {
         if sources.len() < 2 {
             return;
         }
-        let entries = sources
-            .iter()
-            .map(|entry| entry.meta.entry_count as usize)
-            .sum::<usize>();
-        let largest = sources
-            .iter()
-            .map(|entry| entry.meta.entry_count as usize)
-            .max()
-            .unwrap_or(0);
-        let minimum_fill = self.config.merge_target_entries.div_ceil(2);
-        if entries >= minimum_fill && entries >= largest.saturating_mul(2) {
+        if self
+            .merge_target()
+            .filled(sources.iter().map(|entry| &entry.meta))
+        {
             groups.push(SpanOptimizeGroup {
                 sources,
                 partition,
                 kind: SpanOptimizeKind::CompressedMerge,
             });
+        }
+    }
+
+    fn merge_target(&self) -> MergeTarget {
+        MergeTarget {
+            entries: self.config.merge_target_entries,
+            bytes: self.config.merge_target_bytes,
         }
     }
 
@@ -1558,10 +1587,7 @@ impl SpanBlockEngine {
         let candidates: Vec<IndexEntry> = self
             .index_lock()
             .iter()
-            .filter(|e| {
-                e.meta.codec == CODEC_RAW
-                    || (e.meta.entry_count as usize) < self.config.merge_target_entries
-            })
+            .filter(|e| e.meta.codec == CODEC_RAW || self.merge_target().admits(&e.meta))
             .copied()
             .collect();
         if candidates.is_empty() {

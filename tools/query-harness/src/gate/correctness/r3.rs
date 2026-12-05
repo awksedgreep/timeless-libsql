@@ -169,6 +169,8 @@ fn complete_lifecycle(extension: &Path, temporary: &Path) -> Result<()> {
         ("table".into(), "logs".into()),
         ("table".into(), "logs_blocks".into()),
         ("table".into(), "logs_terms".into()),
+        // Per-block decoded sizes optimize() plans by (#312).
+        ("table".into(), "logs_block_sizes".into()),
         ("table".into(), "logs_meta".into()),
         ("index".into(), "logs_blocks_ts".into()),
         ("table".into(), "traces".into()),
@@ -177,6 +179,7 @@ fn complete_lifecycle(extension: &Path, temporary: &Path) -> Result<()> {
         ("table".into(), "traces_trace_blocks".into()),
         ("table".into(), "traces_duration_bounds".into()),
         ("table".into(), "traces_attribute_blooms".into()),
+        ("table".into(), "traces_block_sizes".into()),
         ("table".into(), "traces_meta".into()),
         ("index".into(), "traces_blocks_ts".into()),
         // Observability schema companions (#20): the install hook adds

@@ -590,6 +590,7 @@ pub fn encode_span_block(
         ts_max,
         entry_count: n as u32,
         codec,
+        raw_bytes: entries.iter().map(SpanEntry::raw_ingest_bytes).sum(),
     };
     Ok((out, meta))
 }

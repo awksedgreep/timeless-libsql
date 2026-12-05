@@ -192,6 +192,78 @@ pub struct BlockMeta {
     /// rejected before payload decode, so an older extension cannot silently
     /// reinterpret a rich block.
     pub codec: u8,
+    /// Decoded size of the block's entries (`LogEntry::raw_ingest_bytes`,
+    /// `SpanEntry::raw_ingest_bytes`), which optimize() bounds merges by
+    /// (#312). 0 = unknown: a block written before the shadow column
+    /// existed, planned by its entry count alone.
+    pub raw_bytes: u64,
+}
+
+/// True while a compressed block is still a merge source: below the merge
+/// target in entries and, when its size is known, in decoded bytes.
+/// `target_bytes` 0 disables the byte bound. The shadow stores count
+/// optimize-source totals with this same test (#312).
+pub fn below_merge_target(meta: &BlockMeta, target_entries: usize, target_bytes: u64) -> bool {
+    (meta.entry_count as usize) < target_entries
+        && (target_bytes == 0 || meta.raw_bytes < target_bytes)
+}
+
+/// optimize()'s merge target in both dimensions (#312). A block or group's
+/// weight is its size relative to the target in whichever dimension is
+/// fuller, on the common scale `entries * target_bytes` vs
+/// `bytes * target_entries`; with every size unknown (0) the rules reduce
+/// to the historical entry-count ones.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MergeTarget {
+    pub entries: usize,
+    /// 0 disables the byte bound.
+    pub bytes: u64,
+}
+
+impl MergeTarget {
+    pub fn admits(self, meta: &BlockMeta) -> bool {
+        below_merge_target(meta, self.entries, self.bytes)
+    }
+
+    pub fn weight(self, entries: u64, bytes: u64) -> u128 {
+        let by_entries = u128::from(entries) * u128::from(self.bytes.max(1));
+        let by_bytes = if self.bytes == 0 {
+            0
+        } else {
+            u128::from(bytes) * self.entries as u128
+        };
+        by_entries.max(by_bytes)
+    }
+
+    pub fn meta_weight(self, meta: &BlockMeta) -> u128 {
+        self.weight(u64::from(meta.entry_count), meta.raw_bytes)
+    }
+
+    /// A raw-compression group stays within the target itself.
+    pub fn holds_raw(self, entries: usize, bytes: u64) -> bool {
+        entries <= self.entries && (self.bytes == 0 || bytes <= self.bytes)
+    }
+
+    /// A compressed merge may overshoot the target by a quarter, so two
+    /// half-full tiers whose sum lands just above it still combine.
+    pub fn holds_merge(self, entries: usize, bytes: u64) -> bool {
+        entries <= self.entries.saturating_add(self.entries.div_ceil(4))
+            && (self.bytes == 0 || bytes <= self.bytes.saturating_add(self.bytes.div_ceil(4)))
+    }
+
+    /// The amplification guard: a merged block must be at least half the
+    /// target and at least double its largest source.
+    pub fn filled<'a>(self, sources: impl IntoIterator<Item = &'a BlockMeta>) -> bool {
+        let (mut entries, mut bytes, mut largest) = (0u64, 0u64, 0u128);
+        for meta in sources {
+            entries = entries.saturating_add(u64::from(meta.entry_count));
+            bytes = bytes.saturating_add(meta.raw_bytes);
+            largest = largest.max(self.meta_weight(meta));
+        }
+        let weight = self.weight(entries, bytes);
+        weight.saturating_mul(2) >= self.weight(self.entries as u64, 0)
+            && weight >= largest.saturating_mul(2)
+    }
 }
 
 /// Persisted accounting maintained by SQL-backed block stores. Keeping these

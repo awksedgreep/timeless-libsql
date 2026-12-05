@@ -47,6 +47,7 @@ pub(crate) fn ddl(database: &str, table: &str) -> String {
     let blocks_index = sql_ident::qualified_shadow(database, table, "blocks_ts");
     let terms = sql_ident::qualified_shadow(database, table, "terms");
     let meta = sql_ident::qualified_shadow(database, table, "meta");
+    let sizes = block_sizes_ddl(database, table);
     format!(
         r#"
 CREATE TABLE IF NOT EXISTS {blocks} (
@@ -63,6 +64,7 @@ CREATE TABLE IF NOT EXISTS {terms} (
   block_id INTEGER NOT NULL,
   PRIMARY KEY(term, block_id)
 ) WITHOUT ROWID;
+{sizes}
 CREATE TABLE IF NOT EXISTS {meta} (k TEXT PRIMARY KEY, v BLOB);
 INSERT OR IGNORE INTO {meta}(k, v) VALUES
   ('stats_disk_entries', 0),
@@ -75,13 +77,80 @@ INSERT OR IGNORE INTO {meta}(k, v) VALUES
     )
 }
 
+/// The per-block decoded-size side table both log and trace stores keep
+/// (#312). A row exists only for a block whose size is known; a missing
+/// row (a block written before the table existed) means unknown, planned
+/// by entry count alone. It is separate from `_blocks` because a column
+/// added there sits after the payload blob, and scan() would walk every
+/// payload's overflow pages to read it at each connect.
+pub(crate) fn block_sizes_ddl(database: &str, table: &str) -> String {
+    let sizes = sql_ident::qualified_shadow(database, table, "block_sizes");
+    format!(
+        "CREATE TABLE IF NOT EXISTS {sizes} (\
+           block_id INTEGER PRIMARY KEY,\
+           raw_bytes INTEGER NOT NULL CHECK(raw_bytes > 0)\
+         ) WITHOUT ROWID;"
+    )
+}
+
+/// Add the block-size table to a table created by an older extension
+/// (`timeless_upgrade`).
+pub(crate) fn ensure_block_sizes_table(
+    conn: &Connection,
+    database: &str,
+    table: &str,
+) -> rusqlite::Result<()> {
+    conn.execute_batch(&block_sizes_ddl(database, table))
+}
+
+/// Refuse a legacy table without the block-size table with upgrade
+/// guidance; `blocks` keeps SQLite's own "no such table" for a name that
+/// was never a timeless table.
+pub(crate) fn require_block_sizes(
+    conn: &Connection,
+    database: &str,
+    table: &str,
+) -> rusqlite::Result<()> {
+    let blocks = sql_ident::qualified_shadow(database, table, "blocks");
+    let sizes = sql_ident::qualified_shadow(database, table, "block_sizes");
+    conn.prepare(&format!("SELECT 1 FROM {blocks} LIMIT 0"))?;
+    conn.prepare(&format!("SELECT block_id FROM {sizes} LIMIT 0"))
+        .map_err(|_| {
+            rusqlite::Error::ModuleError(format!(
+                "{database}.{table} requires a legacy schema upgrade; run \
+                 SELECT timeless_upgrade('{database}.{table}') on a writable connection"
+            ))
+        })?;
+    Ok(())
+}
+
+/// Record a block's decoded size; 0 (unknown) writes no row.
+pub(crate) fn insert_block_size(
+    conn: &Connection,
+    insert_size_sql: &str,
+    id: i64,
+    raw_bytes: u64,
+) -> Result<(), String> {
+    if raw_bytes == 0 {
+        return Ok(());
+    }
+    let raw_bytes = i64::try_from(raw_bytes)
+        .map_err(|_| format!("block {id} decoded size exceeds i64::MAX"))?;
+    conn.prepare_cached(insert_size_sql)
+        .map_err(|e| format!("prepare block-size insert failed: {e}"))?
+        .execute(params![id, raw_bytes])
+        .map_err(|e| format!("block-size insert for block {id} failed: {e}"))?;
+    Ok(())
+}
+
 /// Statements to remove the shadow tables again (vtab xDestroy).
 pub(crate) fn drop_ddl(database: &str, table: &str) -> String {
     let blocks = sql_ident::qualified_shadow(database, table, "blocks");
     let terms = sql_ident::qualified_shadow(database, table, "terms");
     let meta = sql_ident::qualified_shadow(database, table, "meta");
+    let sizes = sql_ident::qualified_shadow(database, table, "block_sizes");
     format!(
-        r#"DROP TABLE IF EXISTS {blocks}; DROP TABLE IF EXISTS {terms}; DROP TABLE IF EXISTS {meta};"#
+        r#"DROP TABLE IF EXISTS {blocks}; DROP TABLE IF EXISTS {terms}; DROP TABLE IF EXISTS {sizes}; DROP TABLE IF EXISTS {meta};"#
     )
 }
 
@@ -110,6 +179,10 @@ pub(crate) struct ShadowBlockStore {
     /// list (ids are i64s we produced ourselves — injection-safe).
     delete_blocks_prefix: String,
     delete_terms_prefix: String,
+    /// The per-block decoded sizes optimize() plans by (#312).
+    insert_size_sql: String,
+    delete_sizes_prefix: String,
+    sizes_table: String,
     purge_term_prefix_sql: String,
     blocks_table: String,
     terms_table: String,
@@ -125,6 +198,7 @@ impl ShadowBlockStore {
         let blocks = sql_ident::qualified_shadow(database, table, "blocks");
         let terms = sql_ident::qualified_shadow(database, table, "terms");
         let meta = sql_ident::qualified_shadow(database, table, "meta");
+        let sizes = sql_ident::qualified_shadow(database, table, "block_sizes");
         ShadowBlockStore {
             insert_block_sql: format!(
                 "INSERT INTO {blocks} (ts_min, ts_max, entry_count, codec, data) \
@@ -138,7 +212,14 @@ impl ShadowBlockStore {
             read_sql: format!("SELECT data FROM {blocks} WHERE id = ?1"),
             // scan() runs at every xConnect and needs metadata only —
             // never the payload blobs.
-            scan_sql: format!("SELECT id, ts_min, ts_max, entry_count, codec FROM {blocks}"),
+            scan_sql: format!(
+                "SELECT b.id, b.ts_min, b.ts_max, b.entry_count, b.codec, \
+                        COALESCE(s.raw_bytes, 0) \
+                 FROM {blocks} b LEFT JOIN {sizes} s ON s.block_id = b.id"
+            ),
+            insert_size_sql: format!("INSERT INTO {sizes} (block_id, raw_bytes) VALUES (?1, ?2)"),
+            delete_sizes_prefix: format!("DELETE FROM {sizes} WHERE block_id IN ("),
+            sizes_table: sizes.clone(),
             stats_counter_sql: format!(
                 "SELECT (SELECT CAST(v AS INTEGER) FROM {meta} WHERE k='stats_disk_entries'), \
                         (SELECT CAST(v AS INTEGER) FROM {meta} WHERE k='stats_block_bytes'), \
@@ -151,12 +232,14 @@ impl ShadowBlockStore {
                 "SELECT COALESCE(SUM(entry_count),0), \
                         COALESCE(SUM(length(data)),0), \
                         COALESCE(SUM(CASE WHEN codec IN (1,6) THEN length(data) ELSE 0 END),0), \
-                        COALESCE(SUM(CASE WHEN codec IN (1,6) OR entry_count < {target} \
+                        COALESCE(SUM(CASE WHEN codec IN (1,6) OR (entry_count < {target} AND COALESCE(s.raw_bytes,0) < {target_bytes}) \
                                           THEN entry_count ELSE 0 END),0), \
-                        COALESCE(SUM(CASE WHEN codec IN (1,6) OR entry_count < {target} \
+                        COALESCE(SUM(CASE WHEN codec IN (1,6) OR (entry_count < {target} AND COALESCE(s.raw_bytes,0) < {target_bytes}) \
                                           THEN length(data) ELSE 0 END),0), \
-                        (SELECT COUNT(*) FROM {terms}) FROM {blocks}",
+                        (SELECT COUNT(*) FROM {terms}) \
+                 FROM {blocks} b LEFT JOIN {sizes} s ON s.block_id = b.id",
                 target = crate::logs_vtab::MERGE_TARGET_ENTRIES,
+                target_bytes = crate::logs_vtab::MERGE_TARGET_BYTES,
             ),
             initialize_stats_sql: format!(
                 "INSERT OR IGNORE INTO {meta}(k,v) VALUES \
@@ -291,8 +374,12 @@ impl ShadowBlockStore {
         let bytes = i64::try_from(block.data.len())
             .map_err(|_| "log block bytes exceed i64::MAX".to_string())?;
         let raw = is_raw_codec(block.meta.codec);
-        let optimize_source =
-            raw || (block.meta.entry_count as usize) < crate::logs_vtab::MERGE_TARGET_ENTRIES;
+        let optimize_source = raw
+            || timeless_core::blocks::below_merge_target(
+                &block.meta,
+                crate::logs_vtab::MERGE_TARGET_ENTRIES,
+                crate::logs_vtab::MERGE_TARGET_BYTES,
+            );
         let terms = i64::try_from(block.terms.len())
             .map_err(|_| "log term count exceeds i64::MAX".to_string())?;
         Ok([
@@ -309,13 +396,16 @@ impl ShadowBlockStore {
         let sql = format!(
             "SELECT COALESCE(SUM(entry_count),0), COALESCE(SUM(length(data)),0), \
                     COALESCE(SUM(CASE WHEN codec IN (1,6) THEN length(data) ELSE 0 END),0), \
-                    COALESCE(SUM(CASE WHEN codec IN (1,6) OR entry_count < {target} \
+                    COALESCE(SUM(CASE WHEN codec IN (1,6) OR (entry_count < {target} AND COALESCE(s.raw_bytes,0) < {target_bytes}) \
                                       THEN entry_count ELSE 0 END),0), \
-                    COALESCE(SUM(CASE WHEN codec IN (1,6) OR entry_count < {target} \
+                    COALESCE(SUM(CASE WHEN codec IN (1,6) OR (entry_count < {target} AND COALESCE(s.raw_bytes,0) < {target_bytes}) \
                                       THEN length(data) ELSE 0 END),0), \
                     (SELECT COUNT(*) FROM {terms} WHERE block_id IN ({ids})) \
-             FROM {blocks} WHERE id IN ({ids})",
+             FROM {blocks} b LEFT JOIN {sizes} s ON s.block_id = b.id \
+             WHERE b.id IN ({ids})",
             target = crate::logs_vtab::MERGE_TARGET_ENTRIES,
+            target_bytes = crate::logs_vtab::MERGE_TARGET_BYTES,
+            sizes = self.sizes_table,
             terms = self.terms_table,
             blocks = self.blocks_table,
         );
@@ -352,6 +442,7 @@ impl ShadowBlockStore {
         // `id INTEGER PRIMARY KEY` aliases the rowid, so
         // last_insert_rowid() IS the id we just wrote.
         let id = conn.last_insert_rowid();
+        insert_block_size(conn, &self.insert_size_sql, id, block.meta.raw_bytes)?;
 
         let inserted_terms = self.insert_terms(conn, &block.terms, id)?;
         let mut delta = Self::block_delta(block)?;
@@ -410,6 +501,8 @@ impl ShadowBlockStore {
         let removed = self.selected_storage_stats(conn, &list)?;
         conn.execute(&format!("{}{})", self.delete_terms_prefix, list), [])
             .map_err(|e| format!("term delete failed: {e}"))?;
+        conn.execute(&format!("{}{})", self.delete_sizes_prefix, list), [])
+            .map_err(|e| format!("block-size delete failed: {e}"))?;
         conn.execute(&format!("{}{})", self.delete_blocks_prefix, list), [])
             .map_err(|e| format!("block delete failed: {e}"))?;
         self.adjust_storage_stats(conn, removed.map(|value| -value))?;
@@ -529,6 +622,7 @@ impl BlockStore for ShadowBlockStore {
                         ts_max: r.get(2)?,
                         entry_count: r.get::<_, i64>(3)? as u32,
                         codec: r.get::<_, i64>(4)? as u8,
+                        raw_bytes: r.get::<_, i64>(5)?.max(0) as u64,
                     },
                     BlockLoc { id: r.get(0)? },
                 ))
@@ -586,6 +680,9 @@ impl BlockStore for ShadowBlockStore {
                         ts_max: r.get(2)?,
                         entry_count: r.get::<_, i64>(3)? as u32,
                         codec: r.get::<_, i64>(4)? as u8,
+                        // Queries never plan merges; only scan() feeds
+                        // the optimize index.
+                        raw_bytes: 0,
                     },
                 ))
             })
@@ -683,5 +780,116 @@ impl BlockStore for ShadowBlockStore {
         stmt.query_row([key], |r| r.get::<_, Vec<u8>>(0))
             .optional()
             .map_err(|e| format!("meta load ({key:?}) failed: {e}"))
+    }
+}
+
+#[cfg(all(test, feature = "embedded"))]
+mod block_size_tests {
+    use rusqlite::Connection;
+
+    /// Both stores record each block's decoded size in `_block_sizes`,
+    /// drop it with the block, and a table without it is refused until
+    /// `timeless_upgrade` adds it (#312).
+    #[test]
+    fn block_sizes_follow_blocks_and_legacy_tables_upgrade() {
+        let path = std::env::temp_dir().join(format!(
+            "timeless-block-sizes-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let open = || {
+            let db = Connection::open(&path).unwrap();
+            crate::register_telemetry(&db).unwrap();
+            db
+        };
+        let db = open();
+        db.execute_batch(
+            "CREATE VIRTUAL TABLE logs USING timeless_logs;
+             CREATE VIRTUAL TABLE traces USING timeless_traces;",
+        )
+        .unwrap();
+        for batch in 0..3 {
+            db.execute_batch(&format!(
+                "INSERT INTO logs(ts, level, message) VALUES ({b}, 'info', 'm{b}'), ({b}+1, 'info', 'n{b}');
+                 INSERT INTO logs(logs) VALUES ('flush');
+                 INSERT INTO traces(trace_id, span_id, name, service, start_ts, duration_ns)
+                   VALUES (printf('%032x', {b}+1), printf('%016x', {b}+1), 'op', 'svc', {b}, 1);
+                 INSERT INTO traces(traces) VALUES ('flush');",
+                b = batch * 10
+            ))
+            .unwrap();
+        }
+        let count = |db: &Connection, sql: &str| -> i64 {
+            db.query_row(sql, [], |row| row.get(0)).unwrap()
+        };
+        let sized = |db: &Connection, table: &str| {
+            (
+                count(db, &format!("SELECT count(*) FROM {table}_blocks")),
+                count(
+                    db,
+                    &format!(
+                        "SELECT count(*) FROM {table}_blocks b \
+                         JOIN {table}_block_sizes s ON s.block_id = b.id"
+                    ),
+                ),
+                count(db, &format!("SELECT count(*) FROM {table}_block_sizes")),
+            )
+        };
+        for table in ["logs", "traces"] {
+            let (blocks, matched, rows) = sized(&db, table);
+            assert_eq!((blocks, matched, rows), (3, 3, 3), "{table}");
+            db.execute_batch(&format!("INSERT INTO {table}({table}) VALUES ('optimize')"))
+                .unwrap();
+            let (blocks, matched, rows) = sized(&db, table);
+            assert!(blocks >= 1, "{table}");
+            assert_eq!((matched, rows), (blocks, blocks), "{table} after optimize");
+        }
+        assert_eq!(count(&db, "SELECT count(*) FROM logs"), 6);
+        assert_eq!(count(&db, "SELECT count(*) FROM traces"), 3);
+
+        // A table from before the size table: refused, then upgraded.
+        db.execute_batch(
+            "DROP TABLE logs_block_sizes;
+             DROP TABLE traces_block_sizes;",
+        )
+        .unwrap();
+        drop(db);
+        let db = open();
+        for table in ["logs", "traces"] {
+            let error = db
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("timeless_upgrade"), "{table}: {error}");
+        }
+        drop(db);
+        let db = open();
+        for table in ["logs", "traces"] {
+            db.query_row(&format!("SELECT timeless_upgrade('{table}')"), [], |row| {
+                row.get::<_, String>(0)
+            })
+            .unwrap();
+        }
+        drop(db);
+        let db = open();
+        assert_eq!(count(&db, "SELECT count(*) FROM logs"), 6);
+        assert_eq!(count(&db, "SELECT count(*) FROM traces"), 3);
+        // Legacy blocks have no size row; new ones get one.
+        db.execute_batch(
+            "INSERT INTO logs(ts, level, message) VALUES (100, 'info', 'late');
+             INSERT INTO logs(logs) VALUES ('flush');",
+        )
+        .unwrap();
+        assert_eq!(count(&db, "SELECT count(*) FROM logs_block_sizes"), 1);
+        assert_eq!(count(&db, "SELECT count(*) FROM logs"), 7);
+        drop(db);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
     }
 }

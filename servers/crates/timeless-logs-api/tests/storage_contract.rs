@@ -289,3 +289,46 @@ async fn a_failed_write_does_not_stop_the_writer() {
     );
     storage.shutdown().await.unwrap();
 }
+
+/// A database from before the block-size table (#312) boots: the writer
+/// runs `timeless_upgrade` before the table is opened.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TIMELESS_EXT_TEST_PATH pointing at libtimeless_ext"]
+async fn a_database_without_block_sizes_is_upgraded_at_start() {
+    use timeless_logs_api::LogEntry;
+    let extension = std::env::var("TIMELESS_EXT_TEST_PATH")
+        .expect("TIMELESS_EXT_TEST_PATH must point at libtimeless_ext");
+    let temp = tempfile::tempdir().unwrap();
+    let database = temp.path().join("logs.db");
+    let storage = Storage::start(database.clone(), extension.clone().into(), 1, 8).unwrap();
+    storage
+        .ingest(vec![LogEntry {
+            ts: 1_700_000_000_000_000,
+            level: 1,
+            severity: "info".into(),
+            message: "before".into(),
+            metadata_json: "{}".into(),
+        }])
+        .await
+        .unwrap();
+    storage.flush().await.unwrap();
+    storage.shutdown().await.unwrap();
+    drop(storage);
+    Connection::open(&database)
+        .unwrap()
+        .execute_batch("DROP TABLE logs_block_sizes")
+        .unwrap();
+
+    let storage = Storage::start(database.clone(), extension.into(), 1, 8).unwrap();
+    assert_eq!(storage.stats().await.unwrap().total_entries, 1);
+    storage.shutdown().await.unwrap();
+    let tables: i64 = Connection::open(&database)
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE name = 'logs_block_sizes'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(tables, 1);
+}

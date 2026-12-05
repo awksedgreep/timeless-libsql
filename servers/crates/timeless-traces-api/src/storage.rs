@@ -1565,6 +1565,26 @@ fn open_connection(
              {create}"
         ))
         .map_err(|error| format!("initialize traces database: {error}"))?;
+        // Additive shadow-schema upgrades for a database made by an older
+        // extension (the block-size table, #312): the table refuses to open
+        // without them, and the writer runs before any reader. Idempotent.
+        // Only for an existing virtual table; a plain table named `traces` is
+        // left to the capability check below.
+        let timeless_table: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema \
+                 WHERE type = 'table' AND name = 'traces' \
+                 AND sql LIKE 'CREATE VIRTUAL TABLE%')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| format!("inspect traces shadow schema: {error}"))?;
+        if timeless_table {
+            conn.query_row("SELECT timeless_upgrade('traces')", [], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(|error| format!("upgrade traces shadow schema: {error}"))?;
+        }
         apply_schema_ledger(&conn, spec, &capabilities)?;
     } else {
         require_current_schema(&conn, spec.signal)?;
