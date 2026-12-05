@@ -408,7 +408,9 @@ pub(crate) fn register(db: &Connection, query_reports: Arc<LogQueryReportState>)
     const ROLLUP: Module<RollupTab> = Module::eponymous_only_module();
     db.create_module(c"timeless_rollup", &ROLLUP, None::<()>)?;
     const ROLLUP_BATCHES: Module<RollupBatchTab> = Module::eponymous_only_module();
+    const ROLLUP_PLAN: Module<RollupPlanTab> = Module::eponymous_only_module();
     db.create_module(c"timeless_rollup_batches", &ROLLUP_BATCHES, None::<()>)?;
+    db.create_module(c"timeless_rollup_plan", &ROLLUP_PLAN, None::<()>)?;
     const LOG_BUCKETS: Module<LogBucketsTab> = Module::eponymous_only_module();
     db.create_module(c"timeless_log_buckets", &LOG_BUCKETS, None::<()>)?;
     const LOG_COUNT: Module<LogCountTab> = Module::eponymous_only_module();
@@ -3320,6 +3322,134 @@ unsafe impl VTabCursor for RollupBatchCursor<'_> {
                 ctx.set_result(&json)
             }
             2 => ctx.set_result(buckets),
+            _ => ctx.set_result(&rusqlite::types::Null),
+        }
+    }
+
+    fn rowid(&self) -> Result<i64> {
+        Ok(self.pos as i64)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// timeless_rollup_plan — whether a tier's stored rollups can answer a window
+// ---------------------------------------------------------------------------
+
+/// One row per selected series with rollup chunks at `resolution` that
+/// overlap `[start, stop]`: how many buckets they hold, the span they cover
+/// (within it a bucket without a stored aggregate held no sample when it was
+/// rolled up), and `late`, 1 when a raw write stored after the bucket was
+/// rolled up overlaps the window, so the stored aggregate is stale. Chunk
+/// metadata only, read from the same selection `timeless_rollup_batches`
+/// makes; it is what a reader needs to choose a tier without opening the
+/// table's shadow tables.
+#[repr(C)]
+pub(crate) struct RollupPlanTab {
+    base: ffi::sqlite3_vtab,
+    db: *mut ffi::sqlite3,
+}
+
+unsafe impl<'vtab> VTab<'vtab> for RollupPlanTab {
+    type Aux = ();
+    type Cursor = RollupPlanCursor<'vtab>;
+
+    fn connect(
+        db: &mut VTabConnection,
+        _aux: Option<&()>,
+        _module_name: &[u8],
+        _database_name: &[u8],
+        _table_name: &[u8],
+        _args: &[&[u8]],
+    ) -> Result<(Cow<'static, CStr>, Self)> {
+        let handle = unsafe { db.handle() };
+        db.config(VTabConfig::Innocuous)?;
+        Ok((
+            Cow::Borrowed(
+                c"CREATE TABLE x(series_id INTEGER, buckets INTEGER, covered_from INTEGER, \
+                            covered_to INTEGER, late INTEGER, \
+                            tbl HIDDEN, metric HIDDEN, filter HIDDEN, resolution HIDDEN, \
+                            start HIDDEN, stop HIDDEN)",
+            ),
+            RollupPlanTab {
+                base: ffi::sqlite3_vtab::default(),
+                db: handle,
+            },
+        ))
+    }
+
+    fn best_index(&self, info: &mut IndexInfo) -> Result<bool> {
+        best_index_args_with_series_id(info, 5, ROLLUP_BATCH_ARGS.len() as c_int, Some(0))
+    }
+
+    fn open(&mut self) -> Result<RollupPlanCursor<'vtab>> {
+        Ok(RollupPlanCursor {
+            base: ffi::sqlite3_vtab_cursor::default(),
+            db: self.db,
+            rows: Vec::new(),
+            pos: 0,
+            phantom: PhantomData,
+        })
+    }
+}
+
+#[repr(C)]
+pub(crate) struct RollupPlanCursor<'vtab> {
+    base: ffi::sqlite3_vtab_cursor,
+    db: *mut ffi::sqlite3,
+    rows: Vec<timeless_core::RollupPlanRow>,
+    pos: usize,
+    phantom: PhantomData<&'vtab RollupPlanTab>,
+}
+
+unsafe impl VTabCursor for RollupPlanCursor<'_> {
+    fn filter(&mut self, idx_num: c_int, _idx_str: Option<&str>, args: &Filters<'_>) -> Result<()> {
+        const M: &str = "timeless_rollup_plan";
+        let ka = decode_args(M, ROLLUP_BATCH_ARGS, ROLLUP_BATCH_REQUIRED, idx_num, args)?;
+
+        let _bind = DbGuard::bind(self.db);
+        let shared: Arc<SharedEngine<Engine>> =
+            MetricsTab::shared_engine_for(self.db, &ka.database, &ka.table)?;
+        metrics_read(&shared, self.db, &ka.table)?;
+        shared
+            .engine
+            .refresh_authoritative_state()
+            .map_err(module_err)?;
+
+        let candidates = batch_candidates(
+            &shared.engine,
+            &ka.metric,
+            &ka.filter,
+            &ka.matchers,
+            ka.series_selection,
+        )?;
+        self.rows = shared
+            .engine
+            .rollup_plan(&candidates.ids, ka.width, ka.start, ka.stop)
+            .map_err(module_err)?;
+        self.pos = 0;
+        Ok(())
+    }
+
+    fn next(&mut self) -> Result<()> {
+        self.pos += 1;
+        Ok(())
+    }
+
+    fn eof(&self) -> bool {
+        self.pos >= self.rows.len()
+    }
+
+    fn column(&self, ctx: &mut Context, col: c_int) -> Result<()> {
+        let row = self
+            .rows
+            .get(self.pos)
+            .ok_or_else(|| module_err("timeless_rollup_plan: cursor past end".into()))?;
+        match col {
+            0 => ctx.set_result(&row.series_id),
+            1 => ctx.set_result(&i64::try_from(row.buckets).unwrap_or(i64::MAX)),
+            2 => ctx.set_result(&row.covered_from),
+            3 => ctx.set_result(&row.covered_to),
+            4 => ctx.set_result(&i64::from(row.late)),
             _ => ctx.set_result(&rusqlite::types::Null),
         }
     }

@@ -5,7 +5,7 @@ use crate::store::{
 
 use crate::rollup::{decode_rollup_payload, encode_rollup_payload};
 use crate::rollup::{rollup_buckets, RollupBucket, RollupTier};
-use crate::store::{EncodedRollupChunk, SeriesSpan, StoredRollupChunk};
+use crate::store::{EncodedRollupChunk, RollupLateMark, SeriesSpan, StoredRollupChunk};
 use dashmap::DashMap;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -882,6 +882,15 @@ pub struct Engine {
     /// eleven sweeps in twelve of an hourly tier at a five-minute sweep,
     /// every group is as the last plan left it.
     rollup_merge_due: AtomicBool,
+    /// Per rollup resolution, at least the newest coverage end any series
+    /// has at that tier (`None` when the store holds no rollup there), as
+    /// far as this process knows: loaded on first need, raised by every
+    /// rollup write, and forgotten when someone else writes. Only a raw
+    /// chunk that begins at or below it can land in rolled buckets, so the
+    /// write path checks a series' own watermark for those chunks alone.
+    /// An upper bound is all that correctness needs: a rollback that
+    /// leaves it high only costs a precise check that finds nothing.
+    rollup_frontier: Mutex<HashMap<i64, Option<i64>>>,
     /// F2 retention window in NATIVE ts units; 0 = disabled. Set from
     /// the persisted table argument after construction (idempotent —
     /// every connection loads the same _meta value).
@@ -1370,6 +1379,179 @@ impl Engine {
             .iter()
             .map(|series_id| by_series.get(series_id).cloned().unwrap_or_default())
             .collect())
+    }
+
+    /// The rolled frontier of each of `resolutions` (see the field), loading
+    /// those not yet known from the store. Never called with an engine lock
+    /// held: the load reads the store.
+    fn rollup_frontiers(&self, resolutions: &[i64]) -> EngineResult<HashMap<i64, Option<i64>>> {
+        let mut known = self
+            .rollup_frontier
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        let missing: Vec<i64> = resolutions
+            .iter()
+            .copied()
+            .filter(|resolution| !known.contains_key(resolution))
+            .collect();
+        if missing.is_empty() {
+            return Ok(known);
+        }
+        let mut loaded = Vec::with_capacity(missing.len());
+        for resolution in missing {
+            let end = self
+                .store
+                .rollup_coverage_end(resolution)
+                .map_err(|err| format!("rollup frontier read failed: {err}"))?;
+            loaded.push((resolution, end));
+        }
+        let mut frontier = self
+            .rollup_frontier
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        for (resolution, end) in loaded {
+            // A rollup written meanwhile raised it past what was read.
+            let entry = frontier.entry(resolution).or_insert(end);
+            *entry = (*entry).max(end);
+            known.insert(resolution, *entry);
+        }
+        Ok(known)
+    }
+
+    /// Rollup chunks were written: their tiers are rolled at least this far.
+    fn raise_rollup_frontier(&self, chunks: &[EncodedRollupChunk]) {
+        let mut frontier = self
+            .rollup_frontier
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        for chunk in chunks {
+            // Only a tier already loaded is raised: one not yet loaded reads
+            // the store, these rows included, when it is first needed.
+            if let Some(end) = frontier.get_mut(&chunk.resolution) {
+                *end = (*end).max(Some(chunk.max_ts));
+            }
+        }
+    }
+
+    /// Someone else may have rolled any tier further: read it again.
+    fn forget_rollup_frontier(&self) {
+        self.rollup_frontier
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
+    }
+
+    /// Record which of `chunks`, just stored, landed in buckets a rollup
+    /// tier has already rolled. Rollups are never re-rolled, so for each
+    /// such series and tier the stored aggregate no longer describes the
+    /// raw samples; readers that consult the marks answer from raw there.
+    ///
+    /// Only new raw data comes here: a compaction's replacement chunks hold
+    /// the points they replace and never do. Cheap on the write path: a
+    /// chunk beginning after its tier's frontier cannot be late, and a
+    /// flush of in-order data begins after it; the rest are checked against
+    /// their own series' watermarks. The marks ride the host transaction
+    /// with the chunks.
+    fn note_late_raw(&self, chunks: &[EncodedChunk]) -> EngineResult<()> {
+        if chunks.is_empty() {
+            return Ok(());
+        }
+        let resolutions = self.rollup_resolutions();
+        if resolutions.is_empty() {
+            return Ok(());
+        }
+        let frontiers = self.rollup_frontiers(&resolutions)?;
+        let mut marks = Vec::new();
+        for resolution in resolutions {
+            let Some(Some(frontier)) = frontiers.get(&resolution).copied() else {
+                continue;
+            };
+            let candidates: Vec<&EncodedChunk> = chunks
+                .iter()
+                .filter(|chunk| chunk.min_ts <= frontier)
+                .collect();
+            if candidates.is_empty() {
+                continue;
+            }
+            let mut ids: Vec<i64> = candidates.iter().map(|chunk| chunk.series_id).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            let watermarks = self.rollup_watermarks(resolution, &ids)?;
+            for chunk in candidates {
+                if let Some(&watermark) = watermarks.get(&chunk.series_id) {
+                    if chunk.min_ts <= watermark {
+                        marks.push(RollupLateMark {
+                            series_id: chunk.series_id,
+                            resolution,
+                            min_ts: chunk.min_ts,
+                            max_ts: chunk.max_ts.min(watermark),
+                        });
+                    }
+                }
+            }
+        }
+        if marks.is_empty() {
+            return Ok(());
+        }
+        self.store
+            .record_rollup_late(&marks)
+            .map_err(|err| format!("late raw write record failed: {err}"))
+    }
+
+    /// What a reader needs to decide whether `resolution`'s stored rollups
+    /// can answer `[start, stop]` for `series_ids`: per series that has a
+    /// rollup chunk overlapping the window, how many buckets those chunks
+    /// hold, the span they cover, and whether a late raw write overlapping
+    /// the window has made them stale. Chunk metadata only; no payload is
+    /// read. Series without overlapping rollup chunks are omitted.
+    pub fn rollup_plan(
+        &self,
+        series_ids: &[i64],
+        resolution: i64,
+        start: i64,
+        stop: i64,
+    ) -> EngineResult<Vec<RollupPlanRow>> {
+        if series_ids.is_empty() || start > stop || resolution <= 0 {
+            return Ok(Vec::new());
+        }
+        let metas = self
+            .store
+            .rollup_metas_for(resolution, series_ids, start, stop)
+            .map_err(|err| format!("rollup plan read failed: {err}"))?;
+        let mut rows: Vec<RollupPlanRow> = Vec::new();
+        for chunk in metas {
+            match rows.last_mut() {
+                Some(row) if row.series_id == chunk.series_id => {
+                    row.buckets = row
+                        .buckets
+                        .saturating_add(u64::from(chunk.meta.point_count));
+                    row.covered_from = row.covered_from.min(chunk.meta.min_ts);
+                    row.covered_to = row.covered_to.max(chunk.meta.max_ts);
+                }
+                _ => rows.push(RollupPlanRow {
+                    series_id: chunk.series_id,
+                    buckets: u64::from(chunk.meta.point_count),
+                    covered_from: chunk.meta.min_ts,
+                    covered_to: chunk.meta.max_ts,
+                    late: false,
+                }),
+            }
+        }
+        if rows.is_empty() {
+            return Ok(rows);
+        }
+        let ids: Vec<i64> = rows.iter().map(|row| row.series_id).collect();
+        let late: HashSet<i64> = self
+            .store
+            .rollup_late_series(resolution, &ids, start, stop)
+            .map_err(|err| format!("late raw write read failed: {err}"))?
+            .into_iter()
+            .collect();
+        for row in &mut rows {
+            row.late = late.contains(&row.series_id);
+        }
+        Ok(rows)
     }
 
     /// The newest coverage end of each of `series_ids`' rollup chunks at
@@ -2088,6 +2270,7 @@ impl Engine {
             rollup_cycle_done_sweep: AtomicU64::new(0),
             rollup_merge_plan: Mutex::new(RollupMergePlan::default()),
             rollup_merge_due: AtomicBool::new(true),
+            rollup_frontier: Mutex::new(HashMap::new()),
             retention_native: AtomicI64::new(0),
             retention_floor: AtomicI64::new(i64::MIN),
             raw_ts_upper_bound: AtomicI64::new(i64::MIN),
@@ -2967,6 +3150,7 @@ impl Engine {
     /// Persist one chunk through the store and build its index metadata.
     fn put_single_chunk(&self, cp: &EncodedChunk) -> EngineResult<ChunkMeta> {
         let locs = self.store.put_chunks(std::slice::from_ref(cp))?;
+        self.note_late_raw(std::slice::from_ref(cp))?;
         let loc = locs
             .into_iter()
             .next()
@@ -2988,6 +3172,7 @@ impl Engine {
                 batch.len()
             ));
         }
+        self.note_late_raw(batch)?;
         Ok(batch
             .iter()
             .zip(locs)
@@ -5927,6 +6112,7 @@ impl Engine {
                 batch.len()
             ));
         }
+        self.raise_rollup_frontier(&batch);
 
         let buckets_total: usize = batch.iter().map(|c| c.bucket_count as usize).sum();
         // New pieces to put together.
@@ -6112,7 +6298,15 @@ impl Engine {
         if max_chunks == 0 {
             return (0, self.rollup_totals().0 > 0, Vec::new());
         }
-        self.delete_rollup_rows(None, None, None, max_chunks)
+        let (deleted, more, mut errors) = self.delete_rollup_rows(None, None, None, max_chunks);
+        // Every rollup is gone: the next pass rolls up all the raw samples
+        // there are, late or not.
+        if !more && errors.is_empty() {
+            if let Err(error) = self.store.drop_rollup_late(None) {
+                errors.push(format!("late-write marks: {error}"));
+            }
+        }
+        (deleted, more, errors)
     }
 
     // ── Chunk reading ────────────────────────────────────────────────
@@ -6353,11 +6547,18 @@ impl Engine {
             Ok(locs) => locs,
             Err(error) => return (0, 0, vec![error]),
         };
-        let errors = self.store.delete_chunks(&locs);
+        let mut errors = self.store.delete_chunks(&locs);
         if !locs.is_empty() {
             // A series may have lost its last raw chunk: its rollup pieces
             // are then put together whatever their sizes.
             self.rollup_merge_due.store(true, Ordering::Relaxed);
+        }
+        // A late write's samples before the cutoff are gone: what the
+        // rollup holds of that span is all there is to read.
+        if errors.is_empty() {
+            if let Err(error) = self.store.drop_rollup_late(Some(before_ts)) {
+                errors.push(format!("late-write marks: {error}"));
+            }
         }
         self.chunks_changed();
         (locs.len(), locs.len(), errors)
@@ -6533,8 +6734,10 @@ impl Engine {
         // It may have removed series, and an id been used again.
         self.identities.clear();
         self.chunks_changed();
-        // What it wrote may be work for any tier.
+        // What it wrote may be work for any tier, and may have rolled
+        // any tier further than this process knows.
         self.rollup_unsettle();
+        self.forget_rollup_frontier();
         *self.catalog_gen_lock() = observed;
         Ok(())
     }
@@ -6820,6 +7023,20 @@ pub struct SeriesOverview {
     pub disk_points: u64,
     pub chunks: usize,
     pub buffered: usize,
+}
+
+/// One series' answer from [`Engine::rollup_plan`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RollupPlanRow {
+    pub series_id: i64,
+    /// Buckets held by the series' rollup chunks overlapping the window.
+    pub buckets: u64,
+    /// The span those chunks cover: within it, a bucket without a stored
+    /// aggregate held no sample when it was rolled up.
+    pub covered_from: i64,
+    pub covered_to: i64,
+    /// A late raw write overlapping the window made the rollup stale.
+    pub late: bool,
 }
 
 pub struct EngineInfo {

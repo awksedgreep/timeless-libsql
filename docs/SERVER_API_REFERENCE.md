@@ -318,7 +318,7 @@ parameter. Unknown Prometheus/MetricsQL parameters fail explicitly.
   `/metricsql/api/v1/query_range`. Bounds apply to both routes:
   `max_storage_points` caps decoded points, `max_work_points` caps points
   held, and `max_result_points` caps the answer.
-  An explicit `step` is exact. With `source=auto` (the default), the route may
+  An explicit `step` is exact. With `range_source=auto` (the default), the route may
   use a rollup tier only when it can preserve the requested step and bucket
   alignment; otherwise it uses raw samples. If the result exceeds a query
   limit, the route returns an error and sends no partial result. When `step` is
@@ -326,9 +326,10 @@ parameter. Unknown Prometheus/MetricsQL parameters fail explicitly.
   series, targeting at most
   about 1,000 points per series. It may select a configured, populated rollup
   tier when the window has at least 100 tier buckets and the effective grid
-  fits the result limit. `source=raw` disables tier selection.
-  `source=rollup&resolution=3600` requests a configured tier explicitly;
-  `resolution` is in seconds. With an explicit step, the tier must divide that
+  fits the result limit. `range_source=raw` disables tier selection.
+  `range_source=rollup&rollup_resolution=3600` requests a configured tier
+  explicitly; `rollup_resolution` is in seconds. `source` and `resolution`
+  are ordinary label matchers on this route. With an explicit step, the tier must divide that
   step and the requested start must align with the tier, or the route returns
   an error. Without an explicit step, the effective step may be rounded up to
   a multiple of the tier, and output buckets are aligned to Unix-epoch
@@ -341,9 +342,10 @@ parameter. Unknown Prometheus/MetricsQL parameters fail explicitly.
   stored buckets with raw samples in uncovered windows, including the live
   tail; empty windows remain gaps and zero values remain values. `first` and
   reset-aware `rate` use raw samples because stored rollups lack the data to
-  reproduce them exactly. A late raw write overlapping a stored bucket returns
-  a clear query error until rollup maintenance runs; `source=raw` is available
-  if raw samples are retained. Inferred raw output also reports `source` and
+  reproduce them exactly. Rollups are never re-rolled, so a raw sample written
+  after its bucket was rolled up leaves that bucket stale: by default such a
+  window is answered from raw samples instead, and an explicit
+  `range_source=rollup` request over it returns a 400 error. Inferred raw output also reports `source` and
   `effective_step`. Rollups are configured explicitly with
   `TIMELESS_METRICS_ROLLUPS`; databases without rollups retain raw behavior.
 - PromQL instant accepts `query`, optional `time`, and optional

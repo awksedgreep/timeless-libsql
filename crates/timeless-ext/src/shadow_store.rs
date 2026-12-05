@@ -220,6 +220,16 @@ pub(crate) struct ShadowTableStore {
     rollup_series_ids_sql: String,
     rollup_resolutions_sql: String,
     rollup_totals_sql: String,
+    rollup_coverage_end_sql: String,
+    /// Late raw writes against rolled buckets live in `_meta`, one row per
+    /// `(series, tier)` under `rollup_late:<series_id>:<resolution>`, the
+    /// value `[min_ts, max_ts]` as JSON. Rare by construction: only a raw
+    /// write inside already-rolled coverage makes one.
+    late_record_sql: String,
+    late_series_sql: String,
+    late_drop_all_sql: String,
+    late_drop_before_sql: String,
+    late_drop_series_sql: String,
     /// The on-disk label index (#132), and whether its tables exist:
     /// 0 not yet probed, 1 present, 2 absent (a table created before #132
     /// and not yet upgraded).
@@ -407,6 +417,31 @@ impl ShadowTableStore {
             rollup_totals_sql: format!(
                 "SELECT COUNT(*), COALESCE(SUM(point_count = 1), 0) \
                  FROM {chunks} WHERE resolution > 0"
+            ),
+            rollup_coverage_end_sql: format!(
+                "SELECT MAX(ts_max) FROM {chunks} WHERE resolution = ?1 AND resolution > 0"
+            ),
+            late_record_sql: format!(
+                "INSERT INTO {meta}(k, v) \
+                 VALUES ('rollup_late:' || ?1 || ':' || ?2, json_array(?3, ?4)) \
+                 ON CONFLICT(k) DO UPDATE SET v = json_array( \
+                   min(json_extract(v, '$[0]'), ?3), max(json_extract(v, '$[1]'), ?4))"
+            ),
+            late_series_sql: format!(
+                "SELECT j.value FROM json_each(?1) j WHERE EXISTS (SELECT 1 FROM {meta} m \
+                   WHERE m.k = 'rollup_late:' || j.value || ':' || ?2 \
+                   AND json_extract(m.v, '$[0]') <= ?4 AND json_extract(m.v, '$[1]') >= ?3)"
+            ),
+            late_drop_all_sql: format!(
+                "DELETE FROM {meta} WHERE k >= 'rollup_late:' AND k < 'rollup_late;'"
+            ),
+            late_drop_before_sql: format!(
+                "DELETE FROM {meta} WHERE k >= 'rollup_late:' AND k < 'rollup_late;' \
+                 AND json_extract(v, '$[1]') < ?1"
+            ),
+            late_drop_series_sql: format!(
+                "DELETE FROM {meta} WHERE k >= 'rollup_late:' || ?1 || ':' \
+                 AND k < 'rollup_late:' || ?1 || ';'"
             ),
             label_index: crate::shadow_label_index::LabelIndex::new(database, table),
             label_index_state: std::sync::atomic::AtomicU8::new(0),
@@ -1246,6 +1281,16 @@ impl ChunkStore for ShadowTableStore {
             conn.execute(&sql, [])
                 .map_err(|e| format!("series delete failed: {e}"))?;
         }
+        // A removed series' late-write marks go with it: an id used again
+        // must not inherit them.
+        let mut drop_marks = conn
+            .prepare_cached(&self.late_drop_series_sql)
+            .map_err(|e| format!("prepare late-write mark delete: {e}"))?;
+        for id in ids {
+            drop_marks
+                .execute(params![id])
+                .map_err(|e| format!("late-write mark delete failed: {e}"))?;
+        }
         self.bump_shape_generation(&conn)?;
         self.bump_chunk_generation(&conn)?;
         Ok(())
@@ -1714,6 +1759,68 @@ impl ChunkStore for ShadowTableStore {
             .collect::<Result<_, _>>()
             .map_err(|e| format!("rollup resolution row: {e}"))?;
         Ok(resolutions)
+    }
+
+    fn rollup_coverage_end(&self, resolution: i64) -> Result<Option<i64>, String> {
+        let conn = Self::conn()?;
+        conn.query_row(&self.rollup_coverage_end_sql, params![resolution], |row| {
+            row.get::<_, Option<i64>>(0)
+        })
+        .map_err(|e| format!("rollup coverage end: {e}"))
+    }
+
+    fn record_rollup_late(&self, marks: &[timeless_core::RollupLateMark]) -> Result<(), String> {
+        if marks.is_empty() {
+            return Ok(());
+        }
+        let conn = Self::conn()?;
+        let mut stmt = conn
+            .prepare_cached(&self.late_record_sql)
+            .map_err(|e| format!("prepare late-write record: {e}"))?;
+        for mark in marks {
+            stmt.execute(params![
+                mark.series_id,
+                mark.resolution,
+                mark.min_ts,
+                mark.max_ts
+            ])
+            .map_err(|e| format!("late-write record failed: {e}"))?;
+        }
+        Ok(())
+    }
+
+    fn rollup_late_series(
+        &self,
+        resolution: i64,
+        series_ids: &[i64],
+        start: i64,
+        stop: i64,
+    ) -> Result<Vec<i64>, String> {
+        if series_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = Self::conn()?;
+        let mut stmt = conn
+            .prepare_cached(&self.late_series_sql)
+            .map_err(|e| format!("prepare late-write read: {e}"))?;
+        let rows = stmt
+            .query_map(
+                params![Self::id_list(series_ids), resolution, start, stop],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(|e| format!("late-write read: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("late-write row: {e}"))
+    }
+
+    fn drop_rollup_late(&self, before: Option<i64>) -> Result<(), String> {
+        let conn = Self::conn()?;
+        match before {
+            None => conn.execute(&self.late_drop_all_sql, []),
+            Some(before) => conn.execute(&self.late_drop_before_sql, params![before]),
+        }
+        .map(|_| ())
+        .map_err(|e| format!("late-write mark drop failed: {e}"))
     }
 
     fn rollup_totals(&self) -> Result<(usize, usize), String> {

@@ -121,11 +121,14 @@ Nothing is done to the database at the first start; the changes are to
 native metrics `query_range` answers. Upgrade the extension and servers
 together — the 0.11 handshake refuses a 0.10 partner.
 
-**Wide ranges may answer from rollups.** With `source=auto`, the default,
+**Wide ranges may answer from rollups.** With `range_source=auto`, the default,
 a configured and populated rollup tier is used when the window holds at
 least 100 tier buckets, combined with raw samples where no stored bucket
 covers the window. A dashboard that must see raw samples sends
-`source=raw`. The response reports which source answered.
+`range_source=raw`. The response reports which source answered. (0.11.0
+called these controls `source` and `resolution`; 0.11.1 renamed them so
+`source` and `resolution` filter on labels again. Late raw writes stored
+before 0.11.1 are not recorded as stale.)
 
 **An omitted `step` is inferred, on an epoch-aligned grid.** It is at least
 60 seconds and targets about 1,000 points per series, rather than always
@@ -134,9 +137,9 @@ first timestamp may precede `start`. A client that needs a fixed grid
 sends an explicit `step`, which is exact and anchored to `start`.
 
 **More requests are refused instead of answered approximately.** An invalid
-`step`, a result over a query limit, and a late raw write overlapping a
-stored rollup bucket are 400 errors with no partial result; run rollup
-maintenance or send `source=raw` for the last.
+`step`, a result over a query limit, and an explicit
+`range_source=rollup` over a window a late raw write made stale are 400
+errors with no partial result.
 
 ## 0.10 behavior changes
 

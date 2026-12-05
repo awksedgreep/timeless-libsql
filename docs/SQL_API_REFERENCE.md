@@ -122,6 +122,7 @@ The following table is machine-checked against the Rust registration source.
 | `timeless_raw_frame` | eponymous TVF | telemetry | A complete wide metric result in one `TRF1` frame. |
 | `timeless_rollup` | eponymous TVF | telemetry | One stored metric-rollup aggregate at a selected tier. |
 | `timeless_rollup_batches` | eponymous TVF | telemetry | All stored rollup fields in one `TRB1` blob per series. |
+| `timeless_rollup_plan` | eponymous TVF | telemetry | Per-series rollup coverage and late-write staleness for a window. |
 | `timeless_series` | eponymous TVF | telemetry | Durable metric-series catalog and ranges. |
 | `timeless_stats` | eponymous TVF | telemetry | Extension, storage, maintenance, and query counters. |
 | `timeless_trace_buckets` | eponymous TVF | telemetry | Exact span/error/duration bucket statistics. |
@@ -620,6 +621,7 @@ constraint on row-oriented per-series modules where listed.
 | `timeless_window_batches` | `series_id, labels, buckets` | Window inputs plus `max_work_points` O. |
 | `timeless_rollup` | `labels, ts, value`; hidden `series_id` | `tbl` R, `metric` R, `filter` O, `resolution` R, `start` R, `stop` R, `agg` R. |
 | `timeless_rollup_batches` | `series_id, labels, buckets` | `tbl` R, `metric` R, `filter` O, `resolution` R, `start` R, `stop` R. |
+| `timeless_rollup_plan` | `series_id, buckets, covered_from, covered_to, late` | Same arguments as `timeless_rollup_batches`. |
 | `timeless_series` | `name, labels, series_id, min_ts, max_ts, points, chunks, buffered` | `tbl` R, `metric` O, `filter` O, `max_work_points` O, `max_catalog_bytes` O. |
 | `timeless_label_values` | `value` | `tbl` R, `metric` O, `key` R, `filter` O (requires `metric`). Without `metric`, values across every series; `key` `__name__` yields metric names. |
 | `timeless_label_names` | `name` | `tbl` R, `metric` O. Includes `__name__`; without `metric`, across every series. |

@@ -163,6 +163,25 @@ fn packed_rollup(extension: &Path, database: &Path) -> Result<()> {
         .zip(last_timestamps)
         .all(|(bucket, sample)| *bucket <= sample && sample < *bucket + 60));
     ensure!(series_id == 1 && labels == r#"{"host":"a"}"# && count == 16);
+    // The plan reads the same selection's chunk metadata: every bucket the
+    // blob holds, the span they cover, and nothing written late.
+    let (plan_series, plan_buckets, covered_from, covered_to, late): (i64, i64, i64, i64, i64) =
+        connection.query_row(
+            "SELECT series_id,buckets,covered_from,covered_to,late \
+             FROM timeless_rollup_plan('m','cpu',NULL,60,0,99999)",
+            [],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )?;
+    ensure!(plan_series == series_id && plan_buckets as usize == count && late == 0);
+    ensure!(covered_from <= timestamps[0] && covered_to >= timestamps[count - 1]);
     println!("PASS: packed rollup blob matches all six row aggregates");
     Ok(())
 }

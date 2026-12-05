@@ -164,6 +164,17 @@ pub struct StoredRollupChunk {
     pub meta: ChunkMeta,
 }
 
+/// A raw write that landed inside a series' already-rolled coverage at
+/// one tier: `[min_ts, max_ts]` is the part of the write at or below that
+/// tier's watermark.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RollupLateMark {
+    pub series_id: i64,
+    pub resolution: i64,
+    pub min_ts: i64,
+    pub max_ts: i64,
+}
+
 /// One durable series identity. Stores with an authoritative catalog use
 /// these rows instead of replacing a process-local registry snapshot.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -538,6 +549,46 @@ pub trait ChunkStore: Send + Sync {
     /// How many rollup chunks there are, and how many hold one bucket.
     fn rollup_totals(&self) -> Result<(usize, usize), String> {
         Err("store does not answer rollup index queries".to_string())
+    }
+
+    /// The newest coverage end of any rollup chunk at `resolution`, if
+    /// there is one: at least every series' watermark at that tier.
+    fn rollup_coverage_end(&self, _resolution: i64) -> Result<Option<i64>, String> {
+        Err("store does not answer rollup index queries".to_string())
+    }
+
+    // ── Late raw writes (rollup staleness) ───────────────────────────
+    //
+    // A raw sample stored at or below a series' rollup watermark lands in
+    // a bucket that was already rolled up, and rollups are never re-rolled:
+    // that bucket's stored aggregate no longer describes the raw data. The
+    // engine records each such write as a mark — series, tier, and the
+    // rolled span it touched — in the same transaction as the write, so a
+    // reader can tell a stale tier from one a compaction merely rewrote.
+
+    /// Record late-write marks, widening any mark already held for the
+    /// same `(series_id, resolution)` to cover both spans.
+    fn record_rollup_late(&self, _marks: &[RollupLateMark]) -> Result<(), String> {
+        Err("store does not track late raw writes".to_string())
+    }
+
+    /// Of `series_ids`, those with a late-write mark at `resolution`
+    /// whose span overlaps `[start, stop]`.
+    fn rollup_late_series(
+        &self,
+        _resolution: i64,
+        _series_ids: &[i64],
+        _start: i64,
+        _stop: i64,
+    ) -> Result<Vec<i64>, String> {
+        Err("store does not track late raw writes".to_string())
+    }
+
+    /// Drop late-write marks: every one when `before` is `None`, else those
+    /// whose span ends before `before` (the raw samples they describe are
+    /// gone, so the rollup is all that is left to read).
+    fn drop_rollup_late(&self, _before: Option<i64>) -> Result<(), String> {
+        Err("store does not track late raw writes".to_string())
     }
 
     /// Of `series`, each given with the timestamp its rollups already

@@ -75,14 +75,17 @@ async fn native_range_automatically_uses_rollups_and_keeps_raw_tail() {
     assert_eq!(data.last().unwrap(), &serde_json::json!([end, 119.0]));
     assert_eq!(data.len(), 120);
     assert!(body["coverage"]["rollup_buckets"].as_u64().unwrap() > 0);
-    let (status, explicit) =
-        get_json(&app, &format!("{path}&step=60&source=rollup&resolution=60")).await;
+    let (status, explicit) = get_json(
+        &app,
+        &format!("{path}&step=60&range_source=rollup&rollup_resolution=60"),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{explicit}");
     assert_eq!(explicit["series"], body["series"]);
     let (status, unsupported) = get_json(
         &app,
         &format!(
-            "{}&source=rollup&resolution=60",
+            "{}&range_source=rollup&rollup_resolution=60",
             path.replace("aggregate=last", "aggregate=rate")
         ),
     )
@@ -115,7 +118,7 @@ async fn native_range_automatically_uses_rollups_and_keeps_raw_tail() {
     );
 
     let raw_path = format!(
-        "/api/v1/query_range?metric=range_rollup&host=a&start={base}&end={end}&step=60&aggregate=last&source=raw"
+        "/api/v1/query_range?metric=range_rollup&host=a&start={base}&end={end}&step=60&aggregate=last&range_source=raw"
     );
     let (status, raw) = get_json(&app, &raw_path).await;
     assert_eq!(status, StatusCode::OK, "{raw}");
@@ -134,7 +137,7 @@ async fn native_range_automatically_uses_rollups_and_keeps_raw_tail() {
     let (status, invalid) = get_json(&app, &format!("{path}&step=garbage")).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
     let wide_raw = format!(
-        "/api/v1/query_range?metric=range_rollup&host=a&start={}&end={end}&source=raw",
+        "/api/v1/query_range?metric=range_rollup&host=a&start={}&end={end}&range_source=raw",
         base - 7 * 86_400
     );
     let (status, inferred) = get_json(&app, &wide_raw).await;
@@ -180,15 +183,113 @@ async fn native_range_automatically_uses_rollups_and_keeps_raw_tail() {
     drop(conn);
     let storage = Storage::start(database, extension, 1, 8, DEFAULT_RAW_RETENTION).unwrap();
     let app = router(storage.clone());
+    // The late sample is missing from the stored 60s bucket. The default
+    // answers from raw, late sample included; asking for the tier by name
+    // is refused rather than answered stale.
     let (status, late) = get_json(&app, &path).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{late}");
-    assert!(late.to_string().contains("late raw write"), "{late}");
+    assert_eq!(status, StatusCode::OK, "{late}");
+    assert_eq!(late["source"], "raw", "{late}");
+    assert!(late["series"][0]["data"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!([base + 30 * 60, 999.0])));
+    let (status, refused) = get_json(
+        &app,
+        &format!("{path}&step=60&range_source=rollup&rollup_resolution=60"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    assert!(refused.to_string().contains("stale"), "{refused}");
     let (status, raw) = get_json(&app, &raw_path).await;
     assert_eq!(status, StatusCode::OK, "{raw}");
     assert!(raw["series"][0]["data"]
         .as_array()
         .unwrap()
         .contains(&serde_json::json!([base + 30 * 60, 999.0])));
+    storage.shutdown().await.unwrap();
+}
+
+/// Batch ingest is the server's normal write shape: the batch's rollup is
+/// written at flush and compaction then rewrites the raw chunk into a newer
+/// row. 0.11.0 read that row order as a late write and refused every
+/// default range over the window; a rewrite is not a write.
+#[tokio::test]
+#[ignore = "requires a built timeless_ext shared library"]
+async fn native_range_uses_rollups_after_batched_ingest_and_compaction() {
+    let extension = extension_path();
+    let directory = TempDir::new().unwrap();
+    let database = directory.path().join("batched.db");
+    let conn = open_with_extension(&database, &extension);
+    conn.execute_batch(
+        "CREATE VIRTUAL TABLE metric_samples USING timeless_metrics(rollups='60s@0');
+         WITH RECURSIVE i(n) AS (SELECT 0 UNION ALL SELECT n+1 FROM i WHERE n<119)
+         INSERT INTO metric_samples(name,ts,value,labels)
+           SELECT 'batched', 1700000040+n*60, n, '{\"source\":\"nginx\"}' FROM i;
+         WITH RECURSIVE i(n) AS (SELECT 0 UNION ALL SELECT n+1 FROM i WHERE n<119)
+         INSERT INTO metric_samples(name,ts,value,labels)
+           SELECT 'batched', 1700000040+n*60, -n, '{\"source\":\"envoy\"}' FROM i;
+         INSERT INTO metric_samples(metric_samples) VALUES ('flush');
+         INSERT INTO metric_samples(metric_samples) VALUES ('compact');",
+    )
+    .unwrap();
+    drop(conn);
+    let storage = Storage::start(
+        database.clone(),
+        extension.clone(),
+        1,
+        8,
+        DEFAULT_RAW_RETENTION,
+    )
+    .unwrap();
+    let app = router(storage.clone());
+    let base = 1_700_000_040_i64;
+    let end = base + 119 * 60;
+
+    // `source` is a label again: it filters, it does not pick a path.
+    let path = format!(
+        "/api/v1/query_range?metric=batched&source=nginx&start={base}&end={end}&aggregate=avg"
+    );
+    let (status, body) = get_json(&app, &path).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["source"], "mixed",
+        "rollups answer, raw fills the tail: {body}"
+    );
+    let series = body["series"].as_array().unwrap();
+    assert_eq!(series.len(), 1, "{body}");
+    assert_eq!(series[0]["labels"]["source"], "nginx");
+    let data = series[0]["data"].as_array().unwrap();
+    assert_eq!(data.len(), 120);
+    for (index, point) in data.iter().enumerate() {
+        assert_eq!(
+            point,
+            &serde_json::json!([base + index as i64 * 60, index as f64])
+        );
+    }
+    let (status, raw) = get_json(&app, &format!("{path}&range_source=raw")).await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert_eq!(raw["series"], body["series"]);
+
+    // Every rollup bucket fills the work budget exactly, and the raw tail
+    // still needs reading: a limit error, a client's to fix, not a 500.
+    let buckets = body["coverage"]["rollup_buckets"].as_u64().unwrap() as usize;
+    let exact = router_with_limits(
+        storage.clone(),
+        PromQueryLimits {
+            max_work_points: buckets,
+            ..PromQueryLimits::default()
+        },
+    );
+    let (status, limited) = get_json(&exact, &path).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{limited}");
+    assert!(
+        limited
+            .to_string()
+            .contains("rollup range raw fill exceeded the work point limit"),
+        "{limited}"
+    );
+    drop(exact);
+    drop(app);
     storage.shutdown().await.unwrap();
 }
 
@@ -243,12 +344,12 @@ async fn native_range_tiered_and_raw_agree_on_an_unaligned_start() {
     let app = router(storage.clone());
     let end = base + 119 * 60;
     // No step: the route infers one (>= 60s here, since the window is wide).
-    // source=auto selects the tier; source=raw forces the raw path. Both
+    // range_source=auto selects the tier; range_source=raw forces raw. Both
     // must report the same per-series timestamps and values.
     let auto_path =
         format!("/api/v1/query_range?metric=unaligned&host=a&start={base}&end={end}&aggregate=avg");
     let raw_path = format!(
-        "/api/v1/query_range?metric=unaligned&host=a&start={base}&end={end}&aggregate=avg&source=raw"
+        "/api/v1/query_range?metric=unaligned&host=a&start={base}&end={end}&aggregate=avg&range_source=raw"
     );
     let (status, auto) = get_json(&app, &auto_path).await;
     assert_eq!(status, StatusCode::OK, "{auto}");

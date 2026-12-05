@@ -850,7 +850,7 @@ fn read_error(error: String) -> Response {
         || error.starts_with("query range bucket timestamp overflows")
         || error.starts_with("rollup resolution")
         || error.starts_with("requested rollup resolution")
-        || error.starts_with("a late raw write overlaps stored rollups")
+        || error.starts_with("raw samples written after this tier was rolled up")
         || error.starts_with("overlapping rollup buckets")
         || error.starts_with("rollup coverage has too many raw gaps")
         || error.starts_with("effective range resolution overflows")

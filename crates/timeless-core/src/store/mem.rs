@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::{
     ChunkBytes, ChunkIdentity, ChunkLoc, ChunkMeta, ChunkStore, EncodedChunk, EncodedRollupChunk,
-    ResolvedSeries, SeriesSpan, StoredChunk, StoredRollupChunk, StoredSeries,
+    ResolvedSeries, RollupLateMark, SeriesSpan, StoredChunk, StoredRollupChunk, StoredSeries,
 };
 use crate::rollup::ENC_ROLLUP_V1;
 
@@ -82,6 +82,8 @@ struct State {
     /// Moves on every change that removes or replaces a row.
     shape_generation: i64,
     registry: Option<Vec<u8>>,
+    /// Late-write marks by `(series_id, resolution)`: the span they cover.
+    late: BTreeMap<(i64, i64), (i64, i64)>,
 }
 
 impl State {
@@ -406,6 +408,7 @@ impl ChunkStore for MemStore {
             if let Some(identity) = state.series.remove(id) {
                 state.by_identity.remove(&identity);
             }
+            state.late.retain(|(series_id, _), _| series_id != id);
         }
         if !ids.is_empty() {
             state.generation += 1;
@@ -737,6 +740,59 @@ impl ChunkStore for MemStore {
                 }),
             })
             .collect())
+    }
+
+    fn rollup_coverage_end(&self, resolution: i64) -> Result<Option<i64>, String> {
+        Ok(self
+            .lock()
+            .rollups()
+            .filter(|(_, row)| row.resolution == resolution)
+            .map(|(_, row)| row.max_ts)
+            .max())
+    }
+
+    fn record_rollup_late(&self, marks: &[RollupLateMark]) -> Result<(), String> {
+        let mut state = self.lock();
+        for mark in marks {
+            state
+                .late
+                .entry((mark.series_id, mark.resolution))
+                .and_modify(|(min_ts, max_ts)| {
+                    *min_ts = (*min_ts).min(mark.min_ts);
+                    *max_ts = (*max_ts).max(mark.max_ts);
+                })
+                .or_insert((mark.min_ts, mark.max_ts));
+        }
+        Ok(())
+    }
+
+    fn rollup_late_series(
+        &self,
+        resolution: i64,
+        series_ids: &[i64],
+        start: i64,
+        stop: i64,
+    ) -> Result<Vec<i64>, String> {
+        let state = self.lock();
+        Ok(series_ids
+            .iter()
+            .copied()
+            .filter(|series_id| {
+                state
+                    .late
+                    .get(&(*series_id, resolution))
+                    .is_some_and(|(min_ts, max_ts)| *min_ts <= stop && *max_ts >= start)
+            })
+            .collect())
+    }
+
+    fn drop_rollup_late(&self, before: Option<i64>) -> Result<(), String> {
+        let mut state = self.lock();
+        match before {
+            None => state.late.clear(),
+            Some(before) => state.late.retain(|_, (_, max_ts)| *max_ts >= before),
+        }
+        Ok(())
     }
 
     fn rollup_watermarks(

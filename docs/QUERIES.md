@@ -4003,6 +4003,26 @@ do not match the count. The row-oriented TVF remains the convenient SQL form;
 the packed form is for host-language and remote boundaries where row crossings
 are measurable.
 
+## Rollup plans
+
+`timeless_rollup_plan` takes the same arguments as `timeless_rollup_batches`
+and reads chunk metadata only. It emits one row per selected series with
+rollup chunks at `resolution` overlapping the window:
+
+```sql
+SELECT series_id, buckets, covered_from, covered_to, late
+  FROM timeless_rollup_plan(
+    'metrics', 'cpu_usage', '{"env":"prod"}', 300, :t0, :t1);
+```
+
+`buckets` counts the buckets in those chunks; `covered_from` and
+`covered_to` bound the span the tier has rolled up. Within that span a bucket
+without a stored aggregate held no sample when it was rolled up. `late` is 1
+when a raw sample written after its bucket was rolled up overlaps the window:
+rollups are never re-rolled, so those stored aggregates are stale and the
+window should be read from raw samples. The marks are recorded with the raw
+write, end with the raw samples they cover, and are cleared with the rollups.
+
 ## Packed rollup batches
 
 `timeless_rollup_batches` takes the table, metric, filter, resolution, and

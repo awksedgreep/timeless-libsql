@@ -41,7 +41,8 @@ pub use spans::{
 };
 pub use store::{
     ChunkBytes, ChunkIdentity, ChunkLoc, ChunkMeta, ChunkStore, EncodedChunk, EncodedRollupChunk,
-    MemFault, MemStore, ResolvedSeries, SeriesSpan, StoredChunk, StoredRollupChunk, StoredSeries,
+    MemFault, MemStore, ResolvedSeries, RollupLateMark, SeriesSpan, StoredChunk, StoredRollupChunk,
+    StoredSeries,
 };
 
 pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");

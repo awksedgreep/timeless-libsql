@@ -115,6 +115,9 @@ fn document() -> &'static str {
                 "timeless_rollup_batches": {
                     "format": "TRB1"
                 },
+                "timeless_rollup_plan": {
+                    "late_writes": true
+                },
                 "timeless_aggregate_frame": {
                     "format": "TAF1"
                 },
@@ -182,6 +185,7 @@ fn document() -> &'static str {
                     "timeless_raw_frame",
                     "timeless_rollup",
                     "timeless_rollup_batches",
+                    "timeless_rollup_plan",
                     "timeless_series",
                     "timeless_series_catalog",
                     "timeless_stats",
@@ -318,6 +322,10 @@ mod tests {
             "TRB1"
         );
         assert_eq!(
+            value["query_surfaces"]["timeless_rollup_plan"]["late_writes"],
+            true
+        );
+        assert_eq!(
             value["query_surfaces"]["timeless_aggregate_frame"]["format"],
             "TAF1"
         );
@@ -334,7 +342,7 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .len(),
-            24
+            25
         );
         for surface in ["timeless_label_names", "timeless_label_values"] {
             assert_eq!(value["query_surfaces"][surface]["all_series"], true);

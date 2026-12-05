@@ -10,9 +10,51 @@ capability document remains authoritative for a particular binary pairing.
 See the [compatibility statement](docs/COMPATIBILITY.md) and
 [upgrade guide](docs/UPGRADE.md).
 
-<!-- release-target: 0.11.0 -->
+<!-- release-target: 0.11.1 -->
 
 ## [Unreleased]
+
+## [0.11.1] — 2026-12-05
+
+### Changed
+
+- Native metrics `query_range` names its range controls `range_source`
+  (`auto`, `raw`, `rollup`) and `rollup_resolution` (seconds), replacing the
+  0.11.0 `source` and `resolution` parameters. `source` and `resolution` are
+  label matchers again on this route, as on every other native route. The
+  response fields keep their names.
+- A late raw write — a sample stored after its rollup bucket was written —
+  no longer fails a default `query_range`: the range is answered from raw
+  samples, late sample included. Only an explicit
+  `range_source=rollup&rollup_resolution=<seconds>` over a stale window is
+  refused (400), since rollups are never re-rolled.
+
+### Added
+
+- `timeless_rollup_plan(tbl, metric, filter, resolution, start, stop)`
+  reports, per selected series, the stored rollup buckets overlapping a
+  window, the span they cover, and whether a late raw write has made them
+  stale. The engine records late writes in the same transaction as the raw
+  chunk; the marks are dropped with the raw samples they cover and when the
+  rollups are cleared. Late writes stored before 0.11.1 are not recorded.
+
+### Fixed
+
+- 0.11.0 judged rollup freshness by comparing shadow-table row ids, so a
+  compaction after batched ingest — the server's normal write path — looked
+  like a late write and every default `query_range` over rolled windows
+  returned 400. The server now reads `timeless_rollup_plan` and no longer
+  queries the extension's shadow tables.
+- A tiered range whose stored buckets used the whole work budget while the
+  raw tail still needed reading returned a 500; it is now a 400 work point
+  limit error.
+- The rollup candidate count, read in a separate statement, no longer fails
+  a range on its own; the decoded buckets are what is enforced.
+- Raw fill for a tiered range reads each series' uncovered head and tail
+  once, sharing one query across series with the same window, instead of one
+  query per empty bucket.
+- An inferred grid with a one-point target could return two points; the
+  step now widens until one epoch-aligned bucket holds the window.
 
 ## [0.11.0] — 2026-12-04
 

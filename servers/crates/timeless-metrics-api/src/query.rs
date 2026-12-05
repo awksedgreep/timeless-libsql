@@ -1577,13 +1577,17 @@ pub(crate) fn range_request(params: &Params) -> Result<ReadRequest, String> {
     }
     Ok(ReadRequest::native(NativeRequest::Range {
         metric,
-        filter: FilterPlan::new(params.label_matchers(true, &["source", "resolution"])?),
+        // `source` and `resolution` stay label names, as on every other
+        // native route; the range controls are namespaced.
+        filter: FilterPlan::new(
+            params.label_matchers(true, &["range_source", "rollup_resolution"])?,
+        ),
         start,
         stop,
         step,
         step_explicit: params.get("step").is_some(),
         aggregate: Aggregate::parse(params.get("aggregate"))?,
-        source: RangeSource::parse(params.get("source"), params.get("resolution"))?,
+        source: RangeSource::parse(params.get("range_source"), params.get("rollup_resolution"))?,
     }))
 }
 
@@ -3757,6 +3761,7 @@ pub(crate) struct QueryFeatures {
     raw_frame: bool,
     window_batches: bool,
     rollup_batches: bool,
+    rollup_plan: bool,
     raw_frame_work_limit: bool,
     window_batch_work_limit: bool,
     latest_frame_work_limit: bool,
@@ -3774,7 +3779,8 @@ impl QueryFeatures {
             .prepare(
                 "SELECT name FROM pragma_module_list
                   WHERE name IN ('timeless_latest_frame', 'timeless_raw_frame',
-                                 'timeless_window_batches', 'timeless_rollup_batches')",
+                                 'timeless_window_batches', 'timeless_rollup_batches', \
+                                 'timeless_rollup_plan')",
             )
             .map_err(|error| format!("discover query modules: {error}"))?;
         let modules = stmt
@@ -3795,6 +3801,7 @@ impl QueryFeatures {
             raw_frame: modules.contains("timeless_raw_frame"),
             window_batches: modules.contains("timeless_window_batches"),
             rollup_batches: modules.contains("timeless_rollup_batches"),
+            rollup_plan: modules.contains("timeless_rollup_plan"),
             raw_frame_work_limit: has_work_limit("timeless_raw_frame"),
             window_batch_work_limit: has_work_limit("timeless_window_batches"),
             latest_frame_work_limit: has_work_limit("timeless_latest_frame"),

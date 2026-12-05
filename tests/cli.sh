@@ -171,7 +171,7 @@ metric_sample_types|["float64"]
 native_histograms|0
 sql_surface_version|1
 storage_modules|["timeless_metrics","timeless_logs","timeless_traces"]
-query_module_count|24
+query_module_count|25
 sql_module_inventory|0|0
 raw_batches_versioned|0
 packed_formats|TRF1|TWB1|TRB1|TAF1|TLF1'
