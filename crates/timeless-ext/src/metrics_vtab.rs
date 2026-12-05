@@ -685,9 +685,24 @@ impl MetricsTab {
     /// A table that maintains itself (`flush_interval` not `off`) takes a
     /// bounded compaction step as a transaction commits, at most once an
     /// interval, as a server's maintenance would on its timer.
-    fn self_maintain(&self) -> Result<()> {
+    ///
+    /// Maintenance is the table's own work, not the caller's: a step that
+    /// fails is counted (`self_maintenance_errors`) and does not fail the
+    /// commit that ran it (#178). What a failed step wrote is whole chunks
+    /// holding points already stored, which reads dedupe.
+    fn self_maintain(&self) {
         let engine = &self.shared.engine;
-        if engine.self_compaction_due() {
+        if !engine.self_compaction_due() {
+            return;
+        }
+        if self.self_maintain_step().is_err() {
+            engine.self_compaction_failed();
+        }
+    }
+
+    fn self_maintain_step(&self) -> Result<()> {
+        let engine = &self.shared.engine;
+        {
             let (_, _, raw_more) = engine
                 .compact_partitions_budgeted(
                     i64::MAX,
@@ -1849,7 +1864,7 @@ impl TransactionVTab<'_> for MetricsTab {
             // back.
             let _rowid = shared::KeepLastInsertRowid::of(self.db);
             self.store_buffered()?;
-            self.self_maintain()?;
+            self.self_maintain();
             // xSync is the prepare phase: all virtual-table writes are done,
             // the caller sees its own uncommitted shadow rows, and SQLite's
             // write transaction still excludes another writer. Capturing now
@@ -2483,6 +2498,58 @@ mod schema_tests {
             )
             .unwrap();
         assert_eq!(latest, 2.0);
+    }
+
+    /// A self-maintenance step that fails — here on an unreadable chunk —
+    /// is counted and does not fail the commit that ran it, nor every
+    /// commit after it (#178).
+    #[test]
+    fn a_failing_maintenance_step_does_not_fail_commits() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::register_telemetry(&db).unwrap();
+        db.execute_batch("CREATE VIRTUAL TABLE m USING timeless_metrics;")
+            .unwrap();
+        // Flushed chunks, with the table's own maintenance off while they
+        // are written, so none is compacted yet.
+        db.execute_batch("INSERT INTO m(m) VALUES ('flush_interval:off');")
+            .unwrap();
+        for n in 0..6 {
+            db.execute(
+                "INSERT INTO m(name, ts, value, labels) VALUES ('g', ?1, 1, '{}')",
+                [n * 10],
+            )
+            .unwrap();
+            db.execute_batch("INSERT INTO m(m) VALUES ('flush');")
+                .unwrap();
+        }
+        db.execute_batch(
+            "UPDATE m_chunks SET ts_data = x'00', val_data = x'00'
+              WHERE id = (SELECT min(id) FROM m_chunks);
+             INSERT INTO m(m) VALUES ('flush_interval:60s');",
+        )
+        .unwrap();
+        for n in 0..3 {
+            db.execute_batch(&format!(
+                "BEGIN;
+                 INSERT INTO m(name, ts, value, labels) VALUES ('h', {n}, 1, '{{}}');
+                 COMMIT;"
+            ))
+            .expect("an unrelated commit succeeds");
+        }
+        let h: i64 = db
+            .query_row("SELECT count(*) FROM m WHERE name = 'h'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(h, 3);
+        let errors: i64 = db
+            .query_row(
+                "SELECT value FROM timeless_stats('m') WHERE key = 'self_maintenance_errors'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(errors, 1, "tried once, then not again within the interval");
     }
 
     /// A series-id equality with a LIMIT (and OFFSET) plans and pages

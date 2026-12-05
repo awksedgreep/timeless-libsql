@@ -748,6 +748,9 @@ pub struct Engine {
     flush_interval_ms: AtomicU64,
     /// A compaction the table started for itself has work left.
     self_compaction_more: AtomicBool,
+    /// Self-maintenance steps that failed and were kept out of the commit
+    /// that ran them (#178).
+    self_maintenance_errors: AtomicU64,
     /// When the table last started a compaction for itself (as above).
     self_compacted_at_ms: AtomicU64,
     /// Counts chunks written: how a drained compaction sweep learns there
@@ -2279,6 +2282,7 @@ impl Engine {
             started_at: Instant::now(),
             flush_interval_ms: AtomicU64::new(0),
             self_compaction_more: AtomicBool::new(false),
+            self_maintenance_errors: AtomicU64::new(0),
             self_compacted_at_ms: AtomicU64::new(0),
             chunk_seq: AtomicU64::new(0),
             flush_queue: Mutex::new(Vec::new()),
@@ -2965,6 +2969,16 @@ impl Engine {
     /// work for the next.
     pub fn self_compaction_stepped(&self, more: bool) {
         self.self_compaction_more.store(more, Ordering::Relaxed);
+    }
+
+    /// Record a self-maintenance step that failed. The table does not try
+    /// again until its next interval: a step that keeps failing (an
+    /// unreadable chunk) must not be retried, and fail, at every commit.
+    pub fn self_compaction_failed(&self) {
+        self.self_compaction_more.store(false, Ordering::Relaxed);
+        let now = self.millis_since_start(Instant::now()).max(1);
+        self.self_compacted_at_ms.store(now, Ordering::Relaxed);
+        self.self_maintenance_errors.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn flush_by_memory(&self) -> EngineResult<usize> {
@@ -7143,6 +7157,7 @@ impl Engine {
                 "prometheus_ingest_total_ns",
                 &self.prometheus_ingest_total_ns,
             ),
+            "self_maintenance_errors" => ("self_maintenance_errors", &self.self_maintenance_errors),
             _ => return None,
         };
         Some((key, counter.load(Ordering::Relaxed)))
@@ -7239,6 +7254,7 @@ impl Engine {
             prometheus_ingest_batches: self.prometheus_ingest_batches.load(Ordering::Relaxed),
             prometheus_ingest_points: self.prometheus_ingest_points.load(Ordering::Relaxed),
             prometheus_ingest_errors: self.prometheus_ingest_errors.load(Ordering::Relaxed),
+            self_maintenance_errors: self.self_maintenance_errors.load(Ordering::Relaxed),
             prometheus_ingest_total_ns: self.prometheus_ingest_total_ns.load(Ordering::Relaxed),
             raw_batch_query_count: self.raw_batch_query_count.load(Ordering::Relaxed),
             raw_batch_query_total_ns: self.raw_batch_query_total_ns.load(Ordering::Relaxed),
@@ -7378,6 +7394,9 @@ pub struct EngineInfo {
     pub prometheus_ingest_points: u64,
     pub prometheus_ingest_errors: u64,
     pub prometheus_ingest_total_ns: u64,
+    /// Self-maintenance steps that failed; the commits that ran them did
+    /// not fail (#178).
+    pub self_maintenance_errors: u64,
     pub raw_batch_query_count: u64,
     pub raw_batch_query_total_ns: u64,
     pub raw_batch_query_series_considered: u64,

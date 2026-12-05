@@ -5592,6 +5592,10 @@ unsafe impl VTabCursor for StatsCursor<'_> {
                         Value::Integer(info.released_series as i64),
                     ),
                     (
+                        "self_maintenance_errors",
+                        Value::Integer(info.self_maintenance_errors as i64),
+                    ),
+                    (
                         "chunks_on_disk",
                         Value::Integer(i64::from(info.chunks_on_disk)),
                     ),

@@ -32,6 +32,12 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
 - `SELECT ... FROM m WHERE series_id = ? LIMIT n` failed with
   "xBestIndex malfunction": the series id and the limit were given the same
   argument slot (#177).
+- A table that maintains itself ran its compaction step inside the commit
+  of whatever transaction came due, and a step that failed — on one
+  unreadable chunk, say — failed that unrelated commit; with work left from
+  an earlier step, every commit failed until a restart. A failed step is
+  now counted in `timeless_stats` key `self_maintenance_errors`, the commit
+  goes ahead, and the table waits an interval before trying again (#178).
 
 ## [0.11.2] — 2026-12-05
 

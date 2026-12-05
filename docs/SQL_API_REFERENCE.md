@@ -218,7 +218,9 @@ Creation arguments:
   still compacted. A table with no setting uses 60 seconds. `off` (or `0`)
   leaves compaction to the host; a host that runs its own maintenance, as
   the metrics server does, sets it. `timeless_stats` reports
-  `flush_interval` in seconds.
+  `flush_interval` in seconds. A step that fails does not fail the commit
+  that ran it: `timeless_stats` counts it in `self_maintenance_errors`, and
+  the table tries again an interval later.
 - `rollups=RESOLUTION@RETENTION,...`: ascending, divisible resolution ladder;
   `0` or `forever` retains a tier indefinitely.
 - `index_cache=<size>|unbounded`: how much memory the table may use to
