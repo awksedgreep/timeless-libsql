@@ -35,6 +35,11 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   and the source value was dropped. `level` now matches case-insensitively,
   with common aliases and syslog numbers 0-7; an unrecognized value is still
   stored as `info` but kept as `level_original` (#237).
+- A logs ingest client that disconnected after its batch was queued released
+  the batch's queue-bytes charge while the batch still waited for the writer,
+  so disconnecting clients could queue far past `TIMELESS_LOGS_QUEUE_BYTES`.
+  The charge now travels with the batch and is released once it is applied,
+  as for traces (#238).
 
 ## [0.11.6] — 2026-12-05
 

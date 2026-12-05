@@ -1002,6 +1002,11 @@ enum WriteCommand {
     Ingest {
         entries: Vec<LogEntry>,
         reply: oneshot::Sender<Result<(), String>>,
+        /// The queue-bytes charge for `entries`. It travels with the batch
+        /// and is released by the writer once the batch is applied: held
+        /// by the request instead, it was freed when the client
+        /// disconnected while the batch was still queued (#238).
+        gate_permit: timeless_api_common::GatePermit,
     },
     Flush(Option<oneshot::Sender<Result<(), String>>>),
     /// One bounded optimize pass; the reply (when requested) carries the
@@ -1335,6 +1340,7 @@ impl Storage {
         permit.send(WriteCommand::Ingest {
             entries,
             reply: reply_tx,
+            gate_permit,
         });
         // The admission lock only orders queue-slot reservation; drop it
         // before the apply wait so one slow apply never blocks later
@@ -1348,7 +1354,6 @@ impl Storage {
         reply_rx
             .await
             .map_err(|_| "SQLite writer stopped before ingest completed".to_string())??;
-        drop(gate_permit);
         Ok(count)
     }
 
@@ -1866,7 +1871,11 @@ fn writer_main(
     let mut unreported_error: Option<String> = None;
     while let Some(command) = commands.blocking_recv() {
         match command {
-            WriteCommand::Ingest { entries, reply } => {
+            WriteCommand::Ingest {
+                entries,
+                reply,
+                gate_permit,
+            } => {
                 let count = entries.len();
                 record_queue_start(&profile);
                 let result = insert_batch(&conn, &entries, &profile);
@@ -1880,6 +1889,8 @@ fn writer_main(
                 if let Err(error) = &result {
                     record_writer_error(&profile, error);
                 }
+                drop(entries);
+                drop(gate_permit);
                 if let Err(Err(error)) = reply.send(result) {
                     unreported_error.get_or_insert(error);
                 }
