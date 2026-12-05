@@ -249,3 +249,43 @@ async fn a_new_database_is_created_with_incremental_auto_vacuum() {
         .unwrap();
     assert_eq!(mode, 2, "2 is INCREMENTAL");
 }
+
+/// A failed write is reported to its caller and the writer keeps serving:
+/// it used to return from its loop, so every later ingest failed until a
+/// restart and the rows still buffered were lost at shutdown (#211).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TIMELESS_EXT_TEST_PATH pointing at libtimeless_ext"]
+async fn a_failed_write_does_not_stop_the_writer() {
+    use timeless_logs_api::LogEntry;
+    let extension = std::env::var("TIMELESS_EXT_TEST_PATH")
+        .expect("TIMELESS_EXT_TEST_PATH must point at libtimeless_ext");
+    let temp = tempfile::tempdir().unwrap();
+    let storage = Storage::start(temp.path().join("logs.db"), extension.into(), 1, 8).unwrap();
+    let entry = |level: u8, message: &str| LogEntry {
+        ts: 1_700_000_000_000_000,
+        level,
+        severity: "info".into(),
+        message: message.into(),
+        metadata_json: "{}".into(),
+    };
+    let error = storage
+        .ingest(vec![entry(9, "refused")])
+        .await
+        .expect_err("an invalid level fails the batch");
+    assert!(error.contains("invalid log level"), "{error}");
+    storage
+        .ingest(vec![entry(1, "kept")])
+        .await
+        .expect("the writer still applies batches");
+    storage.flush().await.expect("the writer still flushes");
+    let stats = storage.stats().await.unwrap();
+    assert!(
+        stats
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("invalid log level")),
+        "{:?}",
+        stats.last_error
+    );
+    storage.shutdown().await.unwrap();
+}

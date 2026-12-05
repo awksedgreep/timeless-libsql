@@ -1844,6 +1844,12 @@ fn writer_main(
             return Err(error);
         }
     };
+    // A failed command is reported to its caller and the writer carries on:
+    // returning from this loop left every later write refused and dropped
+    // the rows still buffered at shutdown (#211). A failure no caller
+    // received (a scheduled flush, or a client that went away) is held for
+    // the next explicit flush, backup or shutdown to report.
+    let mut unreported_error: Option<String> = None;
     while let Some(command) = commands.blocking_recv() {
         match command {
             WriteCommand::Ingest { entries, reply } => {
@@ -1857,25 +1863,48 @@ fn writer_main(
                     // return. An idle hub costs one atomic load.
                     tail.publish(&entries, timestamp_unit);
                 }
-                let _ = reply.send(result.clone());
-                result?;
+                if let Err(error) = &result {
+                    record_writer_error(&profile, error);
+                }
+                if let Err(Err(error)) = reply.send(result) {
+                    unreported_error.get_or_insert(error);
+                }
             }
             WriteCommand::Flush(reply) => {
                 let result = conn
                     .execute("INSERT INTO logs(logs) VALUES ('flush')", [])
                     .map(|_| ())
                     .map_err(|e| format!("flush logs: {e}"));
-                if let Some(reply) = reply {
-                    let _ = reply.send(result.clone());
+                if let Err(error) = &result {
+                    record_writer_error(&profile, error);
                 }
-                result?;
+                match reply {
+                    Some(reply) => {
+                        let result = match unreported_error.take() {
+                            Some(error) => Err(error),
+                            None => result,
+                        };
+                        if let Err(Err(error)) = reply.send(result) {
+                            unreported_error.get_or_insert(error);
+                        }
+                    }
+                    None => {
+                        if let Err(error) = result {
+                            unreported_error.get_or_insert(error);
+                        }
+                    }
+                }
             }
             WriteCommand::Optimize(reply) => {
+                // An optimize that fails loses nothing: the next pass
+                // retries the same backlog.
                 let result = optimize_sweep(&conn);
-                if let Some(reply) = reply {
-                    let _ = reply.send(result.clone());
+                if let Err(error) = &result {
+                    record_writer_error(&profile, error);
                 }
-                result.map(|_| ())?;
+                if let Some(reply) = reply {
+                    let _ = reply.send(result);
+                }
             }
             WriteCommand::Barrier(reply) => {
                 let _ = reply.send(());
@@ -1883,6 +1912,11 @@ fn writer_main(
             WriteCommand::Backup { destination, reply } => {
                 let started = Instant::now();
                 let result = (|| {
+                    if let Some(error) = unreported_error.take() {
+                        return Err(format!(
+                            "refusing logs backup after an unreported write failure: {error}"
+                        ));
+                    }
                     conn.execute("INSERT INTO logs(logs) VALUES ('flush')", [])
                         .map_err(|error| format!("flush logs for backup: {error}"))?;
                     optimize_all_backlog(&conn)?;
@@ -1906,9 +1940,11 @@ fn writer_main(
                 let checkpoint_started = Instant::now();
                 let checkpoint = checkpoint_wal(&conn, "logs").map(|_| ());
                 record_checkpoint(&profile, checkpoint_started.elapsed(), &checkpoint);
-                let result = match (flush, checkpoint) {
-                    (Err(error), _) | (Ok(()), Err(error)) => Err(error),
-                    (Ok(()), Ok(())) => Ok(()),
+                let result = match (unreported_error.take(), flush, checkpoint) {
+                    (Some(error), _, _) | (None, Err(error), _) | (None, Ok(()), Err(error)) => {
+                        Err(error)
+                    }
+                    (None, Ok(()), Ok(())) => Ok(()),
                 };
                 let _ = reply.send(result.clone());
                 return result;
@@ -2579,6 +2615,11 @@ fn contain_read_panic<T>(read: impl FnOnce() -> Result<T, String>) -> Result<T, 
             .unwrap_or_else(|| "unknown panic".to_string());
         Err(format!("internal error: logs read panicked: {message}"))
     })
+}
+
+/// Keep a writer failure where the stats endpoint reports it.
+fn record_writer_error(profile: &StdMutex<QueueProfile>, error: &str) {
+    profile_lock(profile).last_error = Some(error.to_owned());
 }
 
 fn profile_lock(profile: &StdMutex<QueueProfile>) -> std::sync::MutexGuard<'_, QueueProfile> {

@@ -42,6 +42,13 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   and aborted the logs server. Filters may now nest 128 levels, and a
   deeper one is refused with a 400, in queries, `| filter`, live tail and
   `global_filter` (#210).
+- The logs server's writer thread exited on its first failed ingest, flush
+  or optimize (a full disk, say). Every later ingest then failed with 500
+  until a restart, and rows still buffered were lost at shutdown. A failed
+  command is now reported to its caller and the writer carries on; a
+  failure no caller received is reported by the next explicit flush,
+  backup or shutdown, and the latest one appears as `last_error` in stats
+  (#211).
 
 ## [0.11.4] — 2026-12-05
 
