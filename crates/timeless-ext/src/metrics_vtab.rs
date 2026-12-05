@@ -1606,6 +1606,7 @@ unsafe impl<'vtab> VTab<'vtab> for MetricsTab {
             connection: self.connection,
             table_name: self.table_name.clone(),
             rows: Vec::new(),
+            rowids: Default::default(),
             series: Vec::new(),
             pos: 0,
             phantom: PhantomData,
@@ -1987,6 +1988,8 @@ pub struct MetricsCursor<'vtab> {
     connection: shared::ConnectionIdentity,
     table_name: String,
     rows: Vec<OutRow>,
+    /// Content rowids, stable across the scans of one statement (#261).
+    rowids: crate::rowid::ContentRowids,
     series: Vec<SeriesRow>,
     pos: usize,
     /// Ties the cursor lifetime to its vtab so Rust prevents use-after-free.
@@ -2111,6 +2114,7 @@ unsafe impl VTabCursor for MetricsCursor<'_> {
         // reads that connection's snapshot and waits for no writer; if it
         // is the writer, what it has buffered is stored first.
         let _bind = DbGuard::bind(self.db);
+        self.rowids.reset();
         MetricsTab::store_own_writes(&self.shared, self.db)?;
         self.shared
             .engine
@@ -2243,6 +2247,7 @@ unsafe impl VTabCursor for MetricsCursor<'_> {
 
     fn next(&mut self) -> Result<()> {
         self.pos += 1;
+        self.rowids.advance();
         Ok(())
     }
 
@@ -2272,10 +2277,20 @@ unsafe impl VTabCursor for MetricsCursor<'_> {
         }
     }
 
-    /// Synthetic rowid = position in the materialized result. Only stable
-    /// within one scan, which is all SQLite requires of us here.
+    /// A rowid from the point's content (series id, ts, value bits), not
+    /// its scan position: a MULTI-INDEX OR merges scans by rowid (#261).
     fn rowid(&self) -> Result<i64> {
-        Ok(self.pos as i64)
+        let row = self
+            .rows
+            .get(self.pos)
+            .ok_or_else(|| module_err("metrics cursor has no current row".into()))?;
+        let series = self
+            .series
+            .get(row.series as usize)
+            .ok_or_else(|| module_err("metrics cursor row has no series".into()))?;
+        Ok(self
+            .rowids
+            .rowid((&series.series_id, row.ts, row.value.to_bits())))
     }
 }
 
@@ -4706,5 +4721,64 @@ mod disk_series_tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("index_cache"), "{err}");
+    }
+}
+
+#[cfg(all(test, feature = "embedded"))]
+mod or_plan_tests {
+    use super::*;
+
+    /// An `OR` across two columns runs as a MULTI-INDEX OR, merged by rowid:
+    /// every matching point comes back exactly once (#261).
+    #[test]
+    fn or_across_columns_returns_each_point_once() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::register_telemetry(&db).unwrap();
+        db.execute_batch("CREATE VIRTUAL TABLE metrics USING timeless_metrics;")
+            .unwrap();
+        for i in 0..12_i64 {
+            let name = if i % 3 == 0 { "cpu" } else { "mem" };
+            db.execute(
+                "INSERT INTO metrics(name, ts, value, labels) VALUES (?1, ?2, ?3, '{\"host\":\"h\"}')",
+                rusqlite::params![name, 1_000 + i, i as f64],
+            )
+            .unwrap();
+        }
+        db.execute_batch(
+            "INSERT INTO metrics(metrics) VALUES ('flush');
+             CREATE TEMP TABLE copy AS SELECT name, ts, value, series_id FROM metrics;",
+        )
+        .unwrap();
+        let mem_series: i64 = db
+            .query_row(
+                "SELECT series_id FROM temp.copy WHERE name = 'mem' LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let condition = format!("name = 'cpu' OR series_id = {mem_series}");
+        let plan: String = db
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN SELECT ts FROM metrics WHERE {condition}"
+            ))
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap()
+            .join(" | ");
+        let ts = |table: &str| -> String {
+            db.query_row(
+                &format!(
+                    "SELECT group_concat(ts) FROM \
+                     (SELECT ts FROM {table} WHERE {condition} ORDER BY ts)"
+                ),
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(ts("metrics"), ts("temp.copy"), "plan: {plan}");
+        assert!(plan.contains("MULTI-INDEX OR"), "{plan}");
     }
 }

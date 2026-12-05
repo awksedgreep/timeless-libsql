@@ -146,7 +146,7 @@ pub fn status_name(status: u8) -> &'static str {
 /// before they reach the engine. Direct engine users must provide an
 /// object for `attributes`/`resource`/`instrumentation_scope` and arrays
 /// for `events`/`links`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SpanEntry {
     pub trace_id: [u8; 16],
     pub span_id: [u8; 8],

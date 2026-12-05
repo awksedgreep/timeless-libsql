@@ -1088,6 +1088,7 @@ unsafe impl<'vtab> VTab<'vtab> for TracesTab {
             table_name: self.table_name.clone(),
             rows: Vec::new(),
             pos: 0,
+            rowids: Default::default(),
             stream: None,
             current: None,
             attribute_filter: None,
@@ -1458,6 +1459,8 @@ pub struct TracesCursor<'vtab> {
     /// Ordered LIMIT/OFFSET plans retain only their bounded prefix.
     rows: Vec<SpanEntry>,
     pos: usize,
+    /// Content rowids, stable across the scans of one statement (#261).
+    rowids: crate::rowid::ContentRowids,
     /// Unbounded plans decode one block at a time. `current` is the sole row
     /// exposed to SQLite; stopping a SELECT early cannot leave a database-
     /// sized result vector behind the extension boundary.
@@ -1490,6 +1493,7 @@ unsafe impl VTabCursor for TracesCursor<'_> {
         self.current = None;
         self.attribute_filter = None;
         self.pos = 0;
+        self.rowids.reset();
 
         // argv slots were claimed in canonical order (trace, service,
         // kind, status, name, ts lo, ts hi) — the mask alone tells us
@@ -1809,6 +1813,7 @@ unsafe impl VTabCursor for TracesCursor<'_> {
     fn next(&mut self) -> Result<()> {
         let _bind = DbGuard::bind(self.db);
         self.pos += 1;
+        self.rowids.advance();
         if let Some(stream) = self.stream.as_mut() {
             self.current = self
                 .shared
@@ -1880,7 +1885,14 @@ unsafe impl VTabCursor for TracesCursor<'_> {
     }
 
     fn rowid(&self) -> Result<i64> {
-        Ok(self.pos as i64)
+        let row = match self.current.as_ref() {
+            Some(row) => row,
+            None => self
+                .rows
+                .get(self.pos)
+                .ok_or_else(|| module_err("traces cursor has no current row".into()))?,
+        };
+        Ok(self.rowids.rowid(row))
     }
 }
 
@@ -2853,5 +2865,65 @@ mod schema_spike_tests {
             assert_eq!(summaries, 1);
         }
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(all(test, feature = "embedded"))]
+mod or_plan_tests {
+    use super::*;
+
+    /// An `OR` across two columns runs as a MULTI-INDEX OR, merged by rowid:
+    /// every matching span comes back exactly once (#261).
+    #[test]
+    fn or_across_columns_returns_each_span_once() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::register_telemetry(&db).unwrap();
+        db.execute_batch("CREATE VIRTUAL TABLE traces USING timeless_traces;")
+            .unwrap();
+        for i in 0..12_i64 {
+            let service = if i % 3 == 0 { "a" } else { "b" };
+            let status = if i % 2 == 0 { "error" } else { "ok" };
+            db.execute(
+                "INSERT INTO traces (trace_id, span_id, name, service, kind, status, start_ts, duration_ns) \
+                 VALUES (?1, ?2, 'op', ?3, 'server', ?4, ?5, 1)",
+                rusqlite::params![
+                    format!("{:032x}", i + 1),
+                    format!("{:016x}", i + 1),
+                    service,
+                    status,
+                    1_753_000_000_000_000_000 + i
+                ],
+            )
+            .unwrap();
+        }
+        db.execute_batch(
+            "INSERT INTO traces(traces) VALUES ('flush');
+             CREATE TEMP TABLE copy AS SELECT service, status, start_ts FROM traces;",
+        )
+        .unwrap();
+        let condition = "service = 'a' OR status = 'error'";
+        let plan: String = db
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN SELECT start_ts FROM traces WHERE {condition}"
+            ))
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap()
+            .join(" | ");
+        let ts = |table: &str| -> String {
+            db.query_row(
+                &format!(
+                    "SELECT group_concat(start_ts) FROM \
+                     (SELECT start_ts FROM {table} WHERE {condition} ORDER BY start_ts)"
+                ),
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(ts("traces"), ts("temp.copy"), "plan: {plan}");
+        assert!(plan.contains("MULTI-INDEX OR"), "{plan}");
     }
 }

@@ -81,6 +81,10 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   replaced with the receipt time, and `_time: 0` means the receipt time
   instead of 1970. `_stream_fields` is documented as accepted and ignored
   (#255).
+- An `OR` across two columns of a traces or metrics table (`service = 'a'
+  OR status = 'error'`) dropped or repeated rows: SQLite runs it as one scan
+  per branch merged by rowid, and the rowid was the scan position. Rowids
+  now come from the row's content, as the logs table's do since #230 (#261).
 ## [0.11.7] — 2026-12-05
 
 ### Fixed
