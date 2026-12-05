@@ -325,6 +325,11 @@ pub struct LogsTab {
     /// see metrics_vtab.rs and shared.rs for the full story.
     shared: Arc<SharedEngine<BlockEngine>>,
     key: RegistryKey,
+    /// The schema cookie a close-time flush checks (#270).
+    schema_watch: std::rc::Rc<crate::close_flush::SchemaWatch>,
+    /// Set by xDestroy: the table is being dropped, so its buffer is not
+    /// flushed on the way out.
+    dropping: std::cell::Cell<bool>,
     query_reports: Arc<LogQueryReportState>,
     /// True while THIS connection's write txn holds the writer gate.
     gate_held: bool,
@@ -603,6 +608,11 @@ impl LogsTab {
             )
             .map_err(module_err)
         })?;
+        // Held for the connection's life, not only the vtab's: a schema
+        // reset disconnects the old vtab before the new one connects, which
+        // dropped a sole-owned engine and its committed, unflushed rows
+        // (#270).
+        shared::pin_engine(handle, &key, shared_engine.clone());
         shared_engine.engine.set_retention(retention);
         shared_engine.engine.set_auto_optimize_interval(
             load_auto_optimize(&host, &database, &table).map_err(module_err)?,
@@ -623,6 +633,7 @@ impl LogsTab {
         let schema = CString::new(schema)
             .map_err(|_| module_err(format!("table/key name contains NUL: {table:?}")))?;
 
+        let schema_watch = crate::close_flush::SchemaWatch::new(handle, &database);
         Ok((
             Cow::Owned(schema),
             LogsTab {
@@ -636,6 +647,8 @@ impl LogsTab {
                 shared: shared_engine,
                 key,
                 query_reports,
+                schema_watch,
+                dropping: std::cell::Cell::new(false),
                 gate_held: false,
                 rowid_counter: 0,
             },
@@ -1260,6 +1273,7 @@ unsafe impl<'vtab> VTab<'vtab> for LogsTab {
         Ok(LogsCursor {
             base: ffi::sqlite3_vtab_cursor::default(),
             shared: Arc::clone(&self.shared),
+            schema_watch: std::rc::Rc::clone(&self.schema_watch),
             db: self.db,
             connection: self.connection,
             table_name: self.table_name.clone(),
@@ -1284,6 +1298,18 @@ unsafe impl<'vtab> VTab<'vtab> for LogsTab {
 /// Defensive gate release on teardown — see metrics_vtab.rs.
 impl Drop for LogsTab {
     fn drop(&mut self) {
+        // The last connection out flushes committed rows rather than
+        // dropping them with the engine (#270).
+        if !self.gate_held && !self.dropping.get() {
+            crate::close_flush::flush_on_close(crate::close_flush::Closing {
+                db: self.db,
+                connection: self.connection,
+                table: &self.table_name,
+                key: &self.key,
+                shared: &self.shared,
+                watch: &self.schema_watch,
+            });
+        }
         self.release_write_gate();
         self.query_reports
             .clear(&self.database_name, &self.table_name);
@@ -1305,6 +1331,7 @@ impl CreateVTab<'_> for LogsTab {
     }
 
     fn destroy(&self) -> Result<()> {
+        self.dropping.set(true);
         shared::pin_for_drop(self.db, self.connection, &self.key, &self.shared);
         let _bind = DbGuard::bind(self.db);
         let host = unsafe { Connection::from_handle(self.db) }?;
@@ -1476,6 +1503,8 @@ impl TransactionVTab<'_> for LogsTab {
         let _bind = DbGuard::bind(self.db);
         self.acquire_write_gate()?;
         self.shared.engine.txn_begin();
+        // The statement's transaction has verified the schema (#270).
+        self.schema_watch.note_verified();
         Ok(())
     }
 
@@ -1537,6 +1566,7 @@ impl SavepointVTab for LogsTab {
 pub struct LogsCursor<'vtab> {
     base: ffi::sqlite3_vtab_cursor,
     shared: Arc<SharedEngine<BlockEngine>>,
+    schema_watch: std::rc::Rc<crate::close_flush::SchemaWatch>,
     /// The connection driving this scan (bound in filter()).
     db: *mut ffi::sqlite3,
     connection: shared::ConnectionIdentity,
@@ -1632,6 +1662,8 @@ unsafe impl VTabCursor for LogsCursor<'_> {
     /// this path). Ordered scans retain their canonical row order; unordered
     /// scans prime a projection-aware stream over an owned snapshot.
     fn filter(&mut self, idx_num: c_int, idx_str: Option<&str>, args: &Filters<'_>) -> Result<()> {
+        // The scan's transaction has verified the schema (#270).
+        self.schema_watch.note_verified();
         let started = Instant::now();
         self.finish_stream(true);
         self.rows.clear();

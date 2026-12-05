@@ -729,6 +729,14 @@ pub(crate) fn pin_engine(
     }
 }
 
+/// Whether this connection pins the engine under `key`: one of the strong
+/// references a closing table can count as its own (#270).
+pub(crate) fn pinned_by(db: *mut ffi::sqlite3, key: &RegistryKey) -> bool {
+    conn_pins_lock()
+        .get(&(db as usize))
+        .is_some_and(|state| state.engines.contains_key(key))
+}
+
 /// The process-global registry. Weak values: the registry must never
 /// keep an engine alive by itself — when the last vtab instance
 /// disconnects, the engine (and its buffered, pre-durable points) is

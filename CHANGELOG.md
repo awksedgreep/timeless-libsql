@@ -75,6 +75,15 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
 
   The same reads now peak at 506 MB and 1.31 GB, with byte-identical
   responses (#269).
+- Logs and traces: a clean close discarded committed rows that had not been
+  flushed, which only a crash should do. When the last connection in the
+  process that uses a logs or traces table closes with no transaction open,
+  the table now flushes its buffer in a transaction of its own first. Best
+  effort: the flush is skipped when a transaction is open, when another
+  connection changed the schema since this one last read or wrote the table,
+  or when it fails (busy, read-only, defensive mode). A connection now keeps
+  its engine until it closes, so another connection's DDL no longer drops
+  the buffer when SQLite reconnects the table (#270).
 
 ## [0.11.8] — 2026-12-05
 

@@ -254,6 +254,11 @@ pub struct TracesTab {
     /// see metrics_vtab.rs and shared.rs for the full story.
     shared: Arc<SharedEngine<SpanBlockEngine>>,
     key: RegistryKey,
+    /// The schema cookie a close-time flush checks (#270).
+    schema_watch: std::rc::Rc<crate::close_flush::SchemaWatch>,
+    /// Set by xDestroy: the table is being dropped, so its buffer is not
+    /// flushed on the way out.
+    dropping: std::cell::Cell<bool>,
     /// True while THIS connection's write txn holds the writer gate.
     gate_held: bool,
     rowid_counter: i64,
@@ -464,6 +469,11 @@ impl TracesTab {
             )
             .map_err(module_err)
         })?;
+        // Held for the connection's life, not only the vtab's: a schema
+        // reset disconnects the old vtab before the new one connects, which
+        // dropped a sole-owned engine and its committed, unflushed rows
+        // (#270).
+        shared::pin_engine(handle, &key, shared_engine.clone());
         shared_engine.engine.set_retention(retention);
         shared_engine
             .engine
@@ -487,6 +497,7 @@ impl TracesTab {
         let schema = CString::new(schema)
             .map_err(|_| module_err(format!("table name contains NUL: {table:?}")))?;
 
+        let schema_watch = crate::close_flush::SchemaWatch::new(handle, &database);
         Ok((
             Cow::Owned(schema),
             TracesTab {
@@ -497,6 +508,8 @@ impl TracesTab {
                 database_name: database,
                 shared: shared_engine,
                 key,
+                schema_watch,
+                dropping: std::cell::Cell::new(false),
                 gate_held: false,
                 rowid_counter: 0,
             },
@@ -1098,6 +1111,7 @@ unsafe impl<'vtab> VTab<'vtab> for TracesTab {
         Ok(TracesCursor {
             base: ffi::sqlite3_vtab_cursor::default(),
             shared: Arc::clone(&self.shared),
+            schema_watch: std::rc::Rc::clone(&self.schema_watch),
             db: self.db,
             connection: self.connection,
             table_name: self.table_name.clone(),
@@ -1115,6 +1129,18 @@ unsafe impl<'vtab> VTab<'vtab> for TracesTab {
 /// Defensive gate release on teardown — see metrics_vtab.rs.
 impl Drop for TracesTab {
     fn drop(&mut self) {
+        // The last connection out flushes committed rows rather than
+        // dropping them with the engine (#270).
+        if !self.gate_held && !self.dropping.get() {
+            crate::close_flush::flush_on_close(crate::close_flush::Closing {
+                db: self.db,
+                connection: self.connection,
+                table: &self.table_name,
+                key: &self.key,
+                shared: &self.shared,
+                watch: &self.schema_watch,
+            });
+        }
         self.release_write_gate();
     }
 }
@@ -1134,6 +1160,7 @@ impl CreateVTab<'_> for TracesTab {
     }
 
     fn destroy(&self) -> Result<()> {
+        self.dropping.set(true);
         shared::pin_for_drop(self.db, self.connection, &self.key, &self.shared);
         let _bind = DbGuard::bind(self.db);
         let host = unsafe { Connection::from_handle(self.db) }?;
@@ -1405,6 +1432,8 @@ impl TransactionVTab<'_> for TracesTab {
         let _bind = DbGuard::bind(self.db);
         self.acquire_write_gate()?;
         self.shared.engine.txn_begin();
+        // The statement's transaction has verified the schema (#270).
+        self.schema_watch.note_verified();
         Ok(())
     }
 
@@ -1467,6 +1496,7 @@ impl SavepointVTab for TracesTab {
 pub struct TracesCursor<'vtab> {
     base: ffi::sqlite3_vtab_cursor,
     shared: Arc<SharedEngine<SpanBlockEngine>>,
+    schema_watch: std::rc::Rc<crate::close_flush::SchemaWatch>,
     /// The connection driving this scan (bound in filter()).
     db: *mut ffi::sqlite3,
     connection: shared::ConnectionIdentity,
@@ -1499,6 +1529,8 @@ unsafe impl VTabCursor for TracesCursor<'_> {
     /// this path, per the Session 3 deadlock lesson). Bounded plans retain a
     /// LIMIT+OFFSET prefix; unbounded plans prime a one-block stream.
     fn filter(&mut self, idx_num: c_int, idx_str: Option<&str>, args: &Filters<'_>) -> Result<()> {
+        // The scan's transaction has verified the schema (#270).
+        self.schema_watch.note_verified();
         // Route block reads to the connection running this SELECT.
         let _bind = DbGuard::bind(self.db);
         if let Some(mut old) = self.stream.take() {

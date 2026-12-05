@@ -59,6 +59,7 @@ compile_error!(
 
 mod batch;
 mod capabilities;
+mod close_flush;
 mod flatjson;
 mod health_vtab;
 mod logs_vtab;
