@@ -9,7 +9,68 @@
 pub(crate) use promql_parser::label::MatchOp;
 pub(crate) use promql_parser::parser::{AtModifier, Expr, NumberLiteral, Offset, VectorSelector};
 
+/// The most brackets and operators a query may hold. The parser and the
+/// lowering passes recurse once per level, and a long operator chain or
+/// deep bracketing overflowed a worker thread's stack and aborted the
+/// process (#160). Every query that can pass the evaluator's nesting limit
+/// of 16 holds far fewer than this.
+pub(crate) const MAX_QUERY_OPERATORS: usize = 1024;
+
+/// Refuse, before any recursive pass, a query whose shape could nest past
+/// [`MAX_QUERY_OPERATORS`]: one linear scan counting brackets and operators
+/// outside string literals and comments. It over-counts (a label matcher's
+/// `=` is one), which only makes it stricter than the depth it bounds.
+pub(crate) fn check_query_shape(input: &str) -> Result<(), String> {
+    let bytes = input.as_bytes();
+    let mut count = 0usize;
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            quote @ (b'"' | b'\'' | b'`') => {
+                index += 1;
+                while index < bytes.len() && bytes[index] != quote {
+                    if quote != b'`' && bytes[index] == b'\\' {
+                        index += 1;
+                    }
+                    index += 1;
+                }
+            }
+            b'#' => {
+                while index < bytes.len() && bytes[index] != b'\n' {
+                    index += 1;
+                }
+            }
+            b'(' | b'[' | b'{' | b'+' | b'-' | b'*' | b'/' | b'%' | b'^' | b'=' | b'<' | b'>'
+            | b'!' => count += 1,
+            byte if byte.is_ascii_alphabetic() || byte == b'_' => {
+                let start = index;
+                while index < bytes.len()
+                    && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
+                {
+                    index += 1;
+                }
+                if matches!(
+                    &input[start..index],
+                    "and" | "or" | "unless" | "atan2" | "default" | "if" | "ifnot"
+                ) {
+                    count += 1;
+                }
+                continue;
+            }
+            _ => {}
+        }
+        if count > MAX_QUERY_OPERATORS {
+            return Err(format!(
+                "query holds more than {MAX_QUERY_OPERATORS} operators and brackets"
+            ));
+        }
+        index += 1;
+    }
+    Ok(())
+}
+
 pub(crate) fn parse(input: &str) -> Result<Expr, String> {
+    check_query_shape(input)?;
     if let Some(number) = parse_underscored_root_number(input)? {
         return Ok(Expr::NumberLiteral(NumberLiteral::new(number)));
     }

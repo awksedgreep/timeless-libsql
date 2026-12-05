@@ -206,6 +206,8 @@ pub(super) fn lower_with_max_lookback(
     if step <= 0 {
         return Err("MetricsQL request step must be positive".into());
     }
+    // Before any of the recursive rewriting passes below (#160).
+    crate::promql::check_query_shape(input)?;
     if let Some((start, construct)) = first_deferred_metricsql_construct(input) {
         return Err(format!(
             "{}: MetricsQL construct \"{construct}\" is deferred; it requires an individual compatibility row with pinned VictoriaMetrics semantics",

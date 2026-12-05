@@ -1776,6 +1776,7 @@ fn enforce_prometheus_grid(
 }
 
 fn lower_promql(input: &str, lookback: i64) -> Result<PromPlan, String> {
+    promql::check_query_shape(input)?;
     if let Some(error) = prometheus_preparse_function_error(input) {
         return Err(error);
     }
@@ -9929,6 +9930,49 @@ fn comma(output: &mut Vec<u8>, index: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every lowering path refuses a query past the operator bound before
+    /// recursing, and the largest query it accepts lowers on a stack no
+    /// bigger than a tokio worker's (#160: a long operator chain or deep
+    /// bracketing overflowed the stack and aborted the process).
+    #[test]
+    fn query_shape_bounds_recursion_on_a_worker_sized_stack() {
+        let limit = promql::MAX_QUERY_OPERATORS;
+        let chain = |terms: usize| format!("1{}", "+1".repeat(terms));
+        let nested = |depth: usize| format!("{}1{}", "(".repeat(depth), ")".repeat(depth));
+        let ors = |terms: usize| format!("a{}", " or a".repeat(terms));
+        std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(move || {
+                for query in [chain(limit), nested(limit), ors(limit)] {
+                    // Accepted by the shape check; the nesting limit then
+                    // refuses it, without exhausting the stack.
+                    let _ = lower_promql(&query, 300_000);
+                    let _ = metricsql::lower_with_max_lookback(
+                        &query, 300_000, 60_000, 300_000, 1_000_000, 1_004_000,
+                    );
+                }
+                for query in [chain(limit + 1), nested(limit + 1), ors(limit + 1)] {
+                    let error = lower_promql(&query, 300_000).unwrap_err();
+                    assert!(error.contains("operators and brackets"), "{error}");
+                    let error = metricsql::lower_with_max_lookback(
+                        &query, 300_000, 60_000, 300_000, 1_000_000, 1_004_000,
+                    )
+                    .unwrap_err();
+                    assert!(error.contains("operators and brackets"), "{error}");
+                }
+                // Strings and comments are not counted.
+                let quoted = format!(
+                    "foo{{a=\"{}\"}} # {}",
+                    "+".repeat(4 * limit),
+                    "(".repeat(4 * limit)
+                );
+                assert!(lower_promql(&quoted, 300_000).is_ok());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
 
     #[test]
     #[ignore = "requires TIMELESS_EXT_PATH pointing at libtimeless_ext"]

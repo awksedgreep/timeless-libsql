@@ -76,6 +76,12 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   table) deleted every series and every windowed rollup at the next flush.
   The high water is now held to one day past the wall clock; such a sample
   outlives retention instead, and `prune-after` remains its repair (#159).
+- A PromQL or MetricsQL query with a very long operator chain or very deep
+  bracketing overflowed a worker thread's stack while parsing and aborted the
+  metrics server. Queries holding more than 1,024 operators and brackets
+  (outside strings and comments) are now refused with a 400 before parsing;
+  the evaluator's nesting limit of 16 already refused every such query
+  after parsing (#160).
 
 ## [0.11.0] — 2026-12-04
 
