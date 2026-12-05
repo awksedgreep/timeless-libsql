@@ -1,7 +1,7 @@
 //! Explicit additive upgrades for legacy extension-owned shadow schemas.
 
 use rusqlite::functions::{Context, FunctionFlags};
-use rusqlite::{ffi, Connection, Error, OptionalExtension, Result};
+use rusqlite::{ffi, Connection, Error, Result};
 
 use crate::{logs_vtab::LogsTab, metrics_vtab::MetricsTab, traces_vtab::TracesTab};
 
@@ -37,21 +37,19 @@ fn resolve_spec(conn: &Connection, spec: &str) -> Result<(String, String)> {
             })
             .unwrap_or(true);
         if attached {
-            return Ok((prefix.to_owned(), unquote(rest)));
+            let schema =
+                crate::catalog::canonical_schema(conn, prefix).unwrap_or_else(|| prefix.to_owned());
+            return Ok(declared(conn, schema, unquote(rest)));
         }
     }
-    Ok(("main".to_owned(), unquote(spec)))
+    Ok(declared(conn, "main".to_owned(), unquote(spec)))
 }
 
-fn shadow_exists(conn: &Connection, database: &str, name: &str) -> Result<bool> {
-    let schema = crate::sql_ident::qualified(database, "sqlite_schema");
-    conn.query_row(
-        &format!("SELECT 1 FROM {schema} WHERE type = 'table' AND name = ?1"),
-        [name],
-        |_| Ok(()),
-    )
-    .optional()
-    .map(|row| row.is_some())
+/// The table named as `schema` declares it (#277).
+fn declared(conn: &Connection, schema: String, table: String) -> (String, String) {
+    let table =
+        crate::catalog::declared_table(conn, &schema, &table).map_or(table, |(name, _)| name);
+    (schema, table)
 }
 
 pub(crate) fn register(db: &Connection) -> Result<()> {
@@ -71,22 +69,28 @@ pub(crate) fn register(db: &Connection) -> Result<()> {
                     "timeless_upgrade: expected 'table' or 'schema.table' (a table whose name contains a dot can be passed as 'schema.\"dotted.name\"')",
                 ));
             }
-            let chunks = format!("{table}_chunks");
-            let trace_blocks = format!("{table}_trace_blocks");
-            let blocks = format!("{table}_blocks");
-            if shadow_exists(&conn, &database, &chunks)? {
-                MetricsTab::upgrade_legacy_schema(handle, &database, &table)?;
-                Ok("timeless_metrics")
-            } else if shadow_exists(&conn, &database, &trace_blocks)? {
-                TracesTab::upgrade_legacy_schema(handle, &database, &table)?;
-                Ok("timeless_traces")
-            } else if shadow_exists(&conn, &database, &blocks)? {
-                LogsTab::upgrade_legacy_schema(handle, &database, &table)?;
-                Ok("timeless_logs")
-            } else {
-                Err(module_err(format!(
+            // The module the table declares, not one guessed from shadow
+            // names another table may own (#278).
+            let module = crate::catalog::declared_table(&conn, &database, &table)
+                .and_then(|(_, sql)| sql)
+                .as_deref()
+                .and_then(crate::catalog::timeless_module);
+            match module {
+                Some("timeless_metrics") => {
+                    MetricsTab::upgrade_legacy_schema(handle, &database, &table)?;
+                    Ok("timeless_metrics")
+                }
+                Some("timeless_traces") => {
+                    TracesTab::upgrade_legacy_schema(handle, &database, &table)?;
+                    Ok("timeless_traces")
+                }
+                Some(_) => {
+                    LogsTab::upgrade_legacy_schema(handle, &database, &table)?;
+                    Ok("timeless_logs")
+                }
+                None => Err(module_err(format!(
                     "timeless_upgrade: {spec:?} is not a timeless virtual table"
-                )))
+                ))),
             }
         },
     )

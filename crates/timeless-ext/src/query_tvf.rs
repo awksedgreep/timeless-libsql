@@ -3771,6 +3771,7 @@ unsafe impl VTabCursor for TraceDiscoveryCursor<'_> {
         };
         let (database, table) = split_spec(self.db, &table_spec);
         let _bind = DbGuard::bind(self.db);
+        require_traces_table(module, &database, &table)?;
         let shared = TracesTab::shared_engine_for(self.db, &database, &table)?;
         let _read = read_permit(&shared, self.db, &table)?;
         self.rows = match service {
@@ -4481,6 +4482,7 @@ unsafe impl VTabCursor for TraceBucketsCursor<'_> {
         let (start, stop, step) = (int(2, "start")?, int(3, "stop")?, int(4, "step")?);
 
         let _bind = DbGuard::bind(self.db);
+        require_traces_table(M, &database, &table)?;
         let shared = TracesTab::shared_engine_for(self.db, &database, &table)?;
         let read = read_permit(&shared, self.db, &table)?;
         let q = timeless_core::SpanQuery {
@@ -4553,37 +4555,32 @@ impl TimelessModule {
     }
 }
 
-/// Which timeless module owns `table`, by shadow-table probe:
-/// `_chunks` → metrics, `_trace_blocks` → traces, `_blocks` without
-/// `_trace_blocks` → logs. One sqlite_schema query on the caller's
-/// connection (DbGuard must be bound).
+/// Which timeless module owns `table`, from its own `CREATE VIRTUAL TABLE
+/// ... USING` text (#278): shadow-table names can belong to another table
+/// (`foo_trace` makes a `foo_trace_blocks`). `table` is as declared (see
+/// [`split_spec`]). DbGuard must be bound.
 fn detect_module(database: &str, table: &str) -> Result<TimelessModule> {
     let conn = shared::current_conn().map_err(module_err)?;
-    let sql = format!(
-        "SELECT name FROM {} WHERE type = 'table' AND name IN (?1, ?2, ?3)",
-        crate::sql_ident::qualified(database, "sqlite_schema")
-    );
-    let chunks = format!("{table}_chunks");
-    let trace_blocks = format!("{table}_trace_blocks");
-    let blocks = format!("{table}_blocks");
-    let mut stmt = conn.prepare(&sql)?;
-    let found: Vec<String> = stmt
-        .query_map(rusqlite::params![chunks, trace_blocks, blocks], |r| {
-            r.get(0)
-        })?
-        .collect::<std::result::Result<_, _>>()?;
-    if found.iter().any(|n| n == &chunks) {
-        Ok(TimelessModule::Metrics)
-    } else if found.iter().any(|n| n == &trace_blocks) {
-        Ok(TimelessModule::Traces)
-    } else if found.iter().any(|n| n == &blocks) {
-        Ok(TimelessModule::Logs)
-    } else {
-        Err(module_err(format!(
-            "no such table: {table} is not a timeless virtual table in schema {database:?} \
-             (no shadow tables found)"
-        )))
+    let sql = crate::catalog::declared_table(&conn, database, table).and_then(|(_, sql)| sql);
+    match sql.as_deref().and_then(crate::catalog::timeless_module) {
+        Some("timeless_metrics") => Ok(TimelessModule::Metrics),
+        Some("timeless_traces") => Ok(TimelessModule::Traces),
+        Some(_) => Ok(TimelessModule::Logs),
+        None => Err(module_err(format!(
+            "no such table: {table} is not a timeless virtual table in schema {database:?}"
+        ))),
     }
+}
+
+fn require_traces_table(caller: &str, database: &str, table: &str) -> Result<()> {
+    let found = detect_module(database, table)?;
+    if found != TimelessModule::Traces {
+        return Err(module_err(format!(
+            "{caller}: {database}.{table} is not a timeless_traces table (found {})",
+            found.name()
+        )));
+    }
+    Ok(())
 }
 
 fn require_logs_table(caller: &str, database: &str, table: &str) -> Result<()> {
@@ -4607,22 +4604,18 @@ fn split_spec(db: *mut ffi::sqlite3, spec: &str) -> (String, String) {
         Some((schema, tbl)) => (schema.to_owned(), tbl.to_owned()),
         None => ("main".to_owned(), spec.to_owned()),
     };
-    let declared = (!db.is_null())
+    let Some(conn) = (!db.is_null())
         .then(|| unsafe { rusqlite::Connection::from_handle(db) }.ok())
         .flatten()
-        .and_then(|conn| {
-            conn.query_row(
-                &format!(
-                    "SELECT name FROM {} WHERE type = 'table' AND name = ?1 COLLATE NOCASE \
-                     ORDER BY name = ?1 DESC LIMIT 1",
-                    crate::sql_ident::qualified(&database, "sqlite_schema")
-                ),
-                [&table],
-                |row| row.get::<_, String>(0),
-            )
-            .ok()
-        });
-    (database, declared.unwrap_or(table))
+    else {
+        return (database, table);
+    };
+    // The schema too (#277): `'MAIN.traces'` must reach the engine that
+    // `'traces'` does, not build a second one over the same shadow tables.
+    let database = crate::catalog::canonical_schema(&conn, &database).unwrap_or(database);
+    let table =
+        crate::catalog::declared_table(&conn, &database, &table).map_or(table, |(name, _)| name);
+    (database, table)
 }
 
 /// Shared single-arg (tbl) best_index for the catalog/stats TVFs.

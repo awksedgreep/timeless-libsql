@@ -49,6 +49,16 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   all of which a span must match. Two `attribute_filter` equalities ANDed
   together returned nothing (SQLite folds them into `'A' = 'B'`) and are now
   refused with an error pointing at the array form (#276).
+- TVFs and `timeless_upgrade`: a schema name in another case
+  (`'MAIN.traces'`) built a second engine over the same shadow tables, which
+  missed buffered rows and reported stale stats. The schema now resolves
+  case-insensitively, like the table (#277).
+- TVFs and `timeless_upgrade`: a table's module is read from its own
+  `CREATE VIRTUAL TABLE ... USING` declaration. It was guessed from
+  shadow-table names, so a logs table `foo` beside a table `foo_trace` was
+  taken for traces, and `timeless_upgrade` then added traces shadow tables to
+  it. Trace discovery and bucket TVFs also check the module before opening an
+  engine (#278).
 
 ## [0.11.9] — 2026-12-05
 
