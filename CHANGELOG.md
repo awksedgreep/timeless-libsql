@@ -83,6 +83,11 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   once its snapshot is taken, checks cancellation per block, counts rows as
   it decodes them, and accepts an optional `max_work_entries` cap
   (advertised as `timeless_log_buckets.max_work_entries`) (#231).
+- An unordered logs scan read its blocks one at a time by id, so an
+  `optimize`, `prune:` or retention on the same connection between two rows
+  failed it ("block row read failed") or, once ids were reused, fed it rows
+  written after it started. Before blocks are deleted or replaced, an open
+  scan still holding one by id now reads its payload first (#234).
 
 ## [0.11.6] — 2026-12-05
 

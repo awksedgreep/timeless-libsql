@@ -426,7 +426,11 @@ struct LogQuerySnapshot {
 /// a time; callers finish the stream when exhausted, cancelled, or dropped.
 pub struct LogQueryStream {
     query: LogQuery,
-    blocks: std::iter::Peekable<std::vec::IntoIter<LogQueryBlockSnapshot>>,
+    /// Blocks still to read. Shared with the engine, which reads the payload
+    /// of any block held here only by location before deleting or
+    /// replacing it, so a write on this connection between two rows of the
+    /// scan cannot make it fail or read a reused id (#234).
+    blocks: PendingBlocks,
     /// Set for an ordered stream: blocks open in time order and their rows
     /// merge through `merge` (best row on top), which holds only the rows of
     /// blocks overlapping what is still to be returned, instead of every
@@ -443,6 +447,8 @@ pub struct LogQueryStream {
     clp_skipped_rows: u64,
     finished: bool,
 }
+
+type PendingBlocks = Arc<Mutex<std::collections::VecDeque<LogQueryBlockSnapshot>>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct QuerySequence {
@@ -673,6 +679,9 @@ pub struct BlockEngine {
     /// The store generation `index` reflects (see
     /// [`BlockStore::generation`]); None for a private store.
     index_generation: Mutex<Option<i64>>,
+    /// The pending blocks of every open stream (see `LogQueryStream`).
+    open_streams:
+        Mutex<Vec<std::sync::Weak<Mutex<std::collections::VecDeque<LogQueryBlockSnapshot>>>>>,
     /// The live index-key allowlist: `config.index_keys` at construction,
     /// replaced by reindex. Flush terms and query planning read it, so a
     /// reindex takes effect for every session of this engine at once
@@ -756,6 +765,7 @@ impl BlockEngine {
             buffer: Mutex::new(Vec::new()),
             index: Mutex::new(index),
             index_generation: Mutex::new(generation),
+            open_streams: Mutex::new(Vec::new()),
             index_keys: Mutex::new(index_keys),
             txn_active: AtomicBool::new(false),
             txn: Mutex::new(TxnJournal::default()),
@@ -2025,6 +2035,7 @@ impl BlockEngine {
         // rows under the same rowids, partition tags ride along);
         // removing a block this txn itself created just cancels the
         // add; new blocks journal their locs.
+        self.pin_stream_payloads(&removes)?;
         let mut j = self.txn_guard();
         let add_metas: Vec<BlockMeta> = adds.iter().map(|b| b.meta).collect();
         outcome.blocks_removed = removes.len();
@@ -2267,6 +2278,7 @@ impl BlockEngine {
         if victims.is_empty() {
             return Ok(0);
         }
+        self.pin_stream_payloads(&victims)?;
         let errors = self.store.delete_blocks(&victims);
         if !errors.is_empty() {
             return Err(format!("prune errors: {}", errors.join("; ")));
@@ -2692,7 +2704,7 @@ impl BlockEngine {
         let buffered_work = snapshot.buffered_entries_considered as u64;
         Ok(LogQueryStream {
             query: q.clone(),
-            blocks: snapshot.blocks.into_iter().peekable(),
+            blocks: self.register_stream_blocks(snapshot.blocks),
             order: None,
             merge: BinaryHeap::new(),
             buffered: snapshot.buffered.into_iter(),
@@ -2744,8 +2756,8 @@ impl BlockEngine {
             max_work_entries,
             after_snapshot,
         )?;
-        let mut blocks: Vec<_> =
-            std::mem::replace(&mut stream.blocks, Vec::new().into_iter().peekable()).collect();
+        let mut pending = stream.blocks.lock().unwrap_or_else(|e| e.into_inner());
+        let blocks = pending.make_contiguous();
         match order {
             LogQueryOrder::Asc => blocks.sort_by_key(|block| (block.meta.ts_min, block.sequence)),
             LogQueryOrder::Desc => blocks.sort_by(|a, b| {
@@ -2755,7 +2767,7 @@ impl BlockEngine {
                     .then_with(|| a.sequence.cmp(&b.sequence))
             }),
         }
-        stream.blocks = blocks.into_iter().peekable();
+        drop(pending);
         // Buffered rows follow every block's rows among exact ties, as in
         // the materialized order.
         for (row, entry) in
@@ -2787,18 +2799,21 @@ impl BlockEngine {
             // Open every block that could hold a row ahead of (or tied
             // with) the best one held, then return the best.
             loop {
-                let open = match (stream.blocks.peek(), stream.merge.peek()) {
-                    (None, _) => false,
-                    (Some(_), None) => true,
-                    (Some(block), Some(std::cmp::Reverse(best))) => match order {
-                        LogQueryOrder::Asc => block.meta.ts_min <= best.entry.ts,
-                        LogQueryOrder::Desc => block.meta.ts_max >= best.entry.ts,
-                    },
+                let block = {
+                    let mut pending = stream.blocks.lock().unwrap_or_else(|e| e.into_inner());
+                    let open = match (pending.front(), stream.merge.peek()) {
+                        (None, _) => false,
+                        (Some(_), None) => true,
+                        (Some(block), Some(std::cmp::Reverse(best))) => match order {
+                            LogQueryOrder::Asc => block.meta.ts_min <= best.entry.ts,
+                            LogQueryOrder::Desc => block.meta.ts_max >= best.entry.ts,
+                        },
+                    };
+                    if !open {
+                        break;
+                    }
+                    pending.pop_front().expect("front block")
                 };
-                if !open {
-                    break;
-                }
-                let block = stream.blocks.next().expect("peeked block");
                 let source = block.sequence;
                 let entries = self.stream_block_entries(stream, block)?;
                 for (row, entry) in entries.into_iter().enumerate() {
@@ -2825,7 +2840,12 @@ impl BlockEngine {
                 stream.report.returned_entries += 1;
                 return Ok(Some(entry));
             }
-            if let Some(block) = stream.blocks.next() {
+            let next_block = stream
+                .blocks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop_front();
+            if let Some(block) = next_block {
                 let entries = self.stream_block_entries(stream, block)?;
                 stream.decoded = entries.into_iter();
                 continue;
@@ -2925,6 +2945,46 @@ impl BlockEngine {
         stream.report.query_total_ns += elapsed;
         self.store.check_cancelled()?;
         Ok(entries)
+    }
+
+    /// Share a stream's pending blocks with the engine (see
+    /// [`Self::pin_stream_payloads`]). Blocks already holding their payload
+    /// need no protection, so neither does a stream of only those.
+    fn register_stream_blocks(&self, blocks: Vec<LogQueryBlockSnapshot>) -> PendingBlocks {
+        let by_location = blocks.iter().any(|block| block.payload.is_none());
+        let pending = Arc::new(Mutex::new(std::collections::VecDeque::from(blocks)));
+        if by_location {
+            let mut open = self.open_streams.lock().unwrap_or_else(|e| e.into_inner());
+            open.retain(|stream| stream.strong_count() > 0);
+            open.push(Arc::downgrade(&pending));
+        }
+        pending
+    }
+
+    /// Before blocks are deleted or replaced, give every open stream that
+    /// still holds one of them only by location its payload. A stream reads
+    /// blocks lazily, one per step, and a write on the same connection
+    /// between steps is visible to that connection's reads: the block was
+    /// gone ("block row read failed"), or its id reused by a newer block
+    /// whose rows the scan then returned (#234).
+    fn pin_stream_payloads(&self, removed: &[BlockLoc]) -> Result<(), String> {
+        let streams: Vec<PendingBlocks> = {
+            let mut open = self.open_streams.lock().unwrap_or_else(|e| e.into_inner());
+            open.retain(|stream| stream.strong_count() > 0);
+            open.iter().filter_map(std::sync::Weak::upgrade).collect()
+        };
+        for stream in streams {
+            let mut pending = stream.lock().unwrap_or_else(|e| e.into_inner());
+            for block in pending.iter_mut() {
+                if let (None, Some(location)) = (&block.payload, block.location) {
+                    if removed.iter().any(|removed| removed.id == location.id) {
+                        block.payload = Some(self.store.read_block(&location)?);
+                        block.location = None;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn finish_query_stream(

@@ -2272,4 +2272,43 @@ mod schema_tests {
         db.execute_batch("INSERT INTO logs(logs) VALUES ('reindex:service,tgx')")
             .unwrap();
     }
+
+    /// A write on the scanning connection between two rows of an unordered
+    /// scan neither fails the scan nor feeds it newer rows (#234).
+    #[test]
+    fn same_connection_writes_mid_scan_keep_the_scan_whole() {
+        for writes in [
+            "INSERT INTO logs(logs) VALUES ('optimize')",
+            "INSERT INTO logs(logs) VALUES ('prune:999999');
+             WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 299)
+             INSERT INTO logs(ts, level, message) SELECT 5000000 + i, 'info', 'new' FROM n;
+             INSERT INTO logs(logs) VALUES ('flush');",
+        ] {
+            let db = Connection::open_in_memory().unwrap();
+            crate::register_telemetry(&db).unwrap();
+            db.execute_batch("CREATE VIRTUAL TABLE logs USING timeless_logs;")
+                .unwrap();
+            for flush in 0..3 {
+                db.execute_batch(&format!(
+                    "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 99)
+                     INSERT INTO logs(ts, level, message)
+                       SELECT {} + i, 'info', 'old' FROM n;
+                     INSERT INTO logs(logs) VALUES ('flush');",
+                    1000 + flush * 1000
+                ))
+                .unwrap();
+            }
+            let mut stmt = db.prepare("SELECT ts, message FROM logs").unwrap();
+            let mut rows = stmt.query([]).unwrap();
+            let mut seen = Vec::new();
+            let first = rows.next().unwrap().unwrap();
+            seen.push(first.get::<_, String>(1).unwrap());
+            db.execute_batch(writes).unwrap();
+            while let Some(row) = rows.next().unwrap() {
+                seen.push(row.get::<_, String>(1).unwrap());
+            }
+            assert_eq!(seen.len(), 300, "{writes}");
+            assert!(seen.iter().all(|message| message == "old"), "{writes}");
+        }
+    }
 }
