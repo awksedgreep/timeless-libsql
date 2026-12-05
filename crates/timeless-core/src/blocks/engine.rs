@@ -664,6 +664,9 @@ pub struct BlockEngine {
     /// optimize() and prune() plan from this; the QUERY path asks the
     /// store instead (posting lists live store-side).
     index: Mutex<Vec<IndexEntry>>,
+    /// The store generation `index` reflects (see
+    /// [`BlockStore::generation`]); None for a private store.
+    index_generation: Mutex<Option<i64>>,
     /// The live index-key allowlist: `config.index_keys` at construction,
     /// replaced by reindex. Flush terms and query planning read it, so a
     /// reindex takes effect for every session of this engine at once
@@ -699,7 +702,9 @@ impl BlockEngine {
     /// these immediately (in the vtab this runs re-entrantly during
     /// xCreate/xConnect, which is safe: the calling thread already
     /// holds the connection).
-    pub fn new(store: Box<dyn BlockStore>, config: BlockEngineConfig) -> Result<Self, String> {
+    /// Load the block index from the store: every block's metadata, with
+    /// the level partition derived from the `level:` postings.
+    fn load_index(store: &dyn BlockStore) -> Result<Vec<IndexEntry>, String> {
         let scanned = store.scan()?;
 
         // Partition derivation: ask the term index which blocks carry
@@ -717,7 +722,7 @@ impl BlockEngine {
                 e.1 = lvl;
             }
         }
-        let index = scanned
+        Ok(scanned
             .into_iter()
             .map(|(meta, loc)| IndexEntry {
                 meta,
@@ -729,7 +734,12 @@ impl BlockEngine {
                     _ => None,
                 },
             })
-            .collect();
+            .collect())
+    }
+
+    pub fn new(store: Box<dyn BlockStore>, config: BlockEngineConfig) -> Result<Self, String> {
+        let index = Self::load_index(store.as_ref())?;
+        let generation = store.generation()?;
 
         let auto_optimize_seed = config.auto_optimize_interval_flushes;
         let index_keys = Arc::new(config.index_keys.clone());
@@ -739,6 +749,7 @@ impl BlockEngine {
             transition: RwLock::new(()),
             buffer: Mutex::new(Vec::new()),
             index: Mutex::new(index),
+            index_generation: Mutex::new(generation),
             index_keys: Mutex::new(index_keys),
             txn_active: AtomicBool::new(false),
             txn: Mutex::new(TxnJournal::default()),
@@ -784,6 +795,39 @@ impl BlockEngine {
     /// The live index-key allowlist.
     pub fn index_keys(&self) -> Arc<Vec<String>> {
         Arc::clone(&self.index_keys_lock())
+    }
+
+    /// Reload the index if another engine changed the stored blocks since
+    /// this one last looked. Call with the transition lock held, before
+    /// planning any write: planning from a stale index deleted blocks
+    /// another process had just written (reusing a pruned id) and failed
+    /// optimize on blocks it had already removed (#216).
+    fn refresh_index_if_stale(&self) -> Result<(), String> {
+        let Some(current) = self.store.generation()? else {
+            return Ok(());
+        };
+        let mut seen = self
+            .index_generation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if *seen == Some(current) {
+            return Ok(());
+        }
+        let index = Self::load_index(self.store.as_ref())?;
+        *self.index_lock() = index;
+        *seen = Some(current);
+        Ok(())
+    }
+
+    /// Record that the index matches the store after this engine's own
+    /// write, so it does not reload for a change it made itself.
+    fn note_own_write(&self) -> Result<(), String> {
+        let current = self.store.generation()?;
+        *self
+            .index_generation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = current;
+        Ok(())
     }
 
     fn transition_write(&self) -> RwLockWriteGuard<'_, ()> {
@@ -1180,6 +1224,7 @@ impl BlockEngine {
 
     fn flush_inner(&self) -> Result<usize, String> {
         let _transition = self.transition_write();
+        self.refresh_index_if_stale()?;
         // Transition is already exclusive; journal before buffer/index, then hold
         // the buffer lock for the whole flush so a concurrent push
         // can't slip entries between encode and clear. Single-threaded
@@ -1241,6 +1286,7 @@ impl BlockEngine {
 
         let store_started = Instant::now();
         let locs = self.store.put_blocks(&blocks)?;
+        self.note_own_write()?;
         let store_ns = elapsed_ns(store_started);
         // The entries just became durable: accrue their logical raw
         // bytes in the same host transaction as the block rows, so a
@@ -1428,6 +1474,7 @@ impl BlockEngine {
         // Exclusive: no flush may write blocks under the old list while
         // existing ones are rewritten under the new one.
         let _transition = self.transition_write();
+        self.refresh_index_if_stale()?;
         let blocks = self.store.scan()?;
         let mut rewritten = 0usize;
 
@@ -1439,6 +1486,7 @@ impl BlockEngine {
             self.store.check_cancelled()?;
             rewritten += 1;
         }
+        self.note_own_write()?;
 
         self.store
             .save_meta("index_keys", index_keys.join(",").as_bytes())?;
@@ -1860,6 +1908,7 @@ impl BlockEngine {
 
     fn optimize_inner(&self, max_entries: Option<usize>) -> Result<OptimizeOutcome, String> {
         let _transition = self.transition_write();
+        self.refresh_index_if_stale()?;
         // Snapshot the index; plan on the copy (no lock held while payloads
         // are read/decoded).
         let candidates: Vec<IndexEntry> = self
@@ -1998,6 +2047,7 @@ impl BlockEngine {
                 }
             })?;
         drop(j);
+        self.note_own_write()?;
         self.persist_compression_totals(
             outcome.raw_input_bytes,
             outcome.raw_output_bytes,
@@ -2182,6 +2232,7 @@ impl BlockEngine {
 
     pub fn prune(&self, cutoff: i64) -> Result<usize, String> {
         let _transition = self.transition_write();
+        self.refresh_index_if_stale()?;
         // Transition is already exclusive; journal before buffer/index. Two things
         // must be undoable: the buffer retain (it may drop PRE-txn
         // entries, and it shifts positions, invalidating the mark) and
@@ -2214,6 +2265,7 @@ impl BlockEngine {
         if !errors.is_empty() {
             return Err(format!("prune errors: {}", errors.join("; ")));
         }
+        self.note_own_write()?;
         {
             let mut index = self.index_lock();
             if let Some(j) = j.as_deref_mut() {

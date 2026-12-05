@@ -803,6 +803,9 @@ fn raw_optimize_query_round_trip_is_exact() {
 struct SharedStore(Arc<MemBlockStore>);
 
 impl BlockStore for SharedStore {
+    fn generation(&self) -> Result<Option<i64>, String> {
+        self.0.generation()
+    }
     fn replace_terms(&self, loc: &BlockLoc, terms: &[String]) -> Result<(), String> {
         self.0.replace_terms(loc, terms)
     }
@@ -3229,4 +3232,31 @@ fn a_rolled_back_reindex_restores_the_live_keys() {
     engine.reindex(&["host".to_string()]).unwrap();
     engine.txn_rollback();
     assert_eq!(*engine.index_keys(), vec!["service".to_string()]);
+}
+
+/// Two engines on one store (two processes on one file): each one's writes
+/// must be seen by the other before it plans a write. A stale index made
+/// optimize read a block the other engine had pruned, and (with reused
+/// ids) prune delete the other engine's fresh block (#216).
+#[test]
+fn an_engine_reloads_its_index_after_another_engine_writes() {
+    let store = Arc::new(MemBlockStore::new());
+    let a = BlockEngine::new(Box::new(SharedStore(store.clone())), config(&[])).unwrap();
+    let b = BlockEngine::new(Box::new(SharedStore(store.clone())), config(&[])).unwrap();
+    for ts in [100, 101] {
+        a.push(entry(ts, 1, "old", &[])).unwrap();
+        a.flush().unwrap();
+    }
+    // b was built before a's blocks existed; it must still prune them.
+    assert_eq!(b.prune(200).unwrap(), 2);
+    b.push(entry(10_000, 1, "fresh", &[])).unwrap();
+    b.flush().unwrap();
+    b.push(entry(10_001, 1, "fresh", &[])).unwrap();
+    b.flush().unwrap();
+
+    // a still lists the two pruned blocks and none of b's.
+    a.optimize().unwrap();
+    assert_eq!(a.prune(200).unwrap(), 0);
+    assert_eq!(a.count(&full_range_query()).unwrap(), 2);
+    assert_eq!(a.stats().0, 1, "a's index holds b's merged block");
 }

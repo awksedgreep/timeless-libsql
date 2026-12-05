@@ -70,6 +70,13 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   blocks written afterwards lacked postings for the new keys and the next
   connection pruned them from queries. The engine now switches to the new
   list at once (and back again if the reindex is rolled back) (#215).
+- A logs table written by two processes (or two attachments of one file)
+  planned flush, optimize, prune and retention from a block index loaded
+  at connect, so one process could optimize blocks the other had already
+  pruned ("block row N read failed") or prune a fresh block the other had
+  written under a reused id. Every block change now advances a `block_gen`
+  counter in `_meta`, and an engine reloads its index before a write when
+  the counter has moved since its own last write (#216).
 
 ## [0.11.4] — 2026-12-05
 

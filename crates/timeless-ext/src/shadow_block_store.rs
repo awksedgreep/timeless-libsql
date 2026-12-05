@@ -98,7 +98,11 @@ pub(crate) struct ShadowBlockStore {
     stats_counter_sql: String,
     stats_fallback_sql: String,
     initialize_stats_sql: String,
+    /// Every block or posting change goes through `adjust_stats_sql`,
+    /// which also advances `block_gen` in `_meta`: the generation other
+    /// engines on this table compare to notice the change (#216).
     adjust_stats_sql: String,
+    generation_sql: String,
     stats_fallback: Mutex<Option<BlockStorageStats>>,
     save_meta_sql: String,
     load_meta_sql: String,
@@ -164,8 +168,11 @@ impl ShadowBlockStore {
                 "INSERT INTO {meta}(k,v) VALUES \
                  ('stats_disk_entries',?1),('stats_block_bytes',?2),('stats_raw_bytes',?3), \
                  ('stats_optimize_source_entries',?4),('stats_optimize_source_bytes',?5), \
-                 ('stats_term_rows',?6) \
+                 ('stats_term_rows',?6),('block_gen',1) \
                  ON CONFLICT(k) DO UPDATE SET v=CAST(v AS INTEGER)+excluded.v"
+            ),
+            generation_sql: format!(
+                "SELECT COALESCE((SELECT CAST(v AS INTEGER) FROM {meta} WHERE k='block_gen'), 0)"
             ),
             stats_fallback: Mutex::new(None),
             save_meta_sql: format!("INSERT OR REPLACE INTO {meta} (k, v) VALUES (?1, ?2)"),
@@ -652,6 +659,16 @@ impl BlockStore for ShadowBlockStore {
         stmt.execute(params![key, value])
             .map_err(|e| format!("meta save ({key:?}) failed: {e}"))?;
         Ok(())
+    }
+
+    fn generation(&self) -> Result<Option<i64>, String> {
+        let conn = Self::conn()?;
+        let generation = conn
+            .prepare_cached(&self.generation_sql)
+            .map_err(|e| format!("prepare block generation read failed: {e}"))?
+            .query_row([], |row| row.get(0))
+            .map_err(|e| format!("block generation read failed: {e}"))?;
+        Ok(Some(generation))
     }
 
     fn load_meta(&self, key: &str) -> Result<Option<Vec<u8>>, String> {

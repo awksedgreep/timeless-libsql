@@ -343,6 +343,16 @@ pub trait BlockStore: Send + Sync {
     /// Small key/value config persistence (index_keys, schema version).
     fn save_meta(&self, key: &str, value: &[u8]) -> Result<(), String>;
     fn load_meta(&self, key: &str) -> Result<Option<Vec<u8>>, String>;
+
+    /// A counter every block or posting change advances, shared by every
+    /// engine on the same storage. An engine plans flush, optimize, prune
+    /// and reindex from an in-memory index; when this has moved since its
+    /// own last write, another process (or attachment) changed the blocks
+    /// and the engine reloads the index before planning (#216). `None`, the
+    /// default, means the store is private to one engine.
+    fn generation(&self) -> Result<Option<i64>, String> {
+        Ok(None)
+    }
 }
 
 /// The furthest ahead a retention high water may sit: a day past the wall

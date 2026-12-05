@@ -24,6 +24,10 @@ struct MemInner {
     /// intersection).
     terms: HashMap<String, BTreeSet<i64>>,
     meta_kv: HashMap<String, Vec<u8>>,
+    /// Advanced by every block or posting change (see
+    /// [`BlockStore::generation`]), so engines sharing one store notice
+    /// each other's writes.
+    generation: i64,
 }
 
 #[derive(Default)]
@@ -42,6 +46,7 @@ impl MemBlockStore {
 
     fn insert_one(inner: &mut MemInner, block: &EncodedBlock) -> BlockLoc {
         inner.next_id += 1;
+        inner.generation += 1;
         let id = inner.next_id;
         inner.blocks.insert(id, (block.meta, block.data.clone()));
         for term in &block.terms {
@@ -53,6 +58,7 @@ impl MemBlockStore {
     /// Remove blocks and their posting-list entries together — the same
     /// "posting lists never dangle" contract the SQL store honors.
     fn remove_ids(inner: &mut MemInner, ids: &[i64]) {
+        inner.generation += 1;
         for id in ids {
             inner.blocks.remove(id);
         }
@@ -69,6 +75,7 @@ impl BlockStore for MemBlockStore {
     /// Swap one block's postings, leaving its payload alone. Mirrors the SQL
     fn purge_term_prefix(&self, prefix: &str) -> Result<u64, String> {
         let mut inner = self.lock();
+        inner.generation += 1;
         let before = inner.terms.len();
         inner.terms.retain(|term, _| !term.starts_with(prefix));
         Ok((before - inner.terms.len()) as u64)
@@ -82,6 +89,7 @@ impl BlockStore for MemBlockStore {
         if !inner.blocks.contains_key(&loc.id) {
             return Err(format!("replace_terms: no block {}", loc.id));
         }
+        inner.generation += 1;
 
         inner.terms.retain(|_, set| {
             set.remove(&loc.id);
@@ -93,6 +101,10 @@ impl BlockStore for MemBlockStore {
         }
 
         Ok(())
+    }
+
+    fn generation(&self) -> Result<Option<i64>, String> {
+        Ok(Some(self.lock().generation))
     }
 
     fn put_block(&self, block: &EncodedBlock) -> Result<BlockLoc, String> {
