@@ -9,33 +9,33 @@ reachable from `main`.
 
 ## Current publication status
 
-[`v0.11.5`](https://github.com/awksedgreep/timeless-libsql/releases/tag/v0.11.5)
-was published on 2026-12-05 at 17:20:51 UTC from `main` commit
-`8722120c42bc048a879ef069ef5632851bfb58d3`. A patch release on the 0.11
-line, the first logs-review milestone: logs and traces savepoint rollback,
-retention against a far-future row or a rolled-back `retention:` change,
-oversized flushes, live `reindex:`, a second writer process, and optimized
-rich-level buckets, plus LogsQL server crashes on deep nesting and
-non-transitive sorts and a writer thread that died on one failed write. See
-the [changelog](../CHANGELOG.md).
+[`v0.11.6`](https://github.com/awksedgreep/timeless-libsql/releases/tag/v0.11.6)
+was published on 2026-12-05 at 17:41:43 UTC from `main` commit
+`a1986e242faa91c688d5978824a3a1f7e3f749cb`. A server-only patch release on
+the 0.11 line, the second logs-review milestone: LogsQL grouped field values,
+lowercase logical operators, negated groups and time-filter offsets; one
+response budget across row pipes; chunked, bounded-memory ingest admission;
+live tails that end at shutdown and are byte-limited. See the
+[changelog](../CHANGELOG.md).
 
-The [release workflow](https://github.com/awksedgreep/timeless-libsql/actions/runs/47546490248)
+The [release workflow](https://github.com/awksedgreep/timeless-libsql/actions/runs/47548631904)
 built, identity-checked, and install/remove-drilled the three native
 Linux/macOS archives (Linux x86-64, Linux AArch64, macOS Apple Silicon),
 verified the complete outer `SHA256SUMS`, and published the three archives
 plus that checksum file as permanent release assets. All assets were
 downloaded and verified after publication, including outer and inner
-checksums and manifest source identities (version `0.11.5`, commit
-`8722120` on every target). The complete post-bump local checklist in
+checksums and manifest source identities (version `0.11.6`, commit
+`a1986e2` on every target). The complete post-bump local checklist in
 [RELEASING.md](RELEASING.md) passed before the tag.
 
+`v0.11.5` (commit `8722120`) was the first logs-review milestone;
 `v0.11.4` (commit `5d9b6c3`) restored selective regex query cost; `v0.11.3`
 (commit `e5011a0`), `v0.11.2` (commit `90ed468`) and `v0.11.1` (commit
 `637ae02`) were the three metrics-review milestones. All were published the
 same day and verified the same way.
 
 This is the current download channel. Complete published releases also exist
-for `v0.11.4`, `v0.11.3`, `v0.11.2`, `v0.11.1`, `v0.11.0`, `v0.10.0`, `v0.9.0`, `v0.8.17`, `v0.8.16`, `v0.8.15`, `v0.8.14`, `v0.8.13`, `v0.8.12`, `v0.8.11`, `v0.8.10`, `v0.8.9`, `v0.8.8`, `v0.8.7`, `v0.8.6`, `v0.8.5`, `v0.8.4`, `v0.8.3`, `v0.8.2`,
+for `v0.11.5`, `v0.11.4`, `v0.11.3`, `v0.11.2`, `v0.11.1`, `v0.11.0`, `v0.10.0`, `v0.9.0`, `v0.8.17`, `v0.8.16`, `v0.8.15`, `v0.8.14`, `v0.8.13`, `v0.8.12`, `v0.8.11`, `v0.8.10`, `v0.8.9`, `v0.8.8`, `v0.8.7`, `v0.8.6`, `v0.8.5`, `v0.8.4`, `v0.8.3`, `v0.8.2`,
 `v0.8.1`, `v0.8.0`,
 `v0.7.9`, `v0.7.8`, `v0.7.7`, `v0.7.6`, `v0.7.5` back through `v0.7.1`,
 `v0.6.4`, `v0.6.2`, `v0.6.1`, `v0.6.0`, `v0.5.0`, and `v0.4.2`.
