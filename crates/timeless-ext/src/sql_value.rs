@@ -2,6 +2,26 @@
 
 use rusqlite::types::Value;
 
+/// A constraint or insert value for a TEXT column, after SQLite's TEXT
+/// affinity: text as is, an INTEGER as its decimal digits (`status = 200`
+/// compares `'200'`). A REAL's text form follows SQLite's own printf
+/// rendering, and a BLOB never equals TEXT; both are `Other`, for the
+/// caller to leave to SQLite rather than guess.
+pub(crate) enum TextArg {
+    Null,
+    Text(String),
+    Other,
+}
+
+pub(crate) fn text_affinity(value: Value) -> TextArg {
+    match value {
+        Value::Null => TextArg::Null,
+        Value::Integer(value) => TextArg::Text(value.to_string()),
+        Value::Text(text) => TextArg::Text(text),
+        Value::Real(_) | Value::Blob(_) => TextArg::Other,
+    }
+}
+
 /// Apply SQLite INTEGER affinity to a constraint value used as a durable ID.
 ///
 /// Virtual tables receive the original dynamic value in `xFilter`; declaring a

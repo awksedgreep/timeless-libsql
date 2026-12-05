@@ -21,6 +21,17 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   or the server's periodic flush, as the logs server already documented.
   The behaviour is unchanged (#258).
 
+### Fixed
+
+- The logs table rejected values of another storage class with "Invalid
+  filter parameter type": `status = 200` on an index-key column, `level =
+  1`, and inserts with `ts = '103'` or `104.0` or an integer message or key.
+  It now applies SQLite's TEXT and INTEGER affinities (#242).
+- `WHERE level = 'warn'` returned nothing although the engine filtered for
+  `warning`, because SQLite rechecked the stored `'warning'` against
+  `'warn'`; the engine's answer now stands, as in the TVFs (#243).
+- Documented that index-key columns hold a value's text projection (JSON
+  `null` reads as `'null'`), with `json_extract` for typed tests (#244).
 ## [0.11.7] — 2026-12-05
 
 ### Fixed

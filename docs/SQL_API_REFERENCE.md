@@ -363,7 +363,17 @@ column (`message_contains = 'a' AND message_contains = 'b'`) to false before
 the table sees them, so require a second needle with `message LIKE '%b%'`
 instead. `message_contains IN (...)`, and an `OR` of equalities on that one
 column, which SQLite rewrites to `IN`, return a row once per needle it
-contains; use an `OR` of `message LIKE` patterns to count each row once. Index-key and `level` equalities are pushed
+contains; use an `OR` of `message LIKE` patterns to count each row once.
+
+Values follow SQLite's column affinities: `ts` accepts an integer, integral
+text, or an integral REAL (`'103'`, `104.0`); `level`, `message`, and index-key
+columns accept TEXT or INTEGER, an INTEGER standing for its digits, so
+`status = 200` matches a stored `"200"` or `200`. `level = 'warn'` matches
+`warning` rows, as the TVFs and LogsQL do. An index-key column holds the
+value's text projection: a JSON string's text, any other value's JSON
+(`200`, `true`, `null`, `{"a":1}`), so `200` and `"200"` read alike and JSON
+`null` reads as the text `'null'`, not SQL NULL. Use
+`json_extract(metadata, '$.key')` or `json_type(...)` for typed tests. Index-key and `level` equalities are pushed
 down only under the BINARY collation; under another one (`COLLATE NOCASE`)
 SQLite filters every row itself. A row's `rowid` is a hash of the fields the
 statement reads, stable within the statement (SQLite uses it to merge the

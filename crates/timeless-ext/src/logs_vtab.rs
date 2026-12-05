@@ -1091,6 +1091,14 @@ unsafe impl<'vtab> VTab<'vtab> for LogsTab {
             }
         };
         claim(info, level_c, BIT_LEVEL);
+        if let Some(i) = level_c {
+            // The engine answers level equality exactly, aliases included
+            // (`'warn'` is `warning`, as in the TVFs and LogsQL). SQLite's
+            // recheck would compare the stored `'warning'` with `'warn'`
+            // and drop every row (#243). Every other value, after TEXT
+            // affinity, can only match nothing, which the engine also says.
+            info.constraint_usage(i).set_omit(true);
+        }
         claim(info, lo_c, BIT_TS_LO);
         claim(info, hi_c, BIT_TS_HI);
         claim(info, like_c, BIT_MSG_LIKE);
@@ -1262,11 +1270,28 @@ impl UpdateVTab<'_> for LogsTab {
             }
         }
 
-        let ts: Option<i64> = args.get(2)?;
+        // SQLite does not apply a declared column's affinity to a virtual
+        // table's xUpdate values, so mirror it: INTEGER for ts ('103' and
+        // 104.0 are 103 and 104), TEXT for the text columns (#242).
+        let ts = match args.get::<rusqlite::types::Value>(2)? {
+            rusqlite::types::Value::Null => None,
+            value => Some(crate::sql_value::integer_affinity(value).ok_or_else(|| {
+                module_err("ts must be an integer (or integral text/real)".into())
+            })?),
+        };
         let Some(ts) = ts else {
             return Err(module_err("ts is required (INTEGER)".into()));
         };
-        let level_txt: Option<String> = args.get(3)?;
+        let text_arg = |index: usize, column: &str| -> Result<Option<String>> {
+            match crate::sql_value::text_affinity(args.get::<rusqlite::types::Value>(index)?) {
+                crate::sql_value::TextArg::Null => Ok(None),
+                crate::sql_value::TextArg::Text(text) => Ok(Some(text)),
+                crate::sql_value::TextArg::Other => {
+                    Err(module_err(format!("{column} must be TEXT or INTEGER")))
+                }
+            }
+        };
+        let level_txt: Option<String> = text_arg(3, "level")?;
         let Some(level_txt) = level_txt else {
             return Err(module_err(
                 "level is required (TEXT product severity)".into(),
@@ -1276,7 +1301,7 @@ impl UpdateVTab<'_> for LogsTab {
             .map_err(module_err)?
             .to_owned();
         let level = level_from_name(&severity).map_err(module_err)?;
-        let message: Option<String> = args.get(4)?;
+        let message: Option<String> = text_arg(4, "message")?;
         let Some(message) = message else {
             return Err(module_err("message is required (TEXT)".into()));
         };
@@ -1298,8 +1323,7 @@ impl UpdateVTab<'_> for LogsTab {
         // value is merged into the metadata pairs (overriding a same-key
         // pair from the JSON — the more specific binding wins).
         for (k, key_name) in self.index_keys.iter().enumerate() {
-            let v: Option<String> = args.get(6 + k)?;
-            if let Some(v) = v {
+            if let Some(v) = text_arg(6 + k, key_name)? {
                 sorted.insert(key_name.clone(), serde_json::Value::String(v.clone()));
                 metadata.retain(|(mk, _)| mk != key_name);
                 metadata.push((key_name.clone(), v));
@@ -1585,7 +1609,13 @@ unsafe impl VTabCursor for LogsCursor<'_> {
         // is a valid query that happens to select zero rows).
         let mut impossible = false;
         let (level, severity): (Option<u8>, Option<String>) = if idx_num & BIT_LEVEL != 0 {
-            let v: Option<String> = args.get(next())?;
+            // A non-text value never equals a TEXT level (#242).
+            let v = match crate::sql_value::text_affinity(
+                args.get::<rusqlite::types::Value>(next())?,
+            ) {
+                crate::sql_value::TextArg::Text(text) => Some(text),
+                _ => None,
+            };
             match v.as_deref().map(canonical_severity) {
                 Some(Ok(severity)) => (
                     Some(level_from_name(severity).map_err(module_err)?),
@@ -1646,10 +1676,12 @@ unsafe impl VTabCursor for LogsCursor<'_> {
         let mut metadata_eq: Vec<(String, String)> = Vec::new();
         for (k, key_name) in self.index_keys.iter().enumerate() {
             if idx_num & (1 << (FIRST_KEY_BIT_SHIFT + k)) != 0 {
-                let v: Option<String> = args.get(next())?;
-                match v {
-                    Some(v) => metadata_eq.push((key_name.clone(), v)),
-                    None => impossible = true, // key = NULL matches nothing
+                // TEXT affinity (#242): `status = 200` pushes '200'. A
+                // REAL or BLOB is left to SQLite's recheck, unpushed.
+                match crate::sql_value::text_affinity(args.get::<rusqlite::types::Value>(next())?) {
+                    crate::sql_value::TextArg::Text(v) => metadata_eq.push((key_name.clone(), v)),
+                    crate::sql_value::TextArg::Null => impossible = true, // key = NULL matches nothing
+                    crate::sql_value::TextArg::Other => {}
                 }
             }
         }
@@ -2271,5 +2303,47 @@ mod schema_tests {
             assert_eq!(seen.len(), 300, "{writes}");
             assert!(seen.iter().all(|message| message == "old"), "{writes}");
         }
+    }
+
+    /// TEXT/INTEGER affinity for filters and inserts (#242), and the
+    /// `warn` alias in a level equality (#243).
+    #[test]
+    fn typed_values_and_level_aliases_behave_like_sql() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::register_telemetry(&db).unwrap();
+        db.execute_batch(
+            r#"CREATE VIRTUAL TABLE logs USING timeless_logs(index_keys='status');
+            INSERT INTO logs(ts, level, message, metadata) VALUES
+              (1, 'warning', 'a', '{"status":"200"}'),
+              (2, 'warn', 'b', '{"status":"500"}');
+            INSERT INTO logs(ts, level, message, status) VALUES ('103', 'info', 42, 200);
+            INSERT INTO logs(ts, level, message) VALUES (104.0, 'info', 'd');"#,
+        )
+        .unwrap();
+        let ts = |sql: &str| -> String {
+            db.query_row(
+                &format!(
+                    "SELECT coalesce(group_concat(ts), '') FROM \
+                     (SELECT ts FROM logs WHERE {sql} ORDER BY ts)"
+                ),
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(ts("status = 200"), "1,103");
+        assert_eq!(ts("status = '200'"), "1,103");
+        assert_eq!(ts("status = 200.0"), "");
+        assert_eq!(ts("level = 1"), "");
+        assert_eq!(ts("level = 'warn'"), "1,2");
+        assert_eq!(ts("level = 'warning'"), "1,2");
+        assert_eq!(ts("ts = 104"), "104");
+        assert_eq!(ts("message = '42'"), "103");
+        assert!(db
+            .execute_batch("INSERT INTO logs(ts, level, message) VALUES (105.5, 'info', 'x')")
+            .is_err());
+        assert!(db
+            .execute_batch("INSERT INTO logs(ts, level, message) VALUES (106, 'info', 1.5)")
+            .is_err());
     }
 }
