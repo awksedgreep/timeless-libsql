@@ -4491,7 +4491,7 @@ unsafe impl VTabCursor for TraceBucketsCursor<'_> {
             kind: None,
             status: None,
             name: None,
-            attribute: None,
+            attributes: Vec::new(),
         };
         self.rows = shared
             .engine

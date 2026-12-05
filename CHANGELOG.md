@@ -45,6 +45,10 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   that holds only overlapping blocks: 300k spans, 192 MB peak RSS before,
   20 MB after. Ties on `start_ts` and `span_id` now keep block order on every
   ordered path (#275).
+- Traces table: `attribute_filter` accepts a JSON array of filter objects,
+  all of which a span must match. Two `attribute_filter` equalities ANDed
+  together returned nothing (SQLite folds them into `'A' = 'B'`) and are now
+  refused with an error pointing at the array form (#276).
 
 ## [0.11.9] — 2026-12-05
 

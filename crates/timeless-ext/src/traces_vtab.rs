@@ -992,7 +992,18 @@ unsafe impl<'vtab> VTab<'vtab> for TracesTab {
                     duration_hi_strict = true;
                     bounded_safe = false;
                 }
-                (COL_ATTRIBUTE_FILTER, SQLITE_INDEX_CONSTRAINT_EQ) if attribute_c.is_none() => {
+                (COL_ATTRIBUTE_FILTER, SQLITE_INDEX_CONSTRAINT_EQ) => {
+                    // SQLite folds `attribute_filter = 'A' AND attribute_filter
+                    // = 'B'` into the constant `'A' = 'B'` before xFilter can
+                    // intersect them, so a second equality is refused; one
+                    // JSON array of filters intersects them (#276).
+                    if attribute_c.is_some() {
+                        return Err(module_err(
+                            "attribute_filter accepts one equality; to require several \
+                             attributes, bind a JSON array of filter objects"
+                                .into(),
+                        ));
+                    }
                     attribute_c = Some(i)
                 }
                 _ => bounded_safe = false,
@@ -1810,22 +1821,16 @@ unsafe impl VTabCursor for TracesCursor<'_> {
         impossible |= ts_min > ts_max || duration_min > duration_max;
         let has_attribute = matches!(plan_str, Some(PLAN_ATTRIBUTE))
             || plan_str.is_some_and(|plan| plan.ends_with(PLAN_ATTRIBUTE_SUFFIX));
-        let attribute = if has_attribute {
-            let encoded: Option<String> = args.get(next())?;
-            match encoded {
+        let mut attributes = Vec::new();
+        if has_attribute {
+            match args.get::<Option<String>>(next())? {
                 Some(encoded) => {
-                    let filter = SpanAttributeFilter::parse(&encoded).map_err(module_err)?;
+                    attributes = parse_attribute_filters(&encoded)?;
                     self.attribute_filter = Some(encoded);
-                    Some(filter)
                 }
-                None => {
-                    impossible = true;
-                    None
-                }
+                None => impossible = true,
             }
-        } else {
-            None
-        };
+        }
         let projection = SpanColumnMask::from_bits((idx_num >> PROJECTION_SHIFT) as u16);
         self.projection = projection;
 
@@ -1872,7 +1877,7 @@ unsafe impl VTabCursor for TracesCursor<'_> {
             kind,
             status,
             name,
-            attribute,
+            attributes,
         };
         let read = self
             .shared
@@ -2027,6 +2032,33 @@ unsafe impl VTabCursor for TracesCursor<'_> {
         };
         Ok(self.rowids.rowid(ProjectedRow(row, self.projection)))
     }
+}
+
+/// One attribute filter object, or a JSON array of them that a span must
+/// all match (#276).
+fn parse_attribute_filters(encoded: &str) -> Result<Vec<SpanAttributeFilter>> {
+    if !encoded.trim_start().starts_with('[') {
+        return Ok(vec![
+            SpanAttributeFilter::parse(encoded).map_err(module_err)?
+        ]);
+    }
+    let items: Vec<serde_json::Value> = serde_json::from_str(encoded).map_err(|error| {
+        module_err(format!("attribute_filter array is not valid JSON: {error}"))
+    })?;
+    if items.is_empty() {
+        return Err(module_err("attribute_filter array is empty".into()));
+    }
+    items
+        .iter()
+        .map(|item| {
+            if !item.is_object() {
+                return Err(module_err(
+                    "attribute_filter array items must be filter objects".into(),
+                ));
+            }
+            SpanAttributeFilter::parse(&item.to_string()).map_err(module_err)
+        })
+        .collect()
 }
 
 /// Identity columns a rowid also hashes when the query names
@@ -3094,7 +3126,64 @@ mod schema_spike_tests {
 mod or_plan_tests {
     use super::*;
 
-    /// An ORDER BY with no usable limit streams in order (#275).
+    /// A JSON array of attribute filters intersects them; a second
+    /// equality is refused rather than folded to false by SQLite (#276).
+    #[test]
+    fn attribute_filter_arrays_intersect() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::register_telemetry(&db).unwrap();
+        db.execute_batch(
+            r#"CREATE VIRTUAL TABLE traces USING timeless_traces(attribute_indexes='[{"scope":"span","path":"/http.method"},{"scope":"span","path":"/code"}]');
+             INSERT INTO traces(trace_id, span_id, name, service, start_ts, duration_ns, attributes) VALUES
+               (printf('%032x', 1), printf('%016x', 1), 'a', 's', 100, 10, '{"http.method":"GET","code":200}'),
+               (printf('%032x', 2), printf('%016x', 2), 'b', 's', 200, 20, '{"http.method":"GET","code":500}'),
+               (printf('%032x', 3), printf('%016x', 3), 'c', 's', 300, 30, '{"http.method":"POST","code":200}');"#,
+        )
+        .unwrap();
+        let get = r#"{"scope":"span","path":"/http.method","value":"GET"}"#;
+        let get_reordered = r#"{"value":"GET","path":"/http.method","scope":"span"}"#;
+        let ok = r#"{"scope":"span","path":"/code","value":200}"#;
+        let post = r#"{"scope":"span","path":"/http.method","value":"POST"}"#;
+        for _ in 0..2 {
+            let starts = |filter: &str, extra: &str| -> String {
+                db.query_row(
+                    &format!(
+                        "SELECT coalesce(group_concat(start_ts), '') FROM \
+                         (SELECT start_ts FROM traces WHERE attribute_filter = ?1 {extra} \
+                          ORDER BY start_ts)"
+                    ),
+                    [filter],
+                    |row| row.get(0),
+                )
+                .unwrap()
+            };
+            assert_eq!(starts(&format!("[{get},{ok}]"), ""), "100");
+            assert_eq!(starts(&format!("[{get},{get_reordered}]"), ""), "100,200");
+            assert_eq!(starts(&format!("[{get},{post}]"), ""), "");
+            assert_eq!(starts(&format!("[{ok}]"), "AND start_ts > 150"), "300");
+            assert_eq!(starts(get, ""), "100,200");
+            db.execute("INSERT INTO traces(traces) VALUES ('flush')", [])
+                .unwrap();
+        }
+        let refused = db
+            .prepare(&format!(
+                "SELECT count(*) FROM traces WHERE attribute_filter = '{get}' \
+                 AND attribute_filter = '{ok}'"
+            ))
+            .expect_err("a second equality is refused")
+            .to_string();
+        assert!(refused.contains("JSON array"), "{refused}");
+        for bad in ["[]", "[1]", "[{\"scope\":\"span\"}]", "[oops"] {
+            assert!(db
+                .query_row(
+                    "SELECT count(*) FROM traces WHERE attribute_filter = ?1",
+                    [bad],
+                    |row| row.get::<_, i64>(0),
+                )
+                .is_err());
+        }
+    }
+
     #[test]
     fn unlimited_ordered_scans_stream_in_order() {
         let db = Connection::open_in_memory().unwrap();

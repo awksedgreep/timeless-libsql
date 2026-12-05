@@ -123,8 +123,9 @@ pub struct SpanQuery {
     pub status: Option<u8>,
     /// Exact operation-name match.
     pub name: Option<String>,
-    /// Optional exact typed scalar equality over one configured JSON Pointer.
-    pub attribute: Option<SpanAttributeFilter>,
+    /// Exact typed scalar equalities over configured JSON Pointers; a span
+    /// must match every one (#276).
+    pub attributes: Vec<SpanAttributeFilter>,
 }
 
 /// Ordering guaranteed by the bounded query path. Equal timestamps use the
@@ -2607,7 +2608,7 @@ impl SpanBlockEngine {
         if q.status.is_some_and(|status| status > 2) {
             return Err(format!("invalid status {} in query", q.status.unwrap()));
         }
-        if let Some(filter) = &q.attribute {
+        for filter in &q.attributes {
             if !self
                 .config
                 .attribute_indexes
@@ -2675,13 +2676,14 @@ impl SpanBlockEngine {
                     .map_err(|error| self.query_error(error))
             }
         }?;
-        match &q.attribute {
-            Some(filter) => self
+        let mut candidates = candidates;
+        for filter in &q.attributes {
+            candidates = self
                 .store
                 .filter_attribute_blocks(filter, &candidates)
-                .map_err(|error| self.query_error(error)),
-            None => Ok(candidates),
+                .map_err(|error| self.query_error(error))?;
         }
+        Ok(candidates)
     }
 
     /// Share a stream's pending blocks with the engine (see
@@ -3312,10 +3314,12 @@ fn entry_matches(
             return Ok(false);
         }
     }
-    match &q.attribute {
-        Some(filter) => filter.matches_entry(e),
-        None => Ok(true),
+    for filter in &q.attributes {
+        if !filter.matches_entry(e)? {
+            return Ok(false);
+        }
     }
+    Ok(true)
 }
 
 fn query_predicate_mask(query: &SpanQuery, duration_min: i64, duration_max: i64) -> SpanColumnMask {
@@ -3341,7 +3345,7 @@ fn query_predicate_mask(query: &SpanQuery, duration_min: i64, duration_max: i64)
     if duration_min != i64::MIN || duration_max != i64::MAX {
         mask = mask.union(SpanColumnMask::DURATION_NS);
     }
-    if let Some(filter) = &query.attribute {
+    for filter in &query.attributes {
         mask = mask.union(match filter.index().scope() {
             SpanAttributeScope::Span => SpanColumnMask::ATTRIBUTES,
             SpanAttributeScope::Resource => SpanColumnMask::RESOURCE,
@@ -3386,15 +3390,17 @@ fn predicate_row_matches(
     if query.name.as_deref().is_some_and(|value| row.name != value) {
         return Ok(false);
     }
-    let Some(filter) = &query.attribute else {
-        return Ok(true);
-    };
-    let encoded = match filter.index().scope() {
-        SpanAttributeScope::Span => row.attributes,
-        SpanAttributeScope::Resource => row.resource,
-        SpanAttributeScope::InstrumentationScope => row.instrumentation_scope,
-    };
-    filter.matches_json(encoded)
+    for filter in &query.attributes {
+        let encoded = match filter.index().scope() {
+            SpanAttributeScope::Span => row.attributes,
+            SpanAttributeScope::Resource => row.resource,
+            SpanAttributeScope::InstrumentationScope => row.instrumentation_scope,
+        };
+        if !filter.matches_json(encoded)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Blocks in the order an ordered read opens them: by the bound that says
@@ -3429,7 +3435,7 @@ fn unbounded_span_query() -> SpanQuery {
         kind: None,
         status: None,
         name: None,
-        attribute: None,
+        attributes: Vec::new(),
     }
 }
 

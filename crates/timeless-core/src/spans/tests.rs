@@ -94,7 +94,7 @@ fn full_range_query() -> SpanQuery {
         kind: None,
         status: None,
         name: None,
-        attribute: None,
+        attributes: Vec::new(),
     }
 }
 

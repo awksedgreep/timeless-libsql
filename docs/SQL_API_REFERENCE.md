@@ -519,6 +519,12 @@ explicitly. Missing, JSON null, empty string, string `"1"`, integer `1`, real
 `1.0`, and boolean `true` remain distinct. Stored arrays and objects never
 match this equality primitive.
 
+To require several attributes, bind a JSON array of filter objects; a span
+must match every one:
+`[{"scope":"span","path":"/http.method","value":"GET"},{"scope":"span","path":"/http.status_code","value":200}]`.
+A query with two `attribute_filter` equalities is refused: SQLite folds them
+into a comparison of the two literals before the table could intersect them.
+
 The table evaluates `attribute_filter` itself; SQLite cannot. AND it with the
 scan's other filters, or OR it only with constraints the table indexes
 (`start_ts`, `duration_ns`, `service`, `name`, `kind`, `status`, `trace_id`).
