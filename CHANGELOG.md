@@ -32,6 +32,9 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   `'warn'`; the engine's answer now stands, as in the TVFs (#243).
 - Documented that index-key columns hold a value's text projection (JSON
   `null` reads as `'null'`), with `json_extract` for typed tests (#244).
+- A logs, traces, or TVF read blocked by another connection's write
+  transaction failed with SQLITE_ERROR although its message says to retry as
+  for SQLITE_BUSY; it now returns SQLITE_BUSY (#245).
 ## [0.11.7] — 2026-12-05
 
 ### Fixed

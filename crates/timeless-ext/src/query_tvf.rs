@@ -223,7 +223,7 @@ fn read_permit<'a, E>(
     shared
         .write_gate
         .acquire_read(shared::connection_identity(db), table)
-        .map_err(module_err)
+        .map_err(shared::busy_err)
 }
 
 /// Before a read of a metrics table looks at stored chunks.

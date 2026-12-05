@@ -1767,7 +1767,7 @@ unsafe impl VTabCursor for LogsCursor<'_> {
                 .shared
                 .write_gate
                 .acquire_read(self.connection, &self.table_name)
-                .map_err(module_err)?;
+                .map_err(shared::busy_err)?;
             let query = LogQuery {
                 ts_min,
                 ts_max,
@@ -2345,5 +2345,46 @@ mod schema_tests {
         assert!(db
             .execute_batch("INSERT INTO logs(ts, level, message) VALUES (106, 'info', 1.5)")
             .is_err());
+    }
+
+    /// A read blocked by another connection's write transaction fails with
+    /// SQLITE_BUSY, so hosts retry it as such (#245).
+    #[test]
+    fn a_gate_blocked_read_is_sqlite_busy() {
+        let path = std::env::temp_dir().join(format!(
+            "timeless-gate-busy-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let writer = Connection::open(&path).unwrap();
+        crate::register_telemetry(&writer).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE VIRTUAL TABLE logs USING timeless_logs;
+                 BEGIN;
+                 INSERT INTO logs(ts, level, message) VALUES (1, 'info', 'x');",
+            )
+            .unwrap();
+        let reader = Connection::open(&path).unwrap();
+        crate::register_telemetry(&reader).unwrap();
+        let error = reader
+            .query_row("SELECT count(*) FROM logs", [], |row| row.get::<_, i64>(0))
+            .unwrap_err();
+        assert_eq!(
+            error.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy),
+            "{error}"
+        );
+        assert!(error.to_string().contains("retry"), "{error}");
+        writer.execute_batch("COMMIT").unwrap();
+        drop(reader);
+        drop(writer);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
     }
 }

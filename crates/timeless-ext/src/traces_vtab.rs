@@ -1764,7 +1764,7 @@ unsafe impl VTabCursor for TracesCursor<'_> {
             .shared
             .write_gate
             .acquire_read(self.connection, &self.table_name)
-            .map_err(module_err)?;
+            .map_err(crate::shared::busy_err)?;
         match bounded {
             Some((order, capacity)) => {
                 self.rows = self

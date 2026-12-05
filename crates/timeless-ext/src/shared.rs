@@ -415,7 +415,8 @@ impl WriterGate {
         Ok(())
     }
 
-    /// Acquire a short result-materialization permit. If another connection
+    /// Acquire a short result-materialization permit; map its error with
+    /// [`busy_err`]. If another connection
     /// already owns the write transaction, fail immediately with a clear
     /// busy-style conflict: waiting inside xFilter could deadlock rollback-
     /// journal SQLite because the SELECT may already hold a shared file lock
@@ -855,6 +856,16 @@ where
     let erased: Arc<dyn Any + Send + Sync> = shared.clone();
     map.insert(key.clone(), Arc::downgrade(&erased));
     Ok(shared)
+}
+
+/// A read-gate conflict as SQLITE_BUSY, not SQLITE_ERROR: the message tells
+/// callers to retry as for SQLITE_BUSY, and a host's retry logic keys on the
+/// result code (#245).
+pub(crate) fn busy_err(message: String) -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+        Some(message),
+    )
 }
 
 /// Test cleanup. Production entries are removed only by lazy Weak sweeping;
