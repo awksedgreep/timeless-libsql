@@ -1869,12 +1869,10 @@ fn parse_line(
     let Value::Object(mut object) = serde_json::from_str::<Value>(line).map_err(|_| ())? else {
         return Err(());
     };
-    let message = object
-        .remove(message_field)
+    let message = take_ingest_field(&mut object, message_field)
         .map(value_to_string)
         .unwrap_or_default();
-    let ts = object
-        .remove(time_field)
+    let ts = take_ingest_field(&mut object, time_field)
         .as_ref()
         .map(|value| parse_ingest_time(value, timestamp_unit))
         .unwrap_or_else(|| now(timestamp_unit));
@@ -1904,6 +1902,50 @@ fn parse_line(
         message,
         metadata_json,
     })
+}
+
+/// Remove the field a `_msg_field`/`_time_field` parameter names, as
+/// VictoriaLogs reads it (#255): a comma-separated list whose first present,
+/// non-empty field wins, each name either a top-level key or a dotted path
+/// into nested objects (`log.message`).
+fn take_ingest_field(object: &mut serde_json::Map<String, Value>, spec: &str) -> Option<Value> {
+    spec.split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .find_map(|name| {
+            let present = |value: &Value| {
+                !matches!(value, Value::Null) && value.as_str().is_none_or(|text| !text.is_empty())
+            };
+            peek_path(object, name)
+                .is_some_and(present)
+                .then(|| take_path(object, name))
+                .flatten()
+        })
+}
+
+fn peek_path<'a>(object: &'a serde_json::Map<String, Value>, path: &str) -> Option<&'a Value> {
+    if let Some(value) = object.get(path) {
+        return Some(value);
+    }
+    path.match_indices('.')
+        .find_map(|(dot, _)| match object.get(&path[..dot]) {
+            Some(Value::Object(inner)) => peek_path(inner, &path[dot + 1..]),
+            _ => None,
+        })
+}
+
+fn take_path(object: &mut serde_json::Map<String, Value>, path: &str) -> Option<Value> {
+    if let Some(value) = object.remove(path) {
+        return Some(value);
+    }
+    for (dot, _) in path.match_indices('.') {
+        if let Some(Value::Object(inner)) = object.get_mut(&path[..dot]) {
+            if let Some(value) = take_path(inner, &path[dot + 1..]) {
+                return Some(value);
+            }
+        }
+    }
+    None
 }
 
 fn value_to_string(value: Value) -> String {
@@ -1970,21 +2012,68 @@ fn parse_ingest_time(value: &Value, timestamp_unit: TimestampUnit) -> i64 {
     // Unparseable timestamps fall back to receipt time: the row's
     // message and metadata are preserved and stay queryable instead of
     // dropping the line. Absent and garbage timestamps behave alike.
+    // As in VictoriaLogs, `_time: 0` means "use the receipt time", and a
+    // number may carry a fraction (`1700000000.5` seconds) (#255).
+    let numeric = |integer: Option<i64>, real: Option<f64>| match (integer, real) {
+        (Some(0), _) => None,
+        (Some(value), _) => Some(normalize_integer_time(value, timestamp_unit)),
+        (None, Some(0.0)) => None,
+        (None, Some(value)) => fractional_ingest_time(value, timestamp_unit),
+        (None, None) => None,
+    };
     match value {
-        Value::Number(number) => number
-            .as_i64()
-            .map(|value| normalize_integer_time(value, timestamp_unit))
-            .unwrap_or_else(|| now(timestamp_unit)),
-        Value::String(value) => value
-            .parse::<i64>()
-            .map(|value| normalize_integer_time(value, timestamp_unit))
-            .or_else(|_| {
-                DateTime::parse_from_rfc3339(value)
-                    .map(|dt| micros_to_native(dt.timestamp_micros(), timestamp_unit))
-            })
-            .unwrap_or_else(|_| now(timestamp_unit)),
-        _ => now(timestamp_unit),
+        Value::Number(number) => numeric(number.as_i64(), number.as_f64()),
+        Value::String(value) => {
+            let trimmed = value.trim();
+            match trimmed.parse::<i64>() {
+                Ok(integer) => numeric(Some(integer), None),
+                Err(_) => match trimmed.parse::<f64>() {
+                    Ok(real)
+                        if trimmed.bytes().all(|byte| {
+                            byte.is_ascii_digit() || matches!(byte, b'.' | b'-' | b'+')
+                        }) =>
+                    {
+                        numeric(None, Some(real))
+                    }
+                    _ => DateTime::parse_from_rfc3339(value)
+                        .ok()
+                        .map(|dt| micros_to_native(dt.timestamp_micros(), timestamp_unit)),
+                },
+            }
+        }
+        _ => None,
     }
+    .unwrap_or_else(|| now(timestamp_unit))
+}
+
+/// A fractional epoch time, its unit chosen by magnitude as for integers,
+/// floored to the table's unit. The integral and fractional parts are
+/// scaled apart, so a seconds value keeps sub-microsecond precision.
+fn fractional_ingest_time(value: f64, timestamp_unit: TimestampUnit) -> Option<i64> {
+    if !value.is_finite() {
+        return None;
+    }
+    let magnitude = value.abs();
+    let nanoseconds_per_input: f64 = if magnitude < 1e11 {
+        1e9
+    } else if magnitude < 1e14 {
+        1e6
+    } else if magnitude < 1e17 {
+        1e3
+    } else {
+        1.0
+    };
+    let whole = value.trunc();
+    if whole.abs() >= 9.2e18 {
+        return None;
+    }
+    let ns = i128::from(whole as i64) * nanoseconds_per_input as i128
+        + (value.fract() * nanoseconds_per_input).round() as i128;
+    let unit: i128 = match timestamp_unit {
+        TimestampUnit::Milliseconds => 1_000_000,
+        TimestampUnit::Microseconds => 1_000,
+    };
+    i64::try_from(ns.div_euclid(unit)).ok()
 }
 
 fn normalize_integer_time(ts: i64, timestamp_unit: TimestampUnit) -> i64 {
@@ -2154,7 +2243,7 @@ mod tests {
         // row is preserved and queryable, never dropped. Only
         // structurally invalid lines count as errors.
         let body = "{\"_time\":\"yesterday\",\"_msg\":\"bad\"}\n\
-                    {\"_time\":1700000000.5,\"_msg\":\"fractional\"}\n\
+                    {\"_time\":0,\"_msg\":\"zero\"}\n\
                     {\"_time\":null,\"_msg\":\"null\"}\n\
                     {\"_msg\":\"missing\",\"level\":\"eror\"}\n\
                     not json\n";
@@ -2170,6 +2259,33 @@ mod tests {
             );
         }
         assert_eq!(entries[3].severity, "info", "unknown level stays info");
+    }
+
+    /// VictoriaLogs' ingest parameters (#255): comma lists and dotted
+    /// paths for `_msg_field`/`_time_field`, and fractional times.
+    #[test]
+    fn ingest_fields_follow_victorialogs() {
+        let unit = TimestampUnit::Microseconds;
+        let body = "{\"log\":{\"message\":\"nested\",\"file\":\"a\"},\"ts\":1700000000.25}\n\
+                    {\"msg\":\"\",\"text\":\"second\",\"t\":\"1700000000.5\"}\n\
+                    {\"log.message\":\"flat\",\"t\":1700000000123}\n";
+        let (entries, errors) = parse_ndjson(body, "msg, text, log.message", "ts,t", unit);
+        assert_eq!(errors, 0);
+        assert_eq!(entries[0].message, "nested");
+        assert_eq!(entries[0].ts, 1_700_000_000_250_000);
+        assert_eq!(entries[0].metadata_json, "{\"log\":{\"file\":\"a\"}}");
+        assert_eq!(entries[1].message, "second");
+        assert_eq!(entries[1].ts, 1_700_000_000_500_000);
+        assert_eq!(entries[1].metadata_json, "{\"msg\":\"\"}");
+        assert_eq!(entries[2].message, "flat");
+        assert_eq!(entries[2].ts, 1_700_000_000_123_000);
+        let (millis, _) = parse_ndjson(
+            "{\"_time\":-0.0015,\"_msg\":\"pre-epoch\"}",
+            "_msg",
+            "_time",
+            TimestampUnit::Milliseconds,
+        );
+        assert_eq!(millis[0].ts, -2);
     }
 
     #[test]

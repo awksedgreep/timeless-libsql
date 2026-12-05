@@ -441,8 +441,15 @@ again every interval.
 ## Logs requests
 
 `POST /insert/jsonline` accepts one JSON object per line. `_msg_field` and
-`_time_field` query parameters select alternate source keys (defaults `_msg`
-and `_time`). New server tables use epoch microseconds by default;
+`_time_field` query parameters select alternate source fields (defaults `_msg`
+and `_time`), as in VictoriaLogs: a comma-separated list whose first present,
+non-empty field wins, each a top-level key or a dotted path into nested
+objects (`_msg_field=log.message,message`). The time field takes RFC 3339, or
+an epoch number or numeric string in seconds, milliseconds, microseconds or
+nanoseconds (chosen by magnitude, fractions allowed); `0`, a missing field, or
+an unparseable value means the receipt time. `_stream_fields` is accepted and
+ignored: this server stores no log streams, so every field stays ordinary
+metadata. New server tables use epoch microseconds by default;
 `TIMELESS_LOGS_TIMESTAMP_UNIT=ms` supports existing millisecond SQL tables.
 The setting must match the persisted unit and never converts stored timestamps.
 Every other retained

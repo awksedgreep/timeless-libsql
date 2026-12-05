@@ -75,6 +75,12 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
 - The servers' five-minute WAL checkpoint ran on the writer and waited the
   full 5 s busy timeout behind active readers, stalling ingest. It now runs
   a PASSIVE checkpoint, then gives TRUNCATE at most 50 ms (#256).
+- Logs ingest now reads `_msg_field` and `_time_field` as VictoriaLogs does:
+  a comma-separated list, first present field wins, with dotted paths into
+  nested objects. A fractional epoch `_time` is honoured instead of being
+  replaced with the receipt time, and `_time: 0` means the receipt time
+  instead of 1970. `_stream_fields` is documented as accepted and ignored
+  (#255).
 ## [0.11.7] — 2026-12-05
 
 ### Fixed
