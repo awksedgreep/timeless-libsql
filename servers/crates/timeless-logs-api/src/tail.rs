@@ -47,6 +47,19 @@ const FANOUT_QUEUE_BYTES: usize = 64 << 20;
 /// Batches waiting for the fan-out thread, whatever their size.
 const FANOUT_QUEUE_BATCHES: usize = 256;
 
+/// Subtract `bytes` from a buffer charge, stopping at zero.
+fn release_bytes(charge: &AtomicUsize, bytes: usize) {
+    let mut current = charge.load(Ordering::Relaxed);
+    while let Err(actual) = charge.compare_exchange_weak(
+        current,
+        current.saturating_sub(bytes),
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    ) {
+        current = actual;
+    }
+}
+
 struct FanoutBatch {
     entries: Vec<LogEntry>,
     bytes: usize,
@@ -88,15 +101,7 @@ impl TailSubscription {
         let line = self.receiver.poll_recv(cx);
         if let Poll::Ready(Some(line)) = &line {
             // Heartbeats are not charged, so never go below zero.
-            let mut bytes = self.buffered.load(Ordering::Relaxed);
-            while let Err(actual) = self.buffered.compare_exchange_weak(
-                bytes,
-                bytes.saturating_sub(line.len()),
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                bytes = actual;
-            }
+            release_bytes(&self.buffered, line.len());
         }
         line
     }
@@ -286,10 +291,19 @@ impl TailHub {
                 let buffered = subscriber.buffered.load(Ordering::Relaxed);
                 let fits =
                     buffered == 0 || buffered.saturating_add(line.len()) <= SUBSCRIBER_BUFFER_BYTES;
-                if fits && subscriber.sender.try_send(line.clone()).is_ok() {
+                // Count before sending, so a reader that has the line also
+                // sees it counted; undo if the send fails.
+                let delivered = fits && {
                     subscriber.buffered.fetch_add(line.len(), Ordering::Relaxed);
                     self.sent.fetch_add(1, Ordering::Relaxed);
-                } else {
+                    let sent = subscriber.sender.try_send(line.clone()).is_ok();
+                    if !sent {
+                        release_bytes(&subscriber.buffered, line.len());
+                        self.sent.fetch_sub(1, Ordering::Relaxed);
+                    }
+                    sent
+                };
+                if !delivered {
                     self.dropped.fetch_add(1, Ordering::Relaxed);
                 }
             }

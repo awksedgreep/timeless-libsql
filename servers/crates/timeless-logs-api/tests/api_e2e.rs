@@ -19827,7 +19827,18 @@ async fn tail_rejects_pipelines_and_drops_for_slow_consumers() {
     let ingest = app.clone().oneshot(ingest_request(lines)).await.unwrap();
     assert!(ingest.status().is_success());
 
-    let stats = storage.stats().await.unwrap();
+    // Fan-out runs on the hub's own thread (#239): wait until it has
+    // accounted for every entry of the burst.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let stats = loop {
+        let stats = storage.stats().await.unwrap();
+        if stats.tail_entries_sent + stats.tail_entries_dropped >= 1_200
+            || std::time::Instant::now() >= deadline
+        {
+            break stats;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
     assert!(
         stats.tail_entries_dropped > 0,
         "overflow must drop, got {stats:?}"
