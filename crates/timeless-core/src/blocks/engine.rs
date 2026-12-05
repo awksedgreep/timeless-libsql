@@ -19,8 +19,8 @@ use std::time::{Duration, Instant};
 
 use super::codec::{
     block_message_feasible, decode_block, decode_block_filtered, decode_block_projected,
-    encode_block, is_raw_codec, is_rich_codec, LogProjection, CODEC_COLUMNAR_V2, CODEC_RAW,
-    CODEC_RICH_RAW, CODEC_RICH_TEMPLATE,
+    encode_block, filtered_decode_full_rows, is_raw_codec, is_rich_codec, LogProjection,
+    CODEC_COLUMNAR_V2, CODEC_RAW, CODEC_RICH_RAW, CODEC_RICH_TEMPLATE,
 };
 use super::{
     canonical_severity, level_from_name, level_name, BlockLoc, BlockMeta, BlockStore, EncodedBlock,
@@ -2509,6 +2509,13 @@ impl BlockEngine {
                         clp_pruned_blocks = clp_pruned_blocks.saturating_add(1);
                         continue;
                     }
+                    // A whole-block decode is charged before it runs (#249).
+                    if let Some(rows) = filtered_decode_full_rows(&bytes, needle) {
+                        Self::enforce_query_work_limit(
+                            work_entries.saturating_add(rows),
+                            max_work_entries,
+                        )?;
+                    }
                     let filtered = decode_block_filtered(&bytes, needle)?;
                     clp_skipped_rows = clp_skipped_rows.saturating_add(
                         (filtered.total_rows as u64).saturating_sub(filtered.candidate_rows),
@@ -2599,6 +2606,13 @@ impl BlockEngine {
                     if matches!(block_message_feasible(&bytes, needle), Ok(false)) {
                         clp_pruned_blocks = clp_pruned_blocks.saturating_add(1);
                         continue;
+                    }
+                    // A whole-block decode is charged before it runs (#249).
+                    if let Some(rows) = filtered_decode_full_rows(&bytes, needle) {
+                        Self::enforce_query_work_limit(
+                            work_entries.saturating_add(rows),
+                            max_work_entries,
+                        )?;
                     }
                     let filtered = decode_block_filtered(&bytes, needle)?;
                     clp_skipped_rows = clp_skipped_rows.saturating_add(
@@ -2891,6 +2905,13 @@ impl BlockEngine {
                 stream.report.query_materialize_ns += elapsed;
                 stream.report.query_total_ns += elapsed;
                 return Ok(Vec::new());
+            }
+            // A whole-block decode is charged before it runs (#249).
+            if let Some(rows) = filtered_decode_full_rows(&bytes, needle) {
+                Self::enforce_query_work_limit(
+                    (stream.report.processed_entries as usize).saturating_add(rows),
+                    stream.max_work_entries,
+                )?;
             }
             let filtered = decode_block_filtered(&bytes, needle)?;
             stream.clp_skipped_rows +=
@@ -3188,6 +3209,13 @@ impl BlockEngine {
                         .fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
+                // A whole-block decode is charged before it runs (#249).
+                if let Some(rows) = filtered_decode_full_rows(&bytes, needle) {
+                    Self::enforce_query_work_limit(
+                        work_entries.saturating_add(rows),
+                        max_work_entries,
+                    )?;
+                }
                 let filtered = decode_block_filtered(&bytes, needle)?;
                 self.profile.query_clp_skipped_rows.fetch_add(
                     (filtered.total_rows as u64).saturating_sub(filtered.candidate_rows),
@@ -3333,6 +3361,13 @@ impl BlockEngine {
                         .query_clp_pruned_blocks
                         .fetch_add(1, Ordering::Relaxed);
                     continue;
+                }
+                // A whole-block decode is charged before it runs (#249).
+                if let Some(rows) = filtered_decode_full_rows(&bytes, needle) {
+                    Self::enforce_query_work_limit(
+                        work_entries.saturating_add(rows),
+                        max_work_entries,
+                    )?;
                 }
                 let filtered = decode_block_filtered(&bytes, needle)?;
                 self.profile.query_clp_skipped_rows.fetch_add(

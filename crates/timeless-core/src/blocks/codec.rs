@@ -504,6 +504,16 @@ pub fn message_contains_ci(message: &str, needle: &str) -> bool {
 /// match. Every other codec decodes fully and filters, so the result is
 /// identical across codecs: exactly `decode_block` filtered to matching
 /// rows, with original indices.
+/// The rows [`decode_block_filtered`] decodes in full before it filters:
+/// every row, unless the block is template-coded and the needle ASCII, in
+/// which case it materializes only candidate rows and this is `None`. Lets a
+/// work budget be charged before the decode rather than after it.
+pub fn filtered_decode_full_rows(bytes: &[u8], needle: &str) -> Option<usize> {
+    let header = bytes.get(..6)?;
+    let rows = u32::from_le_bytes([header[2], header[3], header[4], header[5]]) as usize;
+    (needle.is_empty() || !needle.is_ascii() || header[1] != CODEC_RICH_TEMPLATE).then_some(rows)
+}
+
 pub fn decode_block_filtered(bytes: &[u8], needle: &str) -> Result<FilteredBlockRows, String> {
     let full_fallback = |bytes: &[u8]| -> Result<FilteredBlockRows, String> {
         let entries = decode_block(bytes)?;
@@ -1298,6 +1308,38 @@ fn parse_metadata(raw: &[u8], n: usize) -> Result<Vec<Vec<(String, String)>>, St
 #[cfg(test)]
 mod feasibility_tests {
     use super::*;
+
+    /// `filtered_decode_full_rows` names exactly the decodes that read every
+    /// row, so a work budget can be charged before them (#249).
+    #[test]
+    fn full_row_decodes_are_known_before_decoding() {
+        let entries: Vec<LogEntry> = workload_messages(300)
+            .into_iter()
+            .enumerate()
+            .map(|(i, message)| LogEntry {
+                ts: i as i64,
+                level: 1,
+                severity: None,
+                message,
+                metadata: Vec::new(),
+                metadata_json: Some("{}".into()),
+            })
+            .collect();
+        for (codec, needle, full) in [
+            (CODEC_RICH_COLUMNAR, "order 7 ", true),
+            (CODEC_RICH_TEMPLATE, "order 7 ", false),
+            (CODEC_RICH_TEMPLATE, "café", true),
+        ] {
+            let (bytes, _) = encode_block(&entries, codec, 3).unwrap();
+            let filtered = decode_block_filtered(&bytes, needle).unwrap();
+            let rows = filtered_decode_full_rows(&bytes, needle);
+            assert_eq!(rows.is_some(), full, "codec {codec} {needle:?}");
+            if let Some(rows) = rows {
+                assert_eq!(rows as u64, filtered.candidate_rows, "codec {codec}");
+                assert_eq!(rows, entries.len());
+            }
+        }
+    }
 
     fn workload_messages(n: usize) -> Vec<String> {
         (0..n)

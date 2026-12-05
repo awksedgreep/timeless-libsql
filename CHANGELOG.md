@@ -46,6 +46,9 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
 - REAL timestamp bounds (`ts >= 39990.0`) and `ts = ?` on a logs table
   scanned every block; they now prune blocks and bound LIMIT scans like
   integer ranges (#248).
+- With `message_contains`, `max_work_entries` was charged after a
+  non-template block had been decoded in full; that decode is now charged
+  before it runs (#249).
 ## [0.11.7] — 2026-12-05
 
 ### Fixed
