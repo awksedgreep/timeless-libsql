@@ -14,6 +14,16 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
 
 ## [Unreleased]
 
+### Fixed
+
+- Logs and traces tables ignored `ROLLBACK TO` and `RELEASE` of a savepoint
+  opened before the table's first write in the transaction, because SQLite
+  reports only savepoints opened after a table joins. Rolled-back rows were
+  committed, a flush inside the savepoint left the engine indexing a block
+  SQLite had removed, and a stale frame let a later rollback wipe committed
+  rows. Such a savepoint now covers everything written since the join, as
+  metrics has done since #158 (#207).
+
 ## [0.11.4] — 2026-12-05
 
 ### Fixed

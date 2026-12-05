@@ -1895,6 +1895,59 @@ fn savepoint_rollback_is_repeatable_and_unwinds_nested_frames() {
     assert_eq!(got[0].name, "outer");
 }
 
+/// SQLite reports only the savepoints opened after the table joins a
+/// transaction. Rolling back to or releasing an older one (#207) must act on
+/// everything journaled since the join, not be ignored.
+#[test]
+fn savepoints_older_than_the_join_roll_back_and_release() {
+    let engine =
+        SpanBlockEngine::new(Box::new(MemSpanStore::new()), SpanEngineConfig::default()).unwrap();
+    // Savepoint 0 was opened before the table joined; 1 after.
+    engine.txn_begin();
+    engine
+        .push(span(1, 1, None, "joined", "s", 0, 0, 1, &[]))
+        .unwrap();
+    engine.txn_savepoint(1);
+    engine
+        .push(span(1, 2, None, "nested", "s", 0, 0, 2, &[]))
+        .unwrap();
+    engine.txn_rollback_to(0);
+    assert_eq!(engine.buffered_count(), 0);
+    // Rolled back to, savepoint 0 is open again and may be released.
+    engine
+        .push(span(1, 3, None, "kept", "s", 0, 0, 3, &[]))
+        .unwrap();
+    engine.txn_release(0);
+    engine.txn_commit();
+    let got = engine.query(&full_range_query()).unwrap();
+    assert_eq!(
+        got.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+        ["kept"]
+    );
+
+    // A released pre-join savepoint leaves no frame for a later rollback.
+    engine.txn_begin();
+    engine
+        .push(span(1, 4, None, "released", "s", 0, 0, 4, &[]))
+        .unwrap();
+    engine.txn_savepoint(1);
+    engine.txn_release(0);
+    engine.txn_savepoint(0);
+    engine
+        .push(span(1, 5, None, "dropped", "s", 0, 0, 5, &[]))
+        .unwrap();
+    engine.txn_rollback_to(0);
+    engine.txn_commit();
+    let mut names: Vec<String> = engine
+        .query(&full_range_query())
+        .unwrap()
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    names.sort();
+    assert_eq!(names, ["kept", "released"]);
+}
+
 #[test]
 fn released_flush_frame_still_rolls_back_with_outer_transaction() {
     let engine =

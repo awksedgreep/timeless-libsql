@@ -1880,4 +1880,67 @@ mod schema_tests {
             "microsecond divisor wrong: {ts_time}"
         );
     }
+
+    /// SQLite tells a virtual table only of the savepoints opened after it
+    /// joins a transaction. Rolling back to or releasing one opened before
+    /// (#207) must act on everything written since the join.
+    #[test]
+    fn savepoints_older_than_the_table_roll_back_and_release() {
+        let path = std::env::temp_dir().join(format!(
+            "timeless-log-savepoints-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db = Connection::open(&path).unwrap();
+        crate::register_telemetry(&db).unwrap();
+        db.execute_batch("CREATE VIRTUAL TABLE logs USING timeless_logs;")
+            .unwrap();
+        // A multi-row INSERT opens a statement savepoint as the table joins.
+        db.execute_batch(
+            "BEGIN; SAVEPOINT a;
+             INSERT INTO logs(ts, level, message) VALUES (100, 'info', 'r1'), (110, 'info', 'r2');
+             ROLLBACK TO a; RELEASE a; COMMIT;",
+        )
+        .unwrap();
+        // Nested savepoints and a flush, rolled back to the outer one.
+        db.execute_batch(
+            "BEGIN; SAVEPOINT a; SAVEPOINT b;
+             INSERT INTO logs(ts, level, message) VALUES (120, 'info', 'r3'), (125, 'info', 'r4');
+             INSERT INTO logs(logs) VALUES ('flush');
+             ROLLBACK TO a; RELEASE a; COMMIT;",
+        )
+        .unwrap();
+        // A released savepoint keeps what it wrote, and leaves no stale
+        // frame for a later rollback to reuse.
+        db.execute_batch(
+            "BEGIN; SAVEPOINT a;
+             INSERT INTO logs(ts, level, message) VALUES (130, 'info', 'x1'), (140, 'info', 'x2');
+             RELEASE a;
+             SAVEPOINT c;
+             INSERT INTO logs(ts, level, message) VALUES (150, 'info', 'y1'), (155, 'info', 'y2');
+             ROLLBACK TO c; RELEASE c; COMMIT;",
+        )
+        .unwrap();
+        db.execute_batch(
+            "INSERT INTO logs(ts, level, message) VALUES (200, 'info', 'z');
+             INSERT INTO logs(logs) VALUES ('flush');
+             INSERT INTO logs(logs) VALUES ('optimize');",
+        )
+        .unwrap();
+        let messages: Vec<String> = db
+            .prepare("SELECT message FROM logs ORDER BY ts")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(messages, ["x1", "x2", "z"]);
+        drop(db);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
 }

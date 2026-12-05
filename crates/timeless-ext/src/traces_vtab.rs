@@ -1940,6 +1940,82 @@ mod tests {
         .collect()
     }
 
+    /// SQLite tells a virtual table only of the savepoints opened after it
+    /// joins a transaction; rolling back to or releasing an older one must
+    /// act on everything written since the join (as #207 found for logs).
+    #[test]
+    fn savepoints_older_than_the_table_roll_back_and_release() {
+        let path = std::env::temp_dir().join(format!(
+            "timeless-trace-savepoints-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db = Connection::open(&path).unwrap();
+        crate::register_telemetry(&db).unwrap();
+        db.execute_batch("CREATE VIRTUAL TABLE traces USING timeless_traces;")
+            .unwrap();
+        let span = |id: &str, name: &str, ts: i64| {
+            format!(
+                "('4bf92f3577b34da6a3ce929d0e0e4736', '{id}', '{name}', 'svc', 'server', 'ok', {ts}, 1000)"
+            )
+        };
+        let insert = |rows: &[String]| {
+            format!(
+                "INSERT INTO traces (trace_id, span_id, name, service, kind, status, start_ts, duration_ns) VALUES {};",
+                rows.join(", ")
+            )
+        };
+        db.execute_batch(&format!(
+            "BEGIN; SAVEPOINT a; {} ROLLBACK TO a; RELEASE a; COMMIT;",
+            insert(&[
+                span("0000000000000001", "r1", 100),
+                span("0000000000000002", "r2", 110)
+            ])
+        ))
+        .unwrap();
+        db.execute_batch(&format!(
+            "BEGIN; SAVEPOINT a; SAVEPOINT b; {} INSERT INTO traces(traces) VALUES ('flush'); \
+             ROLLBACK TO a; RELEASE a; COMMIT;",
+            insert(&[
+                span("0000000000000003", "r3", 120),
+                span("0000000000000004", "r4", 125)
+            ])
+        ))
+        .unwrap();
+        db.execute_batch(&format!(
+            "BEGIN; SAVEPOINT a; {} RELEASE a; SAVEPOINT c; {} ROLLBACK TO c; RELEASE c; COMMIT;",
+            insert(&[
+                span("0000000000000005", "x1", 130),
+                span("0000000000000006", "x2", 140)
+            ]),
+            insert(&[
+                span("0000000000000007", "y1", 150),
+                span("0000000000000008", "y2", 155)
+            ])
+        ))
+        .unwrap();
+        db.execute_batch(&format!(
+            "{} INSERT INTO traces(traces) VALUES ('flush'); INSERT INTO traces(traces) VALUES ('optimize');",
+            insert(&[span("0000000000000009", "z", 200)])
+        ))
+        .unwrap();
+        let names: Vec<String> = db
+            .prepare("SELECT name FROM traces ORDER BY start_ts")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(names, ["x1", "x2", "z"]);
+        drop(db);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
     /// The retention command changes the window on a live store and persists
     /// it for future connects.
     #[test]
