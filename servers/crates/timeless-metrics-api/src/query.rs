@@ -179,6 +179,9 @@ fn compile_user_regex(pattern: &str, context: &str) -> Result<Regex, String> {
 impl Matcher {
     fn new(key: String, op: MatcherOp, value: String) -> Result<Self, String> {
         let regex = if matches!(op, MatcherOp::Regex | MatcherOp::NotRegex) {
+            // The pattern must stand on its own before it is anchored:
+            // `a)|(b` wrapped is "starts with a or ends with b" (#175).
+            compile_user_regex(&value, &format!("invalid regex for {key}"))?;
             Some(compile_user_regex(
                 &format!("^(?:{value})$"),
                 &format!("invalid regex for {key}"),
@@ -10014,6 +10017,18 @@ mod tests {
         ] {
             assert!(error.contains("longer than 256 KiB"), "{error}");
         }
+    }
+
+    /// Matchers refuse a pattern that only parses once anchored, and take
+    /// Perl classes, which once failed as a 422 (#175, #176).
+    #[test]
+    fn matcher_regexes_parse_alone_and_take_perl_classes() {
+        assert!(Matcher::new("h".into(), MatcherOp::Regex, "a)|(b".into()).is_err());
+        let matcher = Matcher::new("h".into(), MatcherOp::Regex, r"a\d+\w".into()).unwrap();
+        let regex = matcher.regex.as_ref().unwrap();
+        assert!(regex.is_match("a12x"));
+        assert!(!regex.is_match("xa12x"));
+        assert!(lower_promql(r#"gauge{instance=~"a\\d*"}"#, 300_000).is_ok());
     }
 
     /// A NaN bucket bound made the classic-histogram sort panic once a group

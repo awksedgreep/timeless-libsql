@@ -21,6 +21,14 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   an exact integer for some pairs: `p7` of 1..100 answered 8 and `tavg:29`
   over 100 values trimmed 28 a side. The rank is now `q · n / 100` and
   exact for every integer `q` (#174).
+- A label regex was wrapped as `^(?:pattern)$` without checking the pattern
+  on its own, so an unbalanced one such as `a)|(b` was accepted and
+  matched "starts with a or ends with b". A pattern that does not parse
+  alone is now refused, in SQL filters and in PromQL/MetricsQL matchers
+  (#175).
+- Regex classes `\d`, `\w` and `\s` failed to compile ("Unicode-aware Perl
+  class not found"), and the server answered a matcher using one with a
+  422. They now work (#176).
 
 ## [0.11.2] — 2026-12-05
 

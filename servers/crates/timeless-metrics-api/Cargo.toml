@@ -13,7 +13,7 @@ fs2 = "0.4"
 libc = "0.2"
 opentelemetry = { version = "0.32.0", default-features = false, features = ["trace"] }
 opentelemetry_sdk = { version = "0.32.1", default-features = false, features = ["trace"] }
-regex = { version = "1", default-features = false, features = ["std", "perf"] }
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl"] }
 promql-parser = "=0.10.0"
 chrono = { version = "0.4", default-features = false }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }

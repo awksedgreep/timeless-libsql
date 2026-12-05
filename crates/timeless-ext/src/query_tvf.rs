@@ -286,6 +286,13 @@ fn compile_anchored(module: &str, key: &str, pat: &str) -> Result<std::sync::Arc
     {
         return Ok(hit);
     }
+    // The pattern must stand on its own: wrapped first, `a)|(b` compiled
+    // as `^(?:a)|(b)$`, which is "starts with a or ends with b" (#175).
+    regex::Regex::new(pat).map_err(|e| {
+        module_err(format!(
+            "{module}: filter: invalid regex {pat:?} for label {key:?}: {e}"
+        ))
+    })?;
     let re = std::sync::Arc::new(regex::Regex::new(&source).map_err(|e| {
         module_err(format!(
             "{module}: filter: invalid regex {pat:?} for label {key:?}: {e}"
@@ -676,6 +683,19 @@ mod matcher_semantics_tests {
             &labels(&[("env", "prod"), ("dc", "eu-1")]),
             &m
         ));
+    }
+
+    /// A pattern that only parses once wrapped is refused, and Perl
+    /// classes such as `\d` compile (#175, #176).
+    #[test]
+    fn regex_must_parse_alone_and_perl_classes_work() {
+        for op in ["re", "nre"] {
+            let filter = format!(r#"{{"host": {{"{op}": "a)|(b"}}}}"#);
+            assert!(compile_filter("t", &filter).is_err(), "{op}");
+        }
+        let (_, m) = compile_filter("t", r#"{"host": {"re": "a\\d+\\w\\s?"}}"#).unwrap();
+        assert!(matchers_pass(&labels(&[("host", "a12x")]), &m));
+        assert!(!matchers_pass(&labels(&[("host", "ax")]), &m));
     }
 
     #[test]
