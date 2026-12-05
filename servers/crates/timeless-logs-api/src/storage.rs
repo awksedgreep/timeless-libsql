@@ -2551,7 +2551,8 @@ fn cancellable_read<T>(
         Some(move || progress_cancelled.load(Ordering::Acquire)),
     )
     .map_err(|error| format!("install log query cancellation handler: {error}"))?;
-    let result = retry_read_with_cancellation(&mut operation, Some(cancelled));
+    let result =
+        contain_read_panic(|| retry_read_with_cancellation(&mut operation, Some(cancelled)));
     let cleared = conn.progress_handler(0, None::<fn() -> bool>);
     if cancelled.load(Ordering::Acquire) {
         return Err("logs query cancelled".into());
@@ -2561,6 +2562,23 @@ fn cancellable_read<T>(
         (Err(error), _) => Err(error),
         (Ok(_), Err(error)) => Err(format!("clear log query cancellation handler: {error}")),
     }
+}
+
+/// Run one read, turning a panic into that read's error. A reader thread
+/// serves every request routed to it for the life of the process and is
+/// never started again, so a panicking query used to leave its reader dead
+/// and every later read sent to it refused (#208). The statements a panic
+/// unwinds through are finalized as they drop, so the connection is fit for
+/// the next read.
+fn contain_read_panic<T>(read: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)).unwrap_or_else(|panic| {
+        let message = panic
+            .downcast_ref::<&str>()
+            .map(|message| (*message).to_string())
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "unknown panic".to_string());
+        Err(format!("internal error: logs read panicked: {message}"))
+    })
 }
 
 fn profile_lock(profile: &StdMutex<QueueProfile>) -> std::sync::MutexGuard<'_, QueueProfile> {

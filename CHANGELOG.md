@@ -23,6 +23,14 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   SQLite had removed, and a stale frame let a later rollback wipe committed
   rows. Such a savepoint now covers everything written since the join, as
   metrics has done since #158 (#207).
+- A LogsQL `sort`, `first`, `last`, textual `quantile` or `json_values`
+  over values of mixed shapes (durations, sizes, numbers and words) could
+  panic the Rust sort, because VictoriaLogs' value order is not transitive
+  (`1h < 1x < 2m < 1h`). The panic left the reader thread dead and every
+  later query routed to it failed with 500. These sorts now use a merge
+  sort that finishes whatever the order, with the same results as before
+  for consistent values, and a panic in any logs read fails only that
+  request (#208).
 
 ## [0.11.4] — 2026-12-05
 

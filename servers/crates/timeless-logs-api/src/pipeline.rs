@@ -2944,7 +2944,7 @@ fn first_last(
         ensure_active(cancelled)?;
         let comparisons = Cell::new(0usize);
         let cancelled_during_sort = Cell::new(false);
-        indices.sort_unstable_by(|left, right| {
+        sort_lenient_by(indices, |left, right| {
             let count = comparisons.get().wrapping_add(1);
             comparisons.set(count);
             if count & 255 == 0 && cancelled.load(AtomicOrdering::Acquire) {
@@ -3071,17 +3071,20 @@ fn top(
     let mut groups = groups.into_iter().collect::<Vec<_>>();
     let comparisons = Cell::new(0usize);
     let cancelled_during_sort = Cell::new(false);
-    groups.sort_by(|(left_key, left_hits), (right_key, right_hits)| {
-        let count = comparisons.get().wrapping_add(1);
-        comparisons.set(count);
-        if count & 255 == 0 && cancelled.load(AtomicOrdering::Acquire) {
-            cancelled_during_sort.set(true);
-            return left_key.cmp(right_key);
-        }
-        right_hits
-            .cmp(left_hits)
-            .then_with(|| left_key.cmp(right_key))
-    });
+    sort_lenient_by(
+        &mut groups,
+        |(left_key, left_hits), (right_key, right_hits)| {
+            let count = comparisons.get().wrapping_add(1);
+            comparisons.set(count);
+            if count & 255 == 0 && cancelled.load(AtomicOrdering::Acquire) {
+                cancelled_during_sort.set(true);
+                return left_key.cmp(right_key);
+            }
+            right_hits
+                .cmp(left_hits)
+                .then_with(|| left_key.cmp(right_key))
+        },
+    );
     if cancelled_during_sort.get() {
         return Err("LogsQL pipeline cancelled".into());
     }
@@ -3312,17 +3315,20 @@ fn facets(
         let mut values = field_state.values.into_iter().collect::<Vec<_>>();
         let comparisons = Cell::new(0usize);
         let cancelled_during_sort = Cell::new(false);
-        values.sort_by(|(left_value, left_hits), (right_value, right_hits)| {
-            let count = comparisons.get().wrapping_add(1);
-            comparisons.set(count);
-            if count & 255 == 0 && cancelled.load(AtomicOrdering::Acquire) {
-                cancelled_during_sort.set(true);
-                return left_value.cmp(right_value);
-            }
-            right_hits
-                .cmp(left_hits)
-                .then_with(|| left_value.as_bytes().cmp(right_value.as_bytes()))
-        });
+        sort_lenient_by(
+            &mut values,
+            |(left_value, left_hits), (right_value, right_hits)| {
+                let count = comparisons.get().wrapping_add(1);
+                comparisons.set(count);
+                if count & 255 == 0 && cancelled.load(AtomicOrdering::Acquire) {
+                    cancelled_during_sort.set(true);
+                    return left_value.cmp(right_value);
+                }
+                right_hits
+                    .cmp(left_hits)
+                    .then_with(|| left_value.as_bytes().cmp(right_value.as_bytes()))
+            },
+        );
         if cancelled_during_sort.get() {
             return Err("LogsQL pipeline cancelled".into());
         }
@@ -6342,7 +6348,7 @@ fn running_stats_rows(
     }
 
     let cancelled_during_sort = Cell::new(false);
-    keys.sort_by(|left, right| {
+    sort_lenient_by(&mut keys, |left, right| {
         if cancelled.load(AtomicOrdering::Relaxed) {
             cancelled_during_sort.set(true);
             return Ordering::Equal;
@@ -9892,7 +9898,9 @@ fn histogram(
         limits.max_state_bytes,
         OPERATION,
     )?;
-    buckets.sort_by(|left, right| logsql_sort_comparison(left.0, right.0));
+    sort_lenient_by(&mut buckets, |left, right| {
+        logsql_sort_comparison(left.0, right.0)
+    });
     ensure_active(cancelled)?;
 
     let encoded_len = buckets
@@ -10285,7 +10293,7 @@ fn json_values_indices(
     }
     ensure_active(cancelled)?;
     let mut candidates = heap.into_vec();
-    candidates.sort();
+    sort_lenient_by(&mut candidates, Ord::cmp);
     let indices_bytes = size_of::<Vec<usize>>()
         .checked_add(
             candidates
@@ -10593,7 +10601,7 @@ fn textual_quantile(
         return Ok(Value::String(String::new()));
     }
     let cancelled_during_sort = Cell::new(false);
-    values.sort_by(|left, right| {
+    sort_lenient_by(&mut values, |left, right| {
         if cancelled.load(AtomicOrdering::Relaxed) {
             cancelled_during_sort.set(true);
             Ordering::Equal
@@ -11769,8 +11777,106 @@ fn json_array_primitive_in(values: &[String], value: &Value) -> bool {
     }
 }
 
+/// Sort `items` stably by `compare`, which need not be a total order.
+///
+/// LogsQL's value ordering follows VictoriaLogs: each pair compares by the
+/// first parser that accepts both values, so `"1h" < "1x" < "2m" < "1h"`.
+/// The standard sorts may panic on such a comparator, and a panic left the
+/// reader thread dead (#208); cancellation that changes the comparator
+/// partway through a sort is inconsistent the same way. This merge sort
+/// only ever asks which of two items goes first, so it finishes with some
+/// order whatever the answers, and for a consistent comparator it is
+/// exactly `sort_by`.
+pub(crate) fn sort_lenient_by<T>(items: &mut Vec<T>, mut compare: impl FnMut(&T, &T) -> Ordering) {
+    let len = items.len();
+    if len < 2 {
+        return;
+    }
+    let mut order: Vec<usize> = (0..len).collect();
+    let mut merged: Vec<usize> = vec![0; len];
+    let mut width = 1usize;
+    while width < len {
+        let mut start = 0usize;
+        while start < len {
+            let middle = start.saturating_add(width).min(len);
+            let end = start.saturating_add(width.saturating_mul(2)).min(len);
+            let (mut left, mut right, mut out) = (start, middle, start);
+            while left < middle && right < end {
+                if compare(&items[order[right]], &items[order[left]]) == Ordering::Less {
+                    merged[out] = order[right];
+                    right += 1;
+                } else {
+                    merged[out] = order[left];
+                    left += 1;
+                }
+                out += 1;
+            }
+            merged[out..out + (middle - left)].copy_from_slice(&order[left..middle]);
+            out += middle - left;
+            merged[out..out + (end - right)].copy_from_slice(&order[right..end]);
+            start = end;
+        }
+        std::mem::swap(&mut order, &mut merged);
+        width = width.saturating_mul(2);
+    }
+    let mut slots: Vec<Option<T>> = items.drain(..).map(Some).collect();
+    items.extend(
+        order
+            .into_iter()
+            .map(|index| slots[index].take().expect("each index appears once")),
+    );
+}
+
 #[cfg(test)]
 mod tests {
+    /// The lenient sort is `sort_by` for a consistent comparator (stable
+    /// ties included) and finishes on LogsQL's non-transitive value order,
+    /// on which the standard sorts may panic (#208).
+    #[test]
+    fn lenient_sort_matches_sort_by_and_survives_an_inconsistent_order() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for len in [0usize, 1, 2, 3, 7, 64, 1000] {
+            let items: Vec<(u64, usize)> = (0..len).map(|i| (next() % 17, i)).collect();
+            let mut expected = items.clone();
+            expected.sort_by_key(|a| a.0);
+            let mut got = items;
+            super::sort_lenient_by(&mut got, |a, b| a.0.cmp(&b.0));
+            assert_eq!(got, expected, "len {len}");
+        }
+
+        let shapes = [
+            "5h",
+            "7x",
+            "3m",
+            "12",
+            "1.5",
+            "4KB",
+            "2026-12-05T00:00:00Z",
+            "1x",
+            "2m",
+            "1h",
+        ];
+        let mut values: Vec<String> = (0..20_000)
+            .map(|_| {
+                let shape = shapes[(next() % shapes.len() as u64) as usize];
+                format!("{}{}", next() % 10, &shape[1..])
+            })
+            .collect();
+        let mut sorted_input = values.clone();
+        sorted_input.sort();
+        super::sort_lenient_by(&mut values, |a, b| {
+            crate::logsql::logsql_sort_comparison(a, b)
+        });
+        values.sort();
+        assert_eq!(values, sorted_input, "the sort is a permutation");
+    }
+
     #[test]
     fn metadata_count_groups_bound_cardinality_bytes_and_cancellation() {
         let plan = crate::logsql::parse_at(
