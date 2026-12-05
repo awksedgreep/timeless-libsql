@@ -357,9 +357,10 @@ parameter. Unknown Prometheus/MetricsQL parameters fail explicitly.
   `lookback_delta`.
 - MetricsQL instant additionally accepts `step` and `max_lookback`; range
   additionally accepts `max_lookback`.
-- A PromQL or MetricsQL `query` holding more than 1,024 operators and
-  brackets (outside strings and comments) is refused with a 400 before it is
-  parsed; expressions are also limited to a nesting depth of 16.
+- A PromQL or MetricsQL `query` longer than 256 KiB, or holding more than
+  1,024 operators and brackets (outside strings and comments), is refused
+  with a 400 before it is parsed; expressions are also limited to a nesting
+  depth of 16.
 - Discovery accepts repeated `match[]` or `match`. Native label values and
   series may also use `metric`; the Prometheus series alias requires at least
   one `match[]`.

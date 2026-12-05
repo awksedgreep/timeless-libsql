@@ -9981,6 +9981,39 @@ mod tests {
         }
     }
 
+    /// MetricsQL lowering is linear in the query's length: a backward
+    /// trivia scan from the start of the input at every digit, and a
+    /// scan-ahead per anonymous paren, made a few hundred KiB take seconds
+    /// before the request's deadline began (#169). And no query may exceed
+    /// the length cap.
+    #[test]
+    fn metricsql_lowering_is_linear_and_length_bounded() {
+        let limit = promql::MAX_QUERY_BYTES;
+        let digits = format!("{})", "1 ".repeat(limit / 2 - 1));
+        let parens = format!("{}1{}", "(".repeat(1_000), ")".repeat(1_000));
+        let started = std::time::Instant::now();
+        for query in [&digits, &parens] {
+            let _ = metricsql::lower_with_max_lookback(
+                query, 300_000, 60_000, 300_000, 1_000_000, 1_004_000,
+            );
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "took {:?}",
+            started.elapsed()
+        );
+        let long = "1".repeat(limit + 1);
+        for error in [
+            lower_promql(&long, 300_000).unwrap_err(),
+            metricsql::lower_with_max_lookback(
+                &long, 300_000, 60_000, 300_000, 1_000_000, 1_004_000,
+            )
+            .unwrap_err(),
+        ] {
+            assert!(error.contains("longer than 256 KiB"), "{error}");
+        }
+    }
+
     /// A NaN bucket bound made the classic-histogram sort panic once a group
     /// held more than 20 buckets, killing the reader thread for good (#161).
     #[test]

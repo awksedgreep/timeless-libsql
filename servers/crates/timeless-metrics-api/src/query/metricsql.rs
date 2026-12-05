@@ -336,6 +336,7 @@ fn rewrite_query_context_functions(
     query_end: i64,
     step: i64,
 ) -> Result<String, String> {
+    let code = CodeEnds::new(input);
     let bytes = input.as_bytes();
     let mut output = String::with_capacity(input.len());
     let mut copied = 0_usize;
@@ -392,7 +393,7 @@ fn rewrite_query_context_functions(
                 }
                 let close = matching_paren(input, open)?;
                 if matches!(normalized.as_str(), "start" | "end")
-                    && follows_at_modifier(input, start)
+                    && follows_at_modifier(input, &code, start)
                 {
                     index = close + 1;
                     continue;
@@ -415,7 +416,7 @@ fn rewrite_query_context_functions(
                 };
                 let (replacement_start, replacement_end) =
                     if matches!(normalized.as_str(), "start" | "end") {
-                        parenthesized_at_modifier(input, start, close + 1)
+                        parenthesized_at_modifier(input, &code, start, close + 1)
                             .unwrap_or((start, close + 1))
                     } else {
                         (start, close + 1)
@@ -432,14 +433,15 @@ fn rewrite_query_context_functions(
     Ok(output)
 }
 
-fn follows_at_modifier(input: &str, before: usize) -> bool {
+fn follows_at_modifier(input: &str, code: &CodeEnds, before: usize) -> bool {
     let bytes = input.as_bytes();
-    let before = skip_metricsql_trivia_backward(input, before);
+    let before = code.before(before);
     before > 0 && bytes[before - 1] == b'@'
 }
 
 fn parenthesized_at_modifier(
     input: &str,
+    code: &CodeEnds,
     call_start: usize,
     call_end: usize,
 ) -> Option<(usize, usize)> {
@@ -447,7 +449,7 @@ fn parenthesized_at_modifier(
     let mut replacement_start = call_start;
     let mut replacement_end = call_end;
     loop {
-        let before = skip_metricsql_trivia_backward(input, replacement_start);
+        let before = code.before(replacement_start);
         let Some(open) = before.checked_sub(1).filter(|open| bytes[*open] == b'(') else {
             break;
         };
@@ -461,7 +463,8 @@ fn parenthesized_at_modifier(
         replacement_start = open;
         replacement_end = close + 1;
     }
-    follows_at_modifier(input, replacement_start).then_some((replacement_start, replacement_end))
+    follows_at_modifier(input, code, replacement_start)
+        .then_some((replacement_start, replacement_end))
 }
 
 struct StepDurationRewrite {
@@ -483,6 +486,7 @@ fn rewrite_step_relative_durations(
     step: i64,
     markers: StepDurationMarkers,
 ) -> Result<StepDurationRewrite, String> {
+    let code = CodeEnds::new(input);
     let bytes = input.as_bytes();
     let mut output = String::with_capacity(input.len());
     let mut copied = 0_usize;
@@ -533,13 +537,15 @@ fn rewrite_step_relative_durations(
             }
             byte if byte.is_ascii_digit() => {
                 let start = index;
-                let offset = follows_offset_keyword(input, start);
-                if !offset && !follows_range_duration_delimiter(input, start, brackets) {
+                let offset = follows_offset_keyword(input, &code, start);
+                if !offset && !follows_range_duration_delimiter(input, &code, start, brackets) {
                     index += 1;
                     continue;
                 }
                 let end = duration_token_end(input, start);
-                let sign_start = offset.then(|| offset_sign_start(input, start)).flatten();
+                let sign_start = offset
+                    .then(|| offset_sign_start(input, &code, start))
+                    .flatten();
                 let signed_token;
                 let token = if sign_start.is_some() {
                     signed_token = format!("-{}", &input[start..end]);
@@ -573,7 +579,7 @@ fn rewrite_step_relative_durations(
                 index = end;
                 copied = end;
             }
-            b'i' | b'I' if is_bare_step_duration(input, index, brackets) => {
+            b'i' | b'I' if is_bare_step_duration(input, &code, index, brackets) => {
                 return Err("cannot find WITH template for \"i\"".into());
             }
             _ => index += 1,
@@ -588,53 +594,75 @@ fn rewrite_step_relative_durations(
     })
 }
 
-fn follows_range_duration_delimiter(input: &str, at: usize, brackets: i32) -> bool {
+fn follows_range_duration_delimiter(
+    input: &str,
+    code: &CodeEnds,
+    at: usize,
+    brackets: i32,
+) -> bool {
     if brackets <= 0 {
         return false;
     }
     let bytes = input.as_bytes();
-    let before = skip_metricsql_trivia_backward(input, at);
+    let before = code.before(at);
     matches!(
         before.checked_sub(1).and_then(|at| bytes.get(at)),
         Some(b'[' | b':')
     )
 }
 
-fn skip_metricsql_trivia_backward(input: &str, before: usize) -> usize {
-    let bytes = input.as_bytes();
-    let mut quote = None;
-    let mut escaped = false;
-    let mut comment = false;
-    let mut last_code_end = 0_usize;
-    for (index, byte) in bytes[..before].iter().copied().enumerate() {
-        if comment {
-            if byte == b'\n' {
-                comment = false;
+/// For every byte position, where the code before it ends: the position
+/// just past its last byte that is neither whitespace nor comment (a string
+/// literal's bytes are code). Built once per input in one pass. Each lookup
+/// used to rescan the input from its start, and the rewriting passes look
+/// up every digit, so lowering was quadratic in the query's length (#169).
+struct CodeEnds(Vec<usize>);
+
+impl CodeEnds {
+    fn new(input: &str) -> Self {
+        let bytes = input.as_bytes();
+        let mut ends = Vec::with_capacity(bytes.len() + 1);
+        let mut quote = None;
+        let mut escaped = false;
+        let mut comment = false;
+        let mut last_code_end = 0_usize;
+        for (index, byte) in bytes.iter().copied().enumerate() {
+            ends.push(last_code_end);
+            if comment {
+                if byte == b'\n' {
+                    comment = false;
+                }
+                continue;
             }
-            continue;
-        }
-        if let Some(delimiter) = quote {
-            last_code_end = index + 1;
-            if delimiter != b'`' && escaped {
-                escaped = false;
-            } else if delimiter != b'`' && byte == b'\\' {
-                escaped = true;
-            } else if byte == delimiter {
-                quote = None;
-            }
-            continue;
-        }
-        match byte {
-            b'#' => comment = true,
-            b'"' | b'\'' | b'`' => {
-                quote = Some(byte);
+            if let Some(delimiter) = quote {
                 last_code_end = index + 1;
+                if delimiter != b'`' && escaped {
+                    escaped = false;
+                } else if delimiter != b'`' && byte == b'\\' {
+                    escaped = true;
+                } else if byte == delimiter {
+                    quote = None;
+                }
+                continue;
             }
-            _ if byte.is_ascii_whitespace() => {}
-            _ => last_code_end = index + 1,
+            match byte {
+                b'#' => comment = true,
+                b'"' | b'\'' | b'`' => {
+                    quote = Some(byte);
+                    last_code_end = index + 1;
+                }
+                _ if byte.is_ascii_whitespace() => {}
+                _ => last_code_end = index + 1,
+            }
         }
+        ends.push(last_code_end);
+        Self(ends)
     }
-    last_code_end
+
+    /// Where the code before byte position `before` ends.
+    fn before(&self, before: usize) -> usize {
+        self.0[before]
+    }
 }
 
 fn duration_token_end(input: &str, start: usize) -> usize {
@@ -748,11 +776,11 @@ fn display_metricsql_duration_millis(millis: i64) -> String {
     }
 }
 
-fn follows_offset_keyword(input: &str, before: usize) -> bool {
+fn follows_offset_keyword(input: &str, code: &CodeEnds, before: usize) -> bool {
     let bytes = input.as_bytes();
-    let mut end = skip_metricsql_trivia_backward(input, before);
+    let mut end = code.before(before);
     if end > 0 && bytes[end - 1] == b'-' {
-        end = skip_metricsql_trivia_backward(input, end - 1);
+        end = code.before(end - 1);
     }
     let mut start = end;
     while start > 0 && is_ident_continue(bytes[start - 1]) {
@@ -761,17 +789,17 @@ fn follows_offset_keyword(input: &str, before: usize) -> bool {
     start < end && input[start..end].eq_ignore_ascii_case("offset")
 }
 
-fn offset_sign_start(input: &str, before: usize) -> Option<usize> {
+fn offset_sign_start(input: &str, code: &CodeEnds, before: usize) -> Option<usize> {
     let bytes = input.as_bytes();
-    let at = skip_metricsql_trivia_backward(input, before);
+    let at = code.before(before);
     (at > 0 && bytes[at - 1] == b'-').then_some(at - 1)
 }
 
-fn is_bare_step_duration(input: &str, at: usize, brackets: i32) -> bool {
-    if follows_offset_keyword(input, at) {
+fn is_bare_step_duration(input: &str, code: &CodeEnds, at: usize, brackets: i32) -> bool {
+    if follows_offset_keyword(input, code, at) {
         return true;
     }
-    follows_range_duration_delimiter(input, at, brackets)
+    follows_range_duration_delimiter(input, code, at, brackets)
 }
 
 fn count_duration_marker(plan: &PromPlan, marker: i64) -> usize {
@@ -2153,6 +2181,8 @@ fn contains_custom_syntax(input: &str) -> bool {
 
 fn contains_parenthesized_union(input: &str) -> bool {
     let bytes = input.as_bytes();
+    // (closing byte, anonymous paren, comma directly inside)
+    let mut open: Vec<(u8, bool, bool)> = Vec::new();
     let mut quote = None;
     let mut escaped = false;
     let mut comment = false;
@@ -2177,19 +2207,29 @@ fn contains_parenthesized_union(input: &str) -> bool {
             index += 1;
             continue;
         }
+        // One pass with a bracket stack: each open bracket records whether
+        // it is an anonymous `(` and whether a comma has been seen directly
+        // inside it. Scanning ahead to each paren's match and splitting its
+        // contents was quadratic in nesting depth (#169).
         match byte {
             b'#' => comment = true,
             b'"' | b'\'' | b'`' => quote = Some(byte),
-            b'(' if previous_identifier(input, index).is_none() => {
-                let Ok(close) = matching_paren(input, index) else {
-                    return false;
-                };
-                if split_arguments(&input[index + 1..close])
-                    .is_ok_and(|arguments| arguments.len() > 1)
-                {
-                    return true;
+            b'(' => open.push((b')', previous_identifier(input, index).is_none(), false)),
+            b'[' => open.push((b']', false, false)),
+            b'{' => open.push((b'}', false, false)),
+            b',' => {
+                if let Some(top) = open.last_mut() {
+                    top.2 = true;
                 }
             }
+            b')' | b']' | b'}' => match open.pop() {
+                Some((closer, anonymous, comma)) if closer == byte => {
+                    if anonymous && comma {
+                        return true;
+                    }
+                }
+                _ => return false,
+            },
             _ => {}
         }
         index += 1;

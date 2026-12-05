@@ -16,11 +16,22 @@ pub(crate) use promql_parser::parser::{AtModifier, Expr, NumberLiteral, Offset, 
 /// of 16 holds far fewer than this.
 pub(crate) const MAX_QUERY_OPERATORS: usize = 1024;
 
+/// The longest query accepted, in bytes.
+pub(crate) const MAX_QUERY_BYTES: usize = 256 * 1024;
+
 /// Refuse, before any recursive pass, a query whose shape could nest past
 /// [`MAX_QUERY_OPERATORS`]: one linear scan counting brackets and operators
 /// outside string literals and comments. It over-counts (a label matcher's
 /// `=` is one), which only makes it stricter than the depth it bounds.
 pub(crate) fn check_query_shape(input: &str) -> Result<(), String> {
+    // Parsing and lowering run before the request's deadline starts, so
+    // their cost is bounded here by the query's size (#169).
+    if input.len() > MAX_QUERY_BYTES {
+        return Err(format!(
+            "query is longer than {} KiB",
+            MAX_QUERY_BYTES >> 10
+        ));
+    }
     let bytes = input.as_bytes();
     let mut count = 0usize;
     let mut index = 0;

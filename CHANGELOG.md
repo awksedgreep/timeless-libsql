@@ -39,6 +39,12 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   pinning that keep scrapes away from link-local and instance-metadata
   addresses. Redirects are no longer followed; a 3xx is a failed scrape
   (#168).
+- MetricsQL lowering was quadratic in the query's length — a backward scan
+  from the start of the query at every digit, and a scan ahead to the
+  matching parenthesis for every anonymous one — and runs before the
+  request's deadline, so a few hundred KiB held a server thread for seconds
+  and 1.6 MB for nearly two minutes. Both scans are now linear, and a query
+  longer than 256 KiB is refused with a 400 before parsing (#169).
 
 ## [0.11.1] — 2026-12-05
 
