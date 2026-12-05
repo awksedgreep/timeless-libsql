@@ -11807,6 +11807,15 @@ fn clamp_native_timestamp(timestamp: i128) -> i64 {
 mod tests {
     use super::*;
 
+    /// Perl classes compile in this crate on its own, not only when the
+    /// workspace's metrics server unifies the regex feature in (#251), and
+    /// they are Unicode-aware.
+    #[test]
+    fn regex_perl_classes_compile_standalone() {
+        let regex = compile_user_regex(r"^\w+\s\d+\b", "regexp", false).unwrap();
+        assert!(regex.is_match("café 42"));
+    }
+
     /// Deep filter nesting is refused instead of overflowing the stack and
     /// aborting the server (#210). Checked on a 2 MiB thread, the size of a
     /// request thread's stack, through every place a filter is parsed.

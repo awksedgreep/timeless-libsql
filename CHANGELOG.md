@@ -53,6 +53,11 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   with ICU or an application `like()` it could skip a block holding a
   Unicode case variant. It now prunes only for ASCII patterns under the
   built-in LIKE (#250).
+- A standalone build of the logs server rejected `\w`, `\s` and `\b` in
+  LogsQL regexps; the needed regex feature came only from the metrics
+  server in a workspace build. The logs server now enables it itself. The
+  classes are Unicode-aware, unlike RE2's ASCII ones; the LogsQL feature
+  matrix says so (#251).
 ## [0.11.7] — 2026-12-05
 
 ### Fixed
