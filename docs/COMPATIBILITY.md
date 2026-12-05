@@ -15,8 +15,8 @@ constants that enforce the handshake.
 
 | Contract key | Current value | Meaning |
 |---|---:|---|
-| `extension_workspace` | `0.11.4` | Current extension/core/dbhealth source line. |
-| `server_workspace` | `0.11.4` | Current metrics/logs/traces server source line. |
+| `extension_workspace` | `0.11.5` | Current extension/core/dbhealth source line. |
+| `server_workspace` | `0.11.5` | Current metrics/logs/traces server source line. |
 | `extension_data_abi` | `1` | Stored/public telemetry data compatibility generation. |
 | `sql_surface_version` | `1` | Advertised public SQL inventory generation. |
 | `extension_minimum_server` | `0.11.0` | Oldest server accepted by the current extension document. |
@@ -148,6 +148,7 @@ the [upgrade guide](UPGRADE.md).
 | Extension | Rust server | Verdict | Reason |
 |---|---|---|---|
 | current `0.11.x` | matching current `0.11.x` | supported when the full capability preflight passes | Both sides require data ABI 1 and the same release floor. |
+| `0.11.4` or older | `0.11.5` server | supported | The 0.11.5 logs and traces extension fixes are absent: savepoints opened before the table's first write are not honored, one far-future row lets retention delete everything else, a rolled-back `retention:` stays in force, a batch over 2^20 rows at one level flushes an unreadable block, `reindex:` leaves the live engine on the old keys, a second writer process can leave the block index stale, and optimized `critical`/`notice` rows are bucketed under their storage level. |
 | `0.11.3` or older | `0.11.4` server | supported | The 0.11.3 extension reads a regex matcher's label values within the metric even when the metric holds most of the table, which is several times slower; 0.11.2 and older read them table-wide, slower for a narrow metric beside a wide one. Results are the same. |
 | `0.11.2` or older | `0.11.3` server | supported | The 0.11.3 extension fixes are absent: window percentiles and trimmed means off by one for some sizes, label regexes that escape anchoring or lack `\d`/`\w`/`\s`, empty-equality filters that miss series lacking the label, and `timeless_window` without `max_work_points`. |
 | `0.11.1` or older | `0.11.2` server | supported | Window functions answered by the window kernel (`*_over_time` on an exact metric name) count Prometheus stale markers as samples, unlike the raw path; the 0.11.2 extension skips them. |
