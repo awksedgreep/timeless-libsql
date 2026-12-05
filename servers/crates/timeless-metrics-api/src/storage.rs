@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::thread::{self, JoinHandle};
@@ -520,8 +520,11 @@ struct StorageInner {
     /// for its whole duration (see SingleFlight).
     backup_guard: timeless_api_common::SingleFlight,
     writer: mpsc::Sender<WriteCommand>,
-    readers: Vec<mpsc::Sender<ReadCommand>>,
-    next_reader: AtomicUsize,
+    /// One queue every reader takes from: a request goes to whichever
+    /// reader is free, not to a fixed one in rotation, where it waited
+    /// behind a slow query while another reader idled (#190).
+    readers: mpsc::Sender<ReadCommand>,
+    reader_count: usize,
     profile: Arc<StdMutex<ApiProfile>>,
     admission: Mutex<()>,
     joins: Mutex<Vec<JoinHandle<Result<(), String>>>>,
@@ -664,26 +667,25 @@ impl Storage {
             }
         };
 
-        let mut readers = Vec::with_capacity(reader_connections);
         let mut joins = vec![writer_join];
+        let (reader_tx, reader_rx) = mpsc::channel(queue_batches);
+        let reader_rx = Arc::new(StdMutex::new(reader_rx));
         for number in 0..reader_connections {
-            let (reader_tx, reader_rx) = mpsc::channel(queue_batches);
             let (ready_tx, ready_rx) = std_mpsc::channel();
             let reader_db = database_path.clone();
             let reader_ext = extension_path.clone();
+            let commands = Arc::clone(&reader_rx);
             let join = thread::Builder::new()
                 .name(format!("timeless-metrics-reader-{number}"))
-                .spawn(move || reader_main(reader_db, reader_ext, table, reader_rx, ready_tx))
+                .spawn(move || reader_main(reader_db, reader_ext, table, commands, ready_tx))
                 .map_err(|error| format!("spawn SQLite reader {number}: {error}"))?;
             match ready_rx.recv() {
                 Ok(Ok(())) => {
-                    readers.push(reader_tx);
                     joins.push(join);
                 }
                 Ok(Err(error)) => {
                     drop(reader_tx);
                     let _ = join.join();
-                    drop(readers);
                     drop(writer_tx);
                     for join in joins {
                         let _ = join.join();
@@ -693,7 +695,6 @@ impl Storage {
                 Err(_) => {
                     drop(reader_tx);
                     let _ = join.join();
-                    drop(readers);
                     drop(writer_tx);
                     for join in joins {
                         let _ = join.join();
@@ -705,8 +706,8 @@ impl Storage {
 
         Ok(Self(Arc::new(StorageInner {
             writer: writer_tx,
-            readers,
-            next_reader: AtomicUsize::new(0),
+            readers: reader_tx,
+            reader_count: reader_connections,
             profile,
             admission: Mutex::new(()),
             joins: Mutex::new(joins),
@@ -1147,7 +1148,7 @@ impl Storage {
             .map(|health| health.snapshot())
             .unwrap_or_default();
         stats.writer_connections = 1;
-        stats.reader_connections = self.0.readers.len();
+        stats.reader_connections = self.0.reader_count;
         stats.command_queue_capacity_batches = self.0.queue_capacity;
         let (file, wal, shm) = database_file_sizes(&self.0.database_path);
         stats.database_file_bytes = file;
@@ -1222,8 +1223,7 @@ impl Storage {
     }
 
     fn reader(&self) -> &mpsc::Sender<ReadCommand> {
-        let number = self.0.next_reader.fetch_add(1, Ordering::Relaxed);
-        &self.0.readers[number % self.0.readers.len()]
+        &self.0.readers
     }
 
     pub async fn shutdown(&self) -> Result<(), String> {
@@ -1231,8 +1231,9 @@ impl Storage {
             return Ok(());
         }
         self.0.scrape.shutdown().await;
-        for reader in &self.0.readers {
-            let _ = reader.send(ReadCommand::Shutdown).await;
+        // Each reader stops at the first Shutdown it takes.
+        for _ in 0..self.0.reader_count {
+            let _ = self.0.readers.send(ReadCommand::Shutdown).await;
         }
         let _ordered = self.0.admission.lock().await;
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -1372,13 +1373,18 @@ fn writer_main(
                         });
                 let insert_ns = elapsed_ns(started);
                 record_queue_completion(&profile, Some(points), body_bytes, insert_ns, &result);
-                // The admitting caller hears the failure directly AND the
-                // error stays latched for flush/backup gating below.
-                let _ = reply.send(match &result {
-                    Ok(outcome) => Ok((outcome.points, 0)),
-                    Err(error) => Err(error.clone()),
-                });
-                if let Err(error) = result {
+                // The admitting caller hears the failure directly. Only one
+                // that no caller heard (its request went away) is latched
+                // for the next flush/barrier/backup to report: latching
+                // every error made an unrelated caller's flush fail or its
+                // backup be refused (#191).
+                let delivered = reply
+                    .send(match &result {
+                        Ok(outcome) => Ok((outcome.points, 0)),
+                        Err(error) => Err(error.clone()),
+                    })
+                    .is_ok();
+                if let (Err(error), false) = (result, delivered) {
                     unreported_error = Some(error);
                 }
             }
@@ -1398,11 +1404,13 @@ fn writer_main(
                 // reports via the extension, so only the reserved-marker is
                 // kept here (same as the named route).
                 record_queue_completion(&profile, None, body_bytes, insert_ns, &result);
-                let _ = reply.send(match &result {
-                    Ok(outcome) => Ok((outcome.points, outcome.import_errors)),
-                    Err(error) => Err(error.clone()),
-                });
-                if let Err(error) = result {
+                let delivered = reply
+                    .send(match &result {
+                        Ok(outcome) => Ok((outcome.points, outcome.import_errors)),
+                        Err(error) => Err(error.clone()),
+                    })
+                    .is_ok();
+                if let (Err(error), false) = (result, delivered) {
                     unreported_error = Some(error);
                 }
             }
@@ -1582,7 +1590,7 @@ fn reader_main(
     database_path: PathBuf,
     extension_path: PathBuf,
     table: MetricsTable,
-    mut commands: mpsc::Receiver<ReadCommand>,
+    commands: Arc<StdMutex<mpsc::Receiver<ReadCommand>>>,
     ready: std_mpsc::Sender<Result<(), String>>,
 ) -> Result<(), String> {
     let conn = match open_connection(&database_path, &extension_path, false, Some(table), None) {
@@ -1602,7 +1610,15 @@ fn reader_main(
             return Err(error);
         }
     };
-    while let Some(command) = commands.blocking_recv() {
+    // The lock is held only while waiting for the next command: a reader
+    // that is running a query does not hold it, so another takes the next.
+    let next = || {
+        commands
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .blocking_recv()
+    };
+    while let Some(command) = next() {
         match command {
             ReadCommand::Stats(reply) => {
                 let started = Instant::now();

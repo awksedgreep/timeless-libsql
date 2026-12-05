@@ -91,6 +91,14 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
 - A scrape target whose address did not resolve when its loop started was
   marked down and never tried again until the target set was replaced. It
   is now tried again every interval (#189).
+- The metrics server sent each read to a fixed reader in rotation, so a
+  slow query held up every read queued behind it on that reader, health
+  and stats included, while another reader idled. Readers now take requests
+  from one shared queue (#190).
+- An ingest error, already returned to the caller that sent the batch, was
+  also latched and returned by whichever flush, barrier or backup came
+  next, failing an unrelated caller. Only an error no caller received is
+  latched now (#191).
 
 ## [0.11.2] — 2026-12-05
 
