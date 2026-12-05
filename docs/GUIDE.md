@@ -304,8 +304,11 @@ Choosing index keys:
 - Don't index high-cardinality values like `request_id`; keep those in
   `metadata` (they'll still be stored and returned, just not
   filter-accelerated).
-- Up to 28 keys per table. The list is fixed at creation and persisted;
-  to change it, create a new table.
+- Up to 27 keys per table. The list is persisted; change it with
+  `INSERT INTO logs(logs) VALUES ('reindex:service,host')`, which rebuilds
+  every block's postings for the new keys (hidden columns for new keys
+  appear when the table is next opened). `tg` and keys containing `:` are
+  reserved.
 
 Full SQL `LIKE` works and keeps SQLite's exact semantics:
 
