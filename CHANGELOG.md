@@ -10,17 +10,49 @@ capability document remains authoritative for a particular binary pairing.
 See the [compatibility statement](docs/COMPATIBILITY.md) and
 [upgrade guide](docs/UPGRADE.md).
 
-<!-- release-target: 0.10.0 -->
+<!-- release-target: 0.11.0 -->
 
 ## [Unreleased]
 
+## [0.11.0] — 2026-12-04
+
+### Added
+
+- Native metrics `query_range` selects a configured, populated rollup tier
+  automatically (`source=auto`, the default) when the window has at least
+  100 tier buckets and the effective grid fits the result limits. Stored
+  buckets are combined with raw samples in uncovered windows, including the
+  live tail. `source=raw` disables tier selection, and
+  `source=rollup&resolution=<seconds>` requests a configured tier
+  explicitly. Tiered output reports `source` (`rollup`, `raw` or `mixed`),
+  `resolution`, `effective_step`, and `coverage` counts; inferred raw output
+  reports `source` and `effective_step`. `first` and reset-aware `rate`
+  always use raw samples, which stored rollups cannot reproduce exactly.
+
+### Changed
+
+- Native `query_range` without a `step` infers one from the window and the
+  selected series — at least 60 seconds, targeting about 1,000 points per
+  series — instead of defaulting to 60 seconds. Output buckets on an
+  inferred grid are aligned to Unix-epoch multiples of the effective step on
+  both the raw and tiered paths, so the first timestamp may precede `start`;
+  an explicit `step` stays anchored to `start` and is exact.
+- An explicit `step` that is not a positive whole number of seconds is a
+  query error. A range that would exceed a query limit returns an error with
+  no partial result. A late raw write overlapping a stored rollup bucket is
+  a query error until rollup maintenance runs; `source=raw` remains
+  available. These refusals — and an over-wide range, an explicit step or
+  start a requested tier cannot preserve, and rollup work or storage limit
+  overruns — are 400 client errors.
+- The extension and servers move to the 0.11 compatibility line together:
+  each declares a `0.11.0` floor for the other. The data ABI is unchanged.
+
 ### Fixed
 
-- Native `query_range` without an explicit `step`: the raw and rollup-tiered
-  paths now share one epoch-aligned output grid. With a `start` off the tier's
-  grid, tiered results were bucketed differently from raw ones, and
-  start-anchoring them split each rollup bucket across two output buckets.
-  An explicit `step` remains anchored to `start`.
+- Native `query_range` without an explicit `step`: with a `start` off a
+  tier's grid, tiered results were bucketed differently from raw ones;
+  both paths now share one epoch-aligned output grid, and every stored
+  rollup bucket falls inside exactly one output bucket.
 
 ## [0.10.0] — 2026-11-28
 

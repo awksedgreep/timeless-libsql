@@ -15,14 +15,14 @@ constants that enforce the handshake.
 
 | Contract key | Current value | Meaning |
 |---|---:|---|
-| `extension_workspace` | `0.10.0` | Current extension/core/dbhealth source line. |
-| `server_workspace` | `0.10.0` | Current metrics/logs/traces server source line. |
+| `extension_workspace` | `0.11.0` | Current extension/core/dbhealth source line. |
+| `server_workspace` | `0.11.0` | Current metrics/logs/traces server source line. |
 | `extension_data_abi` | `1` | Stored/public telemetry data compatibility generation. |
 | `sql_surface_version` | `1` | Advertised public SQL inventory generation. |
-| `extension_minimum_server` | `0.10.0` | Oldest server accepted by the current extension document. |
+| `extension_minimum_server` | `0.11.0` | Oldest server accepted by the current extension document. |
 | `server_data_schema` | `1` | Additive `_timeless_schema_migrations` ledger generation. |
 | `server_required_data_abi` | `1` | Data ABI required by all current signal servers. |
-| `server_minimum_extension` | `0.10.0` | Oldest extension semantic version considered by current servers. |
+| `server_minimum_extension` | `0.11.0` | Oldest extension semantic version considered by current servers. |
 
 <!-- public-compatibility-versions:end -->
 
@@ -121,14 +121,32 @@ write a 0.9 database and vice versa, but the handshake refuses a mixed
 0.10 servers and extension refuse 0.9 partners. See the [upgrade
 guide](UPGRADE.md).
 
+### Behavior changes on the 0.11 line
+
+- Native metrics `query_range` may answer from a configured, populated
+  rollup tier when `source` is `auto` (the default); `source=raw` keeps the
+  raw-only behavior. Tiered and inferred responses report `source` and
+  `effective_step`; tiered ones also report `resolution` and `coverage`.
+- Without a `step`, the route infers one (at least 60 seconds, about 1,000
+  points per series) instead of using 60 seconds, and aligns the output
+  grid to Unix-epoch multiples of that step, so the first timestamp may
+  precede `start`. An explicit `step` is exact and anchored to `start`.
+- An invalid `step`, a result over a query limit, and a late raw write
+  overlapping a stored rollup are client errors with no partial result.
+
+The data ABI is unchanged: 0.11 servers and extensions both read and
+write a 0.10 database and vice versa, but the handshake refuses a mixed
+0.11/0.10 pairing — use the matching server and extension, as always. See
+the [upgrade guide](UPGRADE.md).
+
 ## Supported artifact pairings
 
 | Extension | Rust server | Verdict | Reason |
 |---|---|---|---|
-| current `0.10.x` | matching current `0.10.x` | supported when the full capability preflight passes | Both sides require data ABI 1 and the same release floor. |
+| current `0.11.x` | matching current `0.11.x` | supported when the full capability preflight passes | Both sides require data ABI 1 and the same release floor. |
 | tagged `v0.3.0` | `0.7.x` | unsupported | The tag predates `timeless_capabilities()` and the release-server query guards. |
-| tagged `0.4.x`–`0.9.x` | current `0.10.x` server | unsupported | The current servers declare a `0.10.0` extension floor, since they expect a metrics write to be stored at commit and a read never refused; a pre-`0.5.0` extension additionally cannot decode codec-8 blocks a later optimize may already have written. |
-| `0.10.x` | tagged `0.3.x`–`0.9.x` server | unsupported | The current extension declares a `0.10.0` server floor; an old server cannot prove it understands the current API/resource contract. |
+| tagged `0.4.x`–`0.10.x` | current `0.11.x` server | unsupported | The current servers declare a `0.11.0` extension floor, the release line they were verified against; they also expect a metrics write to be stored at commit and a read never refused; a pre-`0.5.0` extension additionally cannot decode codec-8 blocks a later optimize may already have written. |
+| `0.11.x` | tagged `0.3.x`–`0.10.x` server | unsupported | The current extension declares a `0.11.0` server floor; an old server cannot prove it understands the current API/resource contract. |
 | any version with a different `data_abi` | current servers | unsupported | The server refuses before virtual-table initialization. |
 | current extension with a future-schema database | current servers | unsupported/fail closed | The server does not downgrade or mutate a future ledger. |
 | current extension loaded directly by SQLite/libSQL | no Timeless server; host-owned | supported | The host must negotiate capabilities and own maintenance, backup, concurrency, and limits. |

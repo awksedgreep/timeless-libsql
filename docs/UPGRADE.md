@@ -115,6 +115,29 @@ such a binary starts open instead of failing. If you want token verification,
 set `TIMELESS_AUTH_MODE=required` with `TIMELESS_AUTH_POLICY_FILE` — one
 line, and the enforcement is exactly as before.
 
+## 0.11 behavior changes
+
+Nothing is done to the database at the first start; the changes are to
+native metrics `query_range` answers. Upgrade the extension and servers
+together — the 0.11 handshake refuses a 0.10 partner.
+
+**Wide ranges may answer from rollups.** With `source=auto`, the default,
+a configured and populated rollup tier is used when the window holds at
+least 100 tier buckets, combined with raw samples where no stored bucket
+covers the window. A dashboard that must see raw samples sends
+`source=raw`. The response reports which source answered.
+
+**An omitted `step` is inferred, on an epoch-aligned grid.** It is at least
+60 seconds and targets about 1,000 points per series, rather than always
+60 seconds, and buckets start at Unix-epoch multiples of the step, so the
+first timestamp may precede `start`. A client that needs a fixed grid
+sends an explicit `step`, which is exact and anchored to `start`.
+
+**More requests are refused instead of answered approximately.** An invalid
+`step`, a result over a query limit, and a late raw write overlapping a
+stored rollup bucket are 400 errors with no partial result; run rollup
+maintenance or send `source=raw` for the last.
+
 ## 0.10 behavior changes
 
 Five things change for an existing deployment, and none of them is done to
