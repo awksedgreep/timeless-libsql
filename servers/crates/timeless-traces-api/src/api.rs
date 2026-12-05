@@ -709,7 +709,18 @@ fn tail(storage: Storage, params: TailParams) -> Response {
         Some(filter)
     };
 
-    let subscription = storage.tail_hub().subscribe(filter);
+    let Some(subscription) = storage.tail_hub().subscribe(filter) else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::RETRY_AFTER, "5")],
+            Json(json!({
+                "error": "temporarily_unavailable",
+                "reason": "tail_subscribers_exhausted",
+                "max_subscribers": crate::tail::MAX_SUBSCRIBERS
+            })),
+        )
+            .into_response();
+    };
     let id = crate::tail::TailHub::subscription_id(&subscription);
     // Heartbeat newlines keep idle connections alive through proxies; a full
     // buffer skips the beat rather than blocking, and a gone subscriber ends
@@ -748,8 +759,7 @@ impl futures_core::Stream for TailStream {
         context: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
         self.subscription
-            .receiver
-            .poll_recv(context)
+            .poll_line(context)
             .map(|line| line.map(|line| Ok(Bytes::from(line))))
     }
 }

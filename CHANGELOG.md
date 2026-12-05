@@ -54,6 +54,15 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
 
   Six concurrent 10 MiB requests now peak at 1.1 GB instead of 3.25 GB
   (#267).
+- Traces tail: the ingest handler built rows and ran every subscriber's
+  filter under the hub lock, any number of streams could be opened, and each
+  could buffer 1,024 spans of any size. Now the logs tail bounds apply (#239):
+  - an admitted batch goes to the hub's own fan-out thread through a queue
+    bounded at 256 batches and 64 MiB, and a batch that does not fit is
+    dropped and counted;
+  - each stream buffers at most 2 MiB as well as 1,024 lines;
+  - at most 128 streams can be open, and one more gets `503`
+    `tail_subscribers_exhausted` (#268).
 
 ## [0.11.8] — 2026-12-05
 

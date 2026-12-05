@@ -11,15 +11,20 @@
 //! client discard what it did not want would spend that bandwidth to reach
 //! the same result.
 //!
-//! Slow consumers never backpressure ingest: each subscriber owns a bounded
-//! channel and spans that do not fit are dropped and counted, the standard
-//! tail contract. Serialization happens once per span per batch, and only
-//! when at least one subscriber exists -- an idle hub costs one atomic load
-//! per publish call.
+//! Slow consumers never backpressure ingest: the ingest handler hands each
+//! admitted batch to the hub's own fan-out thread, which builds rows and runs
+//! the subscribers' filters off the request path (#268, as logs #239). Every
+//! buffer is bounded: the fan-out queue and each subscriber's channel by bytes
+//! as well as count, and the hub by a subscriber cap. What does not fit is
+//! dropped and counted, the standard tail contract. Serialization happens
+//! once per span per batch, and only when at least one subscriber exists --
+//! an idle hub costs one atomic load per publish call.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc as std_mpsc;
+use std::sync::{Arc, Mutex, Weak};
+use std::task::{Context, Poll};
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -30,6 +35,39 @@ use crate::otlp::{self, Span};
 /// Spans buffered per subscriber before drops begin. Sized for bursts, not
 /// for durable delivery -- tail is a live view, the store is the record.
 pub(crate) const SUBSCRIBER_BUFFER: usize = 1_024;
+
+/// Bytes of lines buffered per subscriber before drops begin. A line larger
+/// than this is still delivered to an empty buffer.
+pub(crate) const SUBSCRIBER_BUFFER_BYTES: usize = 2 << 20;
+
+/// Concurrent tail streams; one more is refused with 503.
+pub(crate) const MAX_SUBSCRIBERS: usize = 128;
+
+/// Bytes of admitted batches waiting for the fan-out thread before whole
+/// batches are dropped. A batch larger than this still goes to an empty
+/// queue.
+const FANOUT_QUEUE_BYTES: usize = 64 << 20;
+
+/// Batches waiting for the fan-out thread, whatever their size.
+const FANOUT_QUEUE_BATCHES: usize = 256;
+
+/// Subtract `bytes` from a buffer charge, stopping at zero.
+fn release_bytes(charge: &AtomicUsize, bytes: usize) {
+    let mut current = charge.load(Ordering::Relaxed);
+    while let Err(actual) = charge.compare_exchange_weak(
+        current,
+        current.saturating_sub(bytes),
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    ) {
+        current = actual;
+    }
+}
+
+struct FanoutBatch {
+    spans: Vec<Span>,
+    bytes: usize,
+}
 
 /// The live-matchable subset of the dashboard's search parameters. Time
 /// bounds and paging are deliberately absent: a live stream is already
@@ -203,18 +241,35 @@ pub(crate) struct TailHub {
     dropped: AtomicU64,
     /// Set at shutdown: every stream has ended and none may start.
     closed: AtomicBool,
+    /// The fan-out thread's queue; taken at close, which ends the thread.
+    fanout: Mutex<Option<std_mpsc::SyncSender<FanoutBatch>>>,
+    fanout_bytes: AtomicUsize,
 }
 
 struct Subscriber {
     id: u64,
     filter: Option<SpanFilter>,
     sender: mpsc::Sender<String>,
+    buffered: Arc<AtomicUsize>,
 }
 
 pub(crate) struct TailSubscription {
     pub(crate) receiver: mpsc::Receiver<String>,
+    buffered: Arc<AtomicUsize>,
     id: u64,
     hub: Arc<TailHub>,
+}
+
+impl TailSubscription {
+    /// The next line, releasing its bytes from the subscriber's budget.
+    pub(crate) fn poll_line(&mut self, cx: &mut Context<'_>) -> Poll<Option<String>> {
+        let line = self.receiver.poll_recv(cx);
+        if let Poll::Ready(Some(line)) = &line {
+            // Heartbeats are not charged, so never go below zero.
+            release_bytes(&self.buffered, line.len());
+        }
+        line
+    }
 }
 
 impl Drop for TailSubscription {
@@ -225,13 +280,34 @@ impl Drop for TailSubscription {
 
 impl TailHub {
     pub(crate) fn new() -> Arc<Self> {
-        Arc::new(Self {
-            subscribers: Mutex::new(Vec::new()),
-            active: AtomicUsize::new(0),
-            next_id: AtomicU64::new(1),
-            sent: AtomicU64::new(0),
-            dropped: AtomicU64::new(0),
-            closed: AtomicBool::new(false),
+        Arc::new_cyclic(|hub: &Weak<Self>| {
+            let (sender, receiver) = std_mpsc::sync_channel::<FanoutBatch>(FANOUT_QUEUE_BATCHES);
+            let hub = hub.clone();
+            // The thread holds the hub weakly: it ends when the hub (and
+            // with it the queue's sender) is dropped, or at close.
+            let fanout = std::thread::Builder::new()
+                .name("timeless-traces-tail".into())
+                .spawn(move || {
+                    while let Ok(batch) = receiver.recv() {
+                        let Some(hub) = hub.upgrade() else {
+                            break;
+                        };
+                        hub.fanout_bytes.fetch_sub(batch.bytes, Ordering::Relaxed);
+                        hub.deliver(&batch.spans);
+                    }
+                })
+                .ok()
+                .map(|_| sender);
+            Self {
+                subscribers: Mutex::new(Vec::new()),
+                active: AtomicUsize::new(0),
+                next_id: AtomicU64::new(1),
+                sent: AtomicU64::new(0),
+                dropped: AtomicU64::new(0),
+                closed: AtomicBool::new(false),
+                fanout: Mutex::new(fanout),
+                fanout_bytes: AtomicUsize::new(0),
+            }
         })
     }
 
@@ -243,24 +319,40 @@ impl TailHub {
         self.closed.store(true, Ordering::Relaxed);
         subscribers.clear();
         self.active.store(0, Ordering::Relaxed);
+        drop(subscribers);
+        self.fanout.lock().expect("tail fan-out lock").take();
     }
 
-    pub(crate) fn subscribe(self: &Arc<Self>, filter: Option<SpanFilter>) -> TailSubscription {
+    /// A new stream, or `None` when [`MAX_SUBSCRIBERS`] are already open.
+    pub(crate) fn subscribe(
+        self: &Arc<Self>,
+        filter: Option<SpanFilter>,
+    ) -> Option<TailSubscription> {
         let (sender, receiver) = mpsc::channel(SUBSCRIBER_BUFFER);
+        let buffered = Arc::new(AtomicUsize::new(0));
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let mut subscribers = self.subscribers.lock().expect("tail hub lock");
         if self.closed.load(Ordering::Relaxed) {
+            // Shutting down: the stream ends at once.
             drop(sender);
+        } else if subscribers.len() >= MAX_SUBSCRIBERS {
+            return None;
         } else {
-            subscribers.push(Subscriber { id, filter, sender });
+            subscribers.push(Subscriber {
+                id,
+                filter,
+                sender,
+                buffered: Arc::clone(&buffered),
+            });
         }
         self.active.store(subscribers.len(), Ordering::Relaxed);
         drop(subscribers);
-        TailSubscription {
+        Some(TailSubscription {
             receiver,
+            buffered,
             id,
             hub: Arc::clone(self),
-        }
+        })
     }
 
     fn unsubscribe(&self, id: u64) {
@@ -291,12 +383,41 @@ impl TailHub {
         )
     }
 
-    /// Publish an admitted batch. Rows serialize lazily: the JSON line for a
-    /// span is built at most once per batch regardless of subscriber count.
+    /// Queue an admitted batch for the fan-out thread, without blocking: a
+    /// batch that does not fit the queue is dropped (each span counted once
+    /// as dropped). The spans are copied only when a subscriber exists.
     pub(crate) fn publish(&self, spans: &[Span]) {
-        if self.active.load(Ordering::Relaxed) == 0 {
+        if self.active.load(Ordering::Relaxed) == 0 || spans.is_empty() {
             return;
         }
+        let bytes = spans.iter().map(otlp::encoded_span_bytes).sum::<usize>();
+        let count = spans.len() as u64;
+        let queued = self.fanout_bytes.fetch_add(bytes, Ordering::Relaxed);
+        let fits = queued.saturating_add(bytes) <= FANOUT_QUEUE_BYTES || queued == 0;
+        let sent = fits
+            && self
+                .fanout
+                .lock()
+                .expect("tail fan-out lock")
+                .as_ref()
+                .is_some_and(|fanout| {
+                    fanout
+                        .try_send(FanoutBatch {
+                            spans: spans.to_vec(),
+                            bytes,
+                        })
+                        .is_ok()
+                });
+        if !sent {
+            release_bytes(&self.fanout_bytes, bytes);
+            self.dropped.fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    /// Deliver a batch to the matching subscribers, on the fan-out thread.
+    /// Rows serialize lazily: the JSON line for a span is built at most once
+    /// per batch regardless of subscriber count.
+    fn deliver(&self, spans: &[Span]) {
         let subscribers = self.subscribers.lock().expect("tail hub lock");
         if subscribers.is_empty() {
             return;
@@ -319,13 +440,23 @@ impl TailHub {
                     text.push('\n');
                     text
                 });
-                match subscriber.sender.try_send(line.clone()) {
-                    Ok(()) => {
-                        self.sent.fetch_add(1, Ordering::Relaxed);
+                let buffered = subscriber.buffered.load(Ordering::Relaxed);
+                let fits =
+                    buffered == 0 || buffered.saturating_add(line.len()) <= SUBSCRIBER_BUFFER_BYTES;
+                // Count before sending, so a reader that has the line also
+                // sees it counted; undo if the send fails.
+                let delivered = fits && {
+                    subscriber.buffered.fetch_add(line.len(), Ordering::Relaxed);
+                    self.sent.fetch_add(1, Ordering::Relaxed);
+                    let sent = subscriber.sender.try_send(line.clone()).is_ok();
+                    if !sent {
+                        release_bytes(&subscriber.buffered, line.len());
+                        self.sent.fetch_sub(1, Ordering::Relaxed);
                     }
-                    Err(_) => {
-                        self.dropped.fetch_add(1, Ordering::Relaxed);
-                    }
+                    sent
+                };
+                if !delivered {
+                    self.dropped.fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
@@ -549,14 +680,89 @@ mod tests {
     #[tokio::test]
     async fn close_ends_every_stream() {
         let hub = TailHub::new();
-        let mut open = hub.subscribe(None);
+        let mut open = hub.subscribe(None).unwrap();
         let heartbeat = hub
             .heartbeat_sender(TailHub::subscription_id(&open))
             .expect("live subscriber");
         hub.close();
         assert!(heartbeat.upgrade().is_none());
         assert_eq!(open.receiver.recv().await, None);
-        let mut late = hub.subscribe(None);
+        let mut late = hub.subscribe(None).unwrap();
         assert_eq!(late.receiver.recv().await, None);
+        assert_eq!(hub.stats().0, 0);
+    }
+
+    /// `count` spans whose name is `name_bytes` long.
+    fn spans(count: usize, name_bytes: usize) -> Vec<Span> {
+        let name = "n".repeat(name_bytes);
+        let spans = (1..=count)
+            .map(|number| {
+                json!({
+                    "traceId": format!("{number:032x}"),
+                    "spanId": format!("{number:016x}"),
+                    "name": name,
+                    "startTimeUnixNano": "100",
+                    "endTimeUnixNano": "200"
+                })
+            })
+            .collect::<Vec<_>>();
+        let body = json!({"resourceSpans": [{"scopeSpans": [{"spans": spans}]}]});
+        otlp::parse_json(body.to_string().as_bytes()).unwrap()
+    }
+
+    async fn next_line(subscription: &mut TailSubscription) -> Option<String> {
+        std::future::poll_fn(|cx| subscription.poll_line(cx)).await
+    }
+
+    /// Wait for the fan-out thread to account for `total` spans.
+    async fn settle(hub: &TailHub, total: u64) {
+        for _ in 0..500 {
+            let (_, sent, dropped) = hub.stats();
+            if sent + dropped >= total {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("fan-out did not finish: {:?}", hub.stats());
+    }
+
+    /// Subscribers are capped, each stream's buffer is bounded by bytes, and
+    /// delivery happens off the publishing thread (#268).
+    #[tokio::test]
+    async fn subscribers_are_capped_and_buffers_bounded_by_bytes() {
+        let hub = TailHub::new();
+        let mut streams: Vec<_> = (0..MAX_SUBSCRIBERS)
+            .map(|_| hub.subscribe(None).expect("under the cap"))
+            .collect();
+        assert!(hub.subscribe(None).is_none(), "one past the cap is refused");
+        streams.truncate(1);
+        assert_eq!(hub.stats().0, 1);
+        let mut stream = streams.pop().unwrap();
+
+        // 40 spans of about 100 KiB each: about 4 MiB, twice the budget.
+        hub.publish(&spans(40, 100 << 10));
+        settle(&hub, 40).await;
+        let (_, sent, dropped) = hub.stats();
+        assert!(sent > 0 && dropped > 0, "sent {sent} dropped {dropped}");
+        let mut bytes = 0;
+        for _ in 0..sent {
+            bytes += next_line(&mut stream).await.unwrap().len();
+        }
+        assert!(bytes <= SUBSCRIBER_BUFFER_BYTES, "{bytes}");
+
+        // Draining released the budget: the next batch is delivered.
+        hub.publish(&spans(2, 10));
+        settle(&hub, 42).await;
+        assert_eq!(hub.stats().1, sent + 2);
+        assert!(next_line(&mut stream)
+            .await
+            .unwrap()
+            .contains("\"name\":\"nnnnnnnnnn\""));
+
+        // A span larger than the whole budget still reaches an empty buffer.
+        next_line(&mut stream).await.unwrap();
+        hub.publish(&spans(1, SUBSCRIBER_BUFFER_BYTES + 1));
+        settle(&hub, 43).await;
+        assert_eq!(hub.stats().1, sent + 3);
     }
 }
