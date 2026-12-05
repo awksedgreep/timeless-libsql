@@ -508,7 +508,8 @@ return HTTP 415. The handler validates the complete request,
 encodes one public rich-span-v2 batch, and waits for its SQLite insertion
 statement before returning a full-success export response: `{}` for JSON or
 an empty protobuf message, with the matching response content type. Empty
-exports succeed. Errors use `google.rpc.Status` in the same encoding, including
+exports succeed. A span whose name or `service.name` is over 65,535 bytes
+fails the request with HTTP 400. Errors use `google.rpc.Status` in the same encoding, including
 pre-handler authentication and body-limit failures. That statement may leave
 spans in the extension's authoritative 8,192-span buffer; call flush when a
 durability barrier is required. There is no server-owned span buffer.

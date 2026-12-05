@@ -35,6 +35,11 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   term. An empty service is now filtered per row instead of through the term
   index. `timeless_trace_buckets` with `service_filter = ''` now selects
   these spans; it used to mean every service, which NULL still does (#265).
+- Traces: a span whose name or service was over 65,535 bytes was accepted,
+  then failed every flush, so the good spans buffered beside it were never
+  stored and were lost at close. The table now refuses such a span at
+  INSERT, and the traces server answers the OTLP request with 400, which
+  exporters do not retry, instead of 500 (#266).
 
 ## [0.11.8] — 2026-12-05
 

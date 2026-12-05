@@ -911,18 +911,7 @@ impl SpanBlockEngine {
     /// canonicalized its JSON fields; the engine validates compact
     /// enums and auto-flushes at the authoritative threshold.
     pub fn push(&self, entry: SpanEntry) -> Result<(), String> {
-        if entry.kind > 4 {
-            return Err(format!(
-                "invalid span kind {} (0=internal 1=server 2=client 3=producer 4=consumer)",
-                entry.kind
-            ));
-        }
-        if entry.status > 2 {
-            return Err(format!(
-                "invalid span status {} (0=unset 1=ok 2=error)",
-                entry.status
-            ));
-        }
+        validate_span(&entry)?;
         let should_flush = {
             let mut buf = self.buffer_lock();
             buf.push(entry);
@@ -940,18 +929,7 @@ impl SpanBlockEngine {
     /// is appended (all-or-nothing).
     pub fn push_batch(&self, entries: Vec<SpanEntry>) -> Result<usize, String> {
         for entry in &entries {
-            if entry.kind > 4 {
-                return Err(format!(
-                    "invalid span kind {} (0=internal 1=server 2=client 3=producer 4=consumer)",
-                    entry.kind
-                ));
-            }
-            if entry.status > 2 {
-                return Err(format!(
-                    "invalid span status {} (0=unset 1=ok 2=error)",
-                    entry.status
-                ));
-            }
+            validate_span(entry)?;
         }
         let n = entries.len();
         let should_flush = {
@@ -2978,6 +2956,51 @@ impl SpanBlockEngine {
 /// differ from logs here). Deduplicated + sorted; a block-level index
 /// only cares that the term occurs at all. Compound operation terms are
 /// additive discovery metadata, not row-filtering dimensions.
+/// Every per-span limit the block encoder enforces, checked before the span
+/// is buffered. A span the encoder would refuse fails every later flush, and
+/// with it every good span buffered beside it (#266).
+fn validate_span(entry: &SpanEntry) -> Result<(), String> {
+    if entry.kind > 4 {
+        return Err(format!(
+            "invalid span kind {} (0=internal 1=server 2=client 3=producer 4=consumer)",
+            entry.kind
+        ));
+    }
+    if entry.status > 2 {
+        return Err(format!(
+            "invalid span status {} (0=unset 1=ok 2=error)",
+            entry.status
+        ));
+    }
+    for (label, value) in [("name", &entry.name), ("service", &entry.service)] {
+        if value.len() > MAX_SPAN_NAME_BYTES {
+            return Err(format!(
+                "span {label} is {} bytes; the limit is {MAX_SPAN_NAME_BYTES}",
+                value.len()
+            ));
+        }
+    }
+    for (label, value) in [
+        ("attributes", &entry.attributes),
+        ("status_description", &entry.status_description),
+        ("events", &entry.events),
+        ("resource", &entry.resource),
+        ("instrumentation_scope", &entry.instrumentation_scope),
+        ("links", &entry.links),
+        ("trace_state", &entry.trace_state),
+        ("resource_schema_url", &entry.resource_schema_url),
+        ("scope_schema_url", &entry.scope_schema_url),
+    ] {
+        if value.len() > u32::MAX as usize {
+            return Err(format!("span {label} exceeds u32::MAX bytes"));
+        }
+    }
+    Ok(())
+}
+
+/// The longest span name or service the block format stores (a u16 length).
+pub const MAX_SPAN_NAME_BYTES: usize = u16::MAX as usize;
+
 fn extract_terms(entries: &[SpanEntry]) -> Vec<String> {
     let mut set = BTreeSet::new();
     for e in entries {

@@ -448,7 +448,8 @@ Columns are `trace_id BLOB`, `span_id BLOB`, `parent_span_id BLOB`,
 Trace/span/parent IDs accept packed 16/8/8-byte BLOBs or 32/16/16-digit hex
 TEXT and are returned as BLOBs. An all-zero parent means no parent. `kind` is
 `internal|server|client|producer|consumer`; `status` is
-`unset|ok|error`. `start_ts` and `duration_ns` use nanoseconds.
+`unset|ok|error`. `start_ts` and `duration_ns` use nanoseconds. `name` and
+`service` are at most 65,535 bytes; a longer one fails the INSERT.
 `attributes`, `resource`, and `instrumentation_scope` are typed JSON objects;
 `events` and `links` are typed JSON arrays. `trace_flags` and all dropped-value
 counts are lossless unsigned 32-bit values represented as non-negative SQLite

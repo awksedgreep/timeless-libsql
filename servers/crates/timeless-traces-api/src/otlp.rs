@@ -189,6 +189,44 @@ pub(crate) fn gunzip_bounded(body: &[u8], limit: usize) -> Result<Vec<u8>, Strin
     Ok(decoded)
 }
 
+/// The longest span name or service the trace block format stores (a u16
+/// length; the extension refuses longer ones at insert).
+const MAX_SPAN_NAME_BYTES: usize = u16::MAX as usize;
+
+/// Refuse spans the storage format cannot hold, so the client gets a 400
+/// and does not retry a batch that would fail every time (#266). The
+/// service is the string `service.name` of the span attributes, else the
+/// resource, as the extension derives it; an object no longer than the
+/// limit cannot hold a longer one, so only a larger object is parsed.
+pub(crate) fn validate_storage_limits(spans: &[Span]) -> Result<(), String> {
+    fn long_service(object: &str) -> bool {
+        object.len() > MAX_SPAN_NAME_BYTES
+            && serde_json::from_str::<Value>(object)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("service.name")
+                        .and_then(Value::as_str)
+                        .map(str::len)
+                })
+                .is_some_and(|len| len > MAX_SPAN_NAME_BYTES)
+    }
+    for (index, span) in spans.iter().enumerate() {
+        if span.name.len() > MAX_SPAN_NAME_BYTES {
+            return Err(format!(
+                "span {index}: name is {} bytes; the limit is {MAX_SPAN_NAME_BYTES}",
+                span.name.len()
+            ));
+        }
+        if long_service(&span.attributes) || long_service(&span.resource) {
+            return Err(format!(
+                "span {index}: service.name is longer than {MAX_SPAN_NAME_BYTES} bytes"
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn encode_rich_batch(spans: &[Span]) -> Result<Vec<u8>, String> {
     let count = u32::try_from(spans.len())
         .map_err(|_| "OTLP request contains more than u32::MAX spans".to_owned())?;
@@ -1273,5 +1311,26 @@ mod tests {
             .unwrap(),
             Value::String("+/8=".into())
         );
+    }
+
+    /// A span name or service.name longer than the block format stores is a
+    /// client error (400), not a storage failure the exporter retries (#266).
+    #[test]
+    fn oversized_names_and_services_fail_validation() {
+        let body = |name: &str, service: &str| {
+            format!(
+                r#"{{"resourceSpans":[{{"resource":{{"attributes":[{{"key":"service.name","value":{{"stringValue":"{service}"}}}}]}},"scopeSpans":[{{"spans":[{{"traceId":"00000000000000000000000000000001","spanId":"0000000000000001","name":"{name}","startTimeUnixNano":"1","endTimeUnixNano":"2"}}]}}]}}]}}"#
+            )
+        };
+        let long = "a".repeat(70_000);
+        let check = |name: &str, service: &str| {
+            validate_storage_limits(&parse_json(body(name, service).as_bytes()).unwrap())
+        };
+        assert!(check("op", "svc").is_ok());
+        assert!(check(&"b".repeat(65_535), &"c".repeat(65_535)).is_ok());
+        assert!(check(&long, "svc")
+            .unwrap_err()
+            .contains("name is 70000 bytes"));
+        assert!(check("op", &long).unwrap_err().contains("service.name"));
     }
 }

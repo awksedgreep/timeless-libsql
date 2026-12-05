@@ -3087,4 +3087,34 @@ mod or_plan_tests {
             .unwrap();
         check(&db);
     }
+
+    /// A name or service longer than the block format stores is refused at
+    /// INSERT. It used to be buffered, then fail every flush, so the good
+    /// spans buffered beside it never became durable (#266).
+    #[test]
+    fn an_oversized_name_is_refused_at_insert() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::register_telemetry(&db).unwrap();
+        db.execute_batch("CREATE VIRTUAL TABLE traces USING timeless_traces;")
+            .unwrap();
+        let insert = |i: i64, name: &str, service: &str| {
+            db.execute(
+                "INSERT INTO traces (trace_id, span_id, name, service, kind, status, start_ts, duration_ns) \
+                 VALUES (?1, ?2, ?3, ?4, 'server', 'ok', ?5, 1)",
+                rusqlite::params![format!("{i:032x}"), format!("{i:016x}"), name, service, i * 1000],
+            )
+        };
+        insert(1, "good", "svc").unwrap();
+        let long = "a".repeat(70_000);
+        let error = insert(2, &long, "svc").unwrap_err().to_string();
+        assert!(error.contains("span name is 70000 bytes"), "{error}");
+        assert!(insert(3, "op", &long).is_err());
+        insert(4, &"b".repeat(65_535), "svc").unwrap();
+        db.execute_batch("INSERT INTO traces(traces) VALUES ('flush');")
+            .unwrap();
+        let count: i64 = db
+            .query_row("SELECT count(*) FROM traces", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 2);
+    }
 }

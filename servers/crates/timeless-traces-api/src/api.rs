@@ -574,6 +574,10 @@ async fn ingest_otlp(
     };
     let parse = parse_started.elapsed();
     let span_count = spans.len();
+    if let Err(error) = otlp::validate_storage_limits(&spans) {
+        storage.record_ingest_rejection(span_count, body_bytes);
+        return encoding.error(StatusCode::BAD_REQUEST, error);
+    }
     let encode_started = Instant::now();
     let batch = match otlp::encode_rich_batch(&spans) {
         Ok(batch) => batch,
