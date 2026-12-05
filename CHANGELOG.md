@@ -76,6 +76,10 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   table. A recent-window chunk lookup still walks the series' chunk index
   from its start, measured at 0.47 ms over 20,000 chunks of one series;
   bounding it needs a stored chunk-span field, left for a format change.
+- A metrics backup ran a full, unbounded compaction on the writer before
+  copying pages, so at 3.3 million uncompacted chunks it took 14 seconds
+  and ingest waited behind it. A backup now flushes and copies; compaction
+  stays with scheduled maintenance's bounded steps (#186).
 
 ## [0.11.2] — 2026-12-05
 

@@ -1091,7 +1091,7 @@ impl Storage {
     }
 
     /// Serialize a release backup behind every admitted write. The writer
-    /// performs extension-owned flush/compact before checkpoint and page-copy;
+    /// flushes before checkpoint and page-copy;
     /// no second process or connection ever becomes a storage owner.
     pub async fn backup(&self, destination: PathBuf) -> Result<BackupReport, String> {
         // Claimed BEFORE the admission lock: a caller that would only wait
@@ -1535,13 +1535,13 @@ fn writer_main(
                             "refusing metrics backup after an unreported write failure: {error}"
                         ));
                     }
+                    // Flushed points are all a complete backup needs. The
+                    // full `compact` that also ran here was unbounded work
+                    // on the writer, so ingest waited behind a backup for
+                    // as long as the backlog took (14 s at 3.3M chunks,
+                    // #186); scheduled maintenance compacts in bounded
+                    // steps instead.
                     run_command(&conn, table, "flush", "flush metrics for backup")?;
-                    run_command(
-                        &conn,
-                        table,
-                        "compact",
-                        "compact and roll up metrics for backup",
-                    )?;
                     let checkpoint_started = Instant::now();
                     let checkpoint = checkpoint_wal(&conn, "metrics");
                     record_checkpoint(&profile, checkpoint_started.elapsed(), &checkpoint);
