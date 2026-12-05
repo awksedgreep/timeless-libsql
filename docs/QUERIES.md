@@ -620,6 +620,13 @@ operator; `limit 0` means no operator-specific cap, but never disables
 Pipelines fail closed if the bounded public row set would be incomplete; they
 do not aggregate a silently truncated prefix.
 
+A row-wise pipe that adds values to rows (`format`, `copy`, `coalesce`,
+`math`, `extract`, `extract_regexp`, the `unpack_*` and `pack_*` pipes,
+`split`, `json_array_concat`, `set_stream_fields`) charges everything it adds
+across the whole row set to one `max_response_bytes` budget, as `unroll` does;
+`replace` and `replace_regexp` charge the bytes their rewrites add. A later
+`limit` does not lift the bound, because the pipe has already built every row.
+
 ### Deferred LogsQL stream selectors
 
 An unquoted selector `{...}` in a LogsQL filter or parenthesized subquery is

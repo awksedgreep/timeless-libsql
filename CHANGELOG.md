@@ -38,6 +38,11 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   endless stream never finishes, and held the request's admission slot
   meanwhile. Tail responses now stream through the auth layer and end once
   the claim's `max_response_bytes` has been sent (#225).
+- Row-wise LogsQL pipes gave every row a fresh `max_response_bytes` state
+  budget, so a pipe that grows each row could multiply memory without bound:
+  5,000 rows through `format "<_msg>"` ×100 peaked at 627 MB. Pipes that add
+  values now charge one budget for the whole row set, and `replace` /
+  `replace_regexp` charge the bytes their rewrites add (#222).
 
 ## [0.11.5] — 2026-12-05
 

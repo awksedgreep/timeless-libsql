@@ -734,12 +734,14 @@ fn pack_json_fields(
         return Err("LogsQL pack_json result is not exact".into());
     };
     let mut work_items = 0usize;
+    // Every value this pipe adds is retained: one running total for the
+    // whole rowset, not a fresh budget per row (#222).
+    let mut state_bytes = size_of::<Map<String, Value>>();
     rows.into_iter()
         .enumerate()
         .map(|(row_index, mut row)| {
             check_periodically(cancelled, row_index)?;
             charge_transfer_work(&mut work_items, limits.max_state_items, "pack_json")?;
-            let mut state_bytes = size_of::<Map<String, Value>>();
             ensure_first_state_bytes(state_bytes, limits.max_state_bytes, "pack_json")?;
             let packed = select_json_fields(
                 &row,
@@ -808,12 +810,14 @@ fn pack_logfmt_fields(
         return Err("LogsQL pack_logfmt result is not exact".into());
     };
     let mut work_items = 0usize;
+    // Every value this pipe adds is retained: one running total for the
+    // whole rowset, not a fresh budget per row (#222).
+    let mut state_bytes = size_of::<BTreeMap<String, String>>();
     rows.into_iter()
         .enumerate()
         .map(|(row_index, mut row)| {
             check_periodically(cancelled, row_index)?;
             charge_transfer_work(&mut work_items, limits.max_state_items, "pack_logfmt")?;
-            let mut state_bytes = size_of::<BTreeMap<String, String>>();
             ensure_first_state_bytes(state_bytes, limits.max_state_bytes, "pack_logfmt")?;
             let fields = select_logfmt_fields(
                 &row,
@@ -1078,6 +1082,9 @@ fn set_stream_fields(
     cancelled: &AtomicBool,
 ) -> Result<Vec<Value>, String> {
     let mut work_items = 0usize;
+    // Every value this pipe adds is retained: one running total for the
+    // whole rowset, not a fresh budget per row (#222).
+    let mut state_bytes = size_of::<BTreeMap<String, String>>();
     rows.into_iter()
         .enumerate()
         .map(|(row_index, mut row)| {
@@ -1089,7 +1096,6 @@ fn set_stream_fields(
                 }
             }
 
-            let mut state_bytes = size_of::<BTreeMap<String, String>>();
             ensure_first_state_bytes(state_bytes, limits.max_state_bytes, "set_stream_fields")?;
             let fields = select_stream_fields(
                 &row,
@@ -1426,6 +1432,9 @@ fn unpack_logfmt_fields(
         return Err("LogsQL unpack_logfmt source is not exact".into());
     };
     let mut work_items = 0usize;
+    // Every value this pipe adds is retained: one running total for the
+    // whole rowset, not a fresh budget per row (#222).
+    let mut state_bytes = size_of::<Vec<(String, String)>>();
     rows.into_iter()
         .enumerate()
         .map(|(row_index, mut row)| {
@@ -1437,7 +1446,6 @@ fn unpack_logfmt_fields(
                 }
             }
 
-            let mut state_bytes = size_of::<Vec<(String, String)>>();
             ensure_first_state_bytes(state_bytes, limits.max_state_bytes, "unpack_logfmt")?;
             charge_transfer_string(
                 source_name,
@@ -1613,6 +1621,9 @@ fn unpack_syslog_fields(
         return Err("LogsQL unpack_syslog source is not exact".into());
     };
     let mut work_items = 0usize;
+    // Every value this pipe adds is retained: one running total for the
+    // whole rowset, not a fresh budget per row (#222).
+    let mut state_bytes = size_of::<Vec<(String, String)>>();
     rows.into_iter()
         .enumerate()
         .map(|(row_index, mut row)| {
@@ -1624,7 +1635,6 @@ fn unpack_syslog_fields(
                 }
             }
 
-            let mut state_bytes = size_of::<Vec<(String, String)>>();
             ensure_first_state_bytes(state_bytes, limits.max_state_bytes, "unpack_syslog")?;
             charge_transfer_string(
                 source_name,
@@ -1757,6 +1767,9 @@ fn unpack_words_fields(
     };
 
     let mut work_items = 0usize;
+    // Every value this pipe adds is retained: one running total for the
+    // whole rowset, not a fresh budget per row (#222).
+    let mut state_bytes = size_of::<Value>();
     rows.into_iter()
         .enumerate()
         .map(|(row_index, mut row)| {
@@ -1766,7 +1779,6 @@ fn unpack_words_fields(
                 limits.max_state_items,
                 "unpack_words",
             )?;
-            let mut state_bytes = size_of::<Value>();
             ensure_first_state_bytes(state_bytes, limits.max_state_bytes, "unpack_words")?;
             charge_transfer_string(
                 source_name,
@@ -2201,6 +2213,9 @@ fn unpack_json_fields(
         return Err("LogsQL unpack_json source is not exact".into());
     };
     let mut work_items = 0usize;
+    // Every value this pipe adds is retained: one running total for the
+    // whole rowset, not a fresh budget per row (#222).
+    let mut state_bytes = size_of::<Map<String, Value>>();
     rows.into_iter()
         .enumerate()
         .map(|(row_index, mut row)| {
@@ -2212,7 +2227,6 @@ fn unpack_json_fields(
                 }
             }
 
-            let mut state_bytes = size_of::<Map<String, Value>>();
             ensure_first_state_bytes(state_bytes, limits.max_state_bytes, "unpack_json")?;
             charge_transfer_string(
                 source_name,
@@ -3469,12 +3483,14 @@ fn coalesce(
     else {
         return Err("LogsQL coalesce destination is not exact".into());
     };
+    // Every value this pipe adds is retained: one running total for the
+    // whole rowset, not a fresh budget per row (#222).
+    let mut state_bytes = size_of::<BTreeSet<String>>();
     rows.into_iter()
         .enumerate()
         .map(|(row_index, mut row)| {
             check_periodically(cancelled, row_index)?;
             let mut seen = BTreeSet::new();
-            let mut state_bytes = size_of::<BTreeSet<String>>();
             let mut visits = 0usize;
             let mut selected = None;
             for source in &spec.sources {
@@ -3624,6 +3640,9 @@ fn copy_fields(
     limits: PipelineLimits,
     cancelled: &AtomicBool,
 ) -> Result<Vec<Value>, String> {
+    // Every value this pipe adds is retained: one running total for the
+    // whole rowset, not a fresh budget per row (#222).
+    let mut state_bytes = size_of::<Vec<(String, Value)>>();
     rows.into_iter()
         .enumerate()
         .map(|(row_index, mut row)| {
@@ -3632,7 +3651,6 @@ fn copy_fields(
             for (source, destination) in &spec.pairs {
                 ensure_active(cancelled)?;
                 let mut copies = Vec::new();
-                let mut state_bytes = size_of::<Vec<(String, Value)>>();
                 match source {
                     PipelineField::Exact { path, name } => {
                         charge_copy_work(&mut work_items, limits.max_state_items)?;
@@ -3835,6 +3853,7 @@ fn format_fields(
     else {
         return Err("LogsQL format destination is not exact".into());
     };
+    let mut produced = 0usize;
     rows.into_iter()
         .enumerate()
         .map(|(row_index, mut row)| {
@@ -3846,6 +3865,9 @@ fn format_fields(
             }
 
             let formatted = format_row(&row, spec, limits, cancelled)?;
+            // Every formatted value is retained: charge them against one
+            // budget for the whole rowset, not a fresh one per row (#222).
+            charge_transfer_string(&formatted, &mut produced, limits.max_state_bytes, "format")?;
             let original = coalesce_exact_value(&row, destination_path);
             let preserve_original = (spec.keep_original_fields
                 || (spec.skip_empty_results && formatted.is_empty()))
@@ -3878,11 +3900,13 @@ fn math_fields(
     let math_now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(f64::NAN, |duration| duration.as_nanos() as f64);
+    // Every value this pipe adds is retained: one running total for the
+    // whole rowset, not a fresh budget per row (#222).
+    let mut state_bytes = size_of::<Value>();
     rows.into_iter()
         .enumerate()
         .map(|(row_index, mut row)| {
             check_periodically(cancelled, row_index)?;
-            let mut state_bytes = size_of::<Value>();
             let mut work_items = 0usize;
             for entry in &spec.entries {
                 ensure_active(cancelled)?;
@@ -4372,12 +4396,14 @@ fn split_fields(
     };
 
     let mut work_items = 0usize;
+    // Every value this pipe adds is retained: one running total for the
+    // whole rowset, not a fresh budget per row (#222).
+    let mut state_bytes = size_of::<Value>();
     rows.into_iter()
         .enumerate()
         .map(|(row_index, mut row)| {
             check_periodically(cancelled, row_index)?;
             charge_transfer_work(&mut work_items, limits.max_state_items, "split")?;
-            let mut state_bytes = size_of::<Value>();
             ensure_first_state_bytes(state_bytes, limits.max_state_bytes, "split")?;
             let source = textual_transform_projection(
                 coalesce_exact_value(&row, source_path),
@@ -4890,6 +4916,9 @@ fn json_array_concat_fields(
     };
 
     let mut work_items = 0usize;
+    // Every value this pipe adds is retained: one running total for the
+    // whole rowset, not a fresh budget per row (#222).
+    let mut state_bytes = size_of::<Value>();
     rows.into_iter()
         .enumerate()
         .map(|(row_index, mut row)| {
@@ -4899,7 +4928,6 @@ fn json_array_concat_fields(
                 limits.max_state_items,
                 "json_array_concat",
             )?;
-            let mut state_bytes = size_of::<Value>();
             ensure_first_state_bytes(
                 state_bytes,
                 limits.max_state_bytes,
@@ -6960,6 +6988,8 @@ fn replace_fields(
         return Err("LogsQL replace target is not exact".into());
     };
     let mut work_items = 0usize;
+    // Bytes the rewrites add, across the whole rowset (#222).
+    let mut added_bytes = 0usize;
     rows.into_iter()
         .enumerate()
         .map(|(row_index, mut row)| {
@@ -6998,6 +7028,9 @@ fn replace_fields(
                 // producing the same language value.
                 return Ok(row);
             };
+            added_bytes = added_bytes
+                .saturating_add(replaced.len().saturating_sub(projected.as_ref().len()));
+            ensure_first_state_bytes(added_bytes, limits.max_state_bytes, "replace")?;
 
             charge_transfer_string(
                 field_name,
@@ -7166,6 +7199,8 @@ fn replace_regexp_fields(
         return Err("LogsQL replace_regexp target is not exact".into());
     };
     let mut work_items = 0usize;
+    // Bytes the rewrites add, across the whole rowset (#222).
+    let mut added_bytes = 0usize;
     rows.into_iter()
         .enumerate()
         .map(|(row_index, mut row)| {
@@ -7202,6 +7237,9 @@ fn replace_regexp_fields(
             else {
                 return Ok(row);
             };
+            added_bytes = added_bytes
+                .saturating_add(replaced.len().saturating_sub(projected.as_ref().len()));
+            ensure_first_state_bytes(added_bytes, limits.max_state_bytes, "replace_regexp")?;
 
             charge_transfer_string(
                 field_name,
@@ -7369,6 +7407,11 @@ fn extract_fields(
         return Err("LogsQL extract source is not exact".into());
     };
     let mut work_items = 0usize;
+    // Every value this pipe adds is retained: one running total for the
+    // whole rowset, not a fresh budget per row (#222).
+    let mut state_bytes = size_of::<Value>()
+        .checked_add(spec.pattern.len())
+        .ok_or_else(|| "LogsQL extract state size overflow".to_string())?;
     rows.into_iter()
         .enumerate()
         .map(|(row_index, mut row)| {
@@ -7381,9 +7424,6 @@ fn extract_fields(
             }
 
             let source = coalesce_exact_value(&row, source_path);
-            let mut state_bytes = size_of::<Value>()
-                .checked_add(spec.pattern.len())
-                .ok_or_else(|| "LogsQL extract state size overflow".to_string())?;
             ensure_first_state_bytes(state_bytes, limits.max_state_bytes, "extract")?;
             let projected = textual_transform_projection(
                 source,
@@ -7489,6 +7529,9 @@ fn extract_regexp_fields(
         return Err("LogsQL extract_regexp source is not exact".into());
     };
     let mut work_items = 0usize;
+    // Every value this pipe adds is retained: one running total for the
+    // whole rowset, not a fresh budget per row (#222).
+    let mut state_bytes = size_of::<Value>();
     rows.into_iter()
         .enumerate()
         .map(|(row_index, mut row)| {
@@ -7505,7 +7548,6 @@ fn extract_regexp_fields(
             }
 
             let source = coalesce_exact_value(&row, source_path);
-            let mut state_bytes = size_of::<Value>();
             let projected = textual_transform_projection(
                 source,
                 &mut state_bytes,
@@ -17283,5 +17325,59 @@ mod tests {
         )
         .unwrap_err();
         assert!(result_error.contains("max_result_rows=3"), "{result_error}");
+    }
+
+    fn run_pipe_over_rows(query: &str, rows: usize, max_state_bytes: usize) -> Result<usize, String> {
+        let plan = crate::logsql::parse_at(query, TimestampUnit::Microseconds, 0).unwrap();
+        let message = "x".repeat(1_000);
+        let rows = (0..rows)
+            .map(|i| json!({"_msg": message, "_time": "2026-12-05T00:00:00Z", "n": i}))
+            .collect();
+        let cancelled = AtomicBool::new(false);
+        execute(
+            rows,
+            PipelineExecution {
+                report: LogQueryExecutionReport::default(),
+                operations: &plan.pipeline,
+                implicit_result_limit: None,
+                rate_window_seconds: None,
+                timestamp_unit: TimestampUnit::Microseconds,
+                limits: PipelineLimits {
+                    max_result_rows: 1_000_000,
+                    max_state_items: 100_000_000,
+                    max_state_bytes,
+                },
+                cancelled: &cancelled,
+                query_started: Instant::now(),
+            },
+        )
+        .map(|rows| rows.len())
+    }
+
+    /// A pipe that adds to every row is bounded by one byte budget for the
+    /// whole rowset: each row used to get a fresh budget, so 5,000 rows of
+    /// `format "<_msg>"×100` reached 627 MB (#222). Pipes that move or
+    /// rewrite in place are not charged for what they do not add.
+    #[test]
+    fn row_pipes_share_one_budget_across_the_rowset() {
+        // Each row alone fits in the budget, the rowset does not.
+        let budget = 100_000;
+        let ten = "<_msg>".repeat(10);
+        for query in [
+            format!("* | format \"{ten}\" as a | limit 1"),
+            "* | copy _msg as b | limit 1".to_string(),
+            "* | replace (\"x\", \"xx\") at _msg | limit 1".to_string(),
+        ] {
+            let error = run_pipe_over_rows(&query, 200, budget).unwrap_err();
+            assert!(error.contains("max_response_bytes"), "{query}: {error}");
+            assert_eq!(run_pipe_over_rows(&query, 5, budget), Ok(1), "{query}");
+        }
+        for query in [
+            "* | rename _msg as m",
+            "* | replace (\"x\", \"y\") at _msg",
+            "* | len(_msg) as l",
+        ] {
+            assert_eq!(run_pipe_over_rows(query, 200, budget), Ok(200), "{query}");
+        }
     }
 }
