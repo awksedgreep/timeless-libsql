@@ -14,6 +14,14 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
 
 ## [Unreleased]
 
+### Fixed
+
+- Native `query_range` without an explicit `step`: the raw and rollup-tiered
+  paths now share one epoch-aligned output grid. With a `start` off the tier's
+  grid, tiered results were bucketed differently from raw ones, and
+  start-anchoring them split each rollup bucket across two output buckets.
+  An explicit `step` remains anchored to `start`.
+
 ## [0.10.0] — 2026-11-28
 
 ### Added

@@ -192,6 +192,102 @@ async fn native_range_automatically_uses_rollups_and_keeps_raw_tail() {
     storage.shutdown().await.unwrap();
 }
 
+/// The tiered and raw paths must agree, timestamps AND values, even when the
+/// request's start is NOT on the tier's resolution grid. Rollup buckets are
+/// epoch-aligned, so a start-anchored output grid would split each one across
+/// two output buckets and shift every value by a bucket. With an inferred
+/// step the server owns the grid, so both paths anchor it to the epoch.
+#[tokio::test]
+#[ignore = "requires a built timeless_ext shared library"]
+async fn native_range_tiered_and_raw_agree_on_an_unaligned_start() {
+    let extension = extension_path();
+    let directory = TempDir::new().unwrap();
+    let database = directory.path().join("range-unaligned.db");
+    let conn = open_with_extension(&database, &extension);
+    conn.execute_batch(
+        "CREATE VIRTUAL TABLE metric_samples USING timeless_metrics(rollups='60s@0');",
+    )
+    .unwrap();
+    // 1_700_000_037 is NOT a multiple of 60, so the tier's epoch-aligned
+    // resolution grid and the request's start grid deliberately disagree.
+    let base = 1_700_000_037_i64;
+    for index in 0..120_i64 {
+        conn.execute(
+            "INSERT INTO metric_samples(name,ts,value,labels) VALUES ('unaligned',?1,?2,'{\"host\":\"a\"}')",
+            rusqlite::params![base + index * 60, index as f64],
+        ).unwrap();
+    }
+    conn.execute_batch(
+        "INSERT INTO metric_samples(metric_samples) VALUES ('flush');
+                         INSERT INTO metric_samples(metric_samples) VALUES ('compact');",
+    )
+    .unwrap();
+    let rollup_chunks: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM metric_samples_chunks WHERE resolution=60",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(rollup_chunks > 0);
+    drop(conn);
+
+    let storage = Storage::start(
+        database.clone(),
+        extension.clone(),
+        1,
+        8,
+        DEFAULT_RAW_RETENTION,
+    )
+    .unwrap();
+    let app = router(storage.clone());
+    let end = base + 119 * 60;
+    // No step: the route infers one (>= 60s here, since the window is wide).
+    // source=auto selects the tier; source=raw forces the raw path. Both
+    // must report the same per-series timestamps and values.
+    let auto_path =
+        format!("/api/v1/query_range?metric=unaligned&host=a&start={base}&end={end}&aggregate=avg");
+    let raw_path = format!(
+        "/api/v1/query_range?metric=unaligned&host=a&start={base}&end={end}&aggregate=avg&source=raw"
+    );
+    let (status, auto) = get_json(&app, &auto_path).await;
+    assert_eq!(status, StatusCode::OK, "{auto}");
+    let (status, raw) = get_json(&app, &raw_path).await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert_eq!(
+        auto["series"], raw["series"],
+        "tiered and raw output must agree on an unaligned start"
+    );
+    // The tiered response must still report the grid it actually used.
+    assert_eq!(auto["effective_step"], 60);
+    let timestamps: Vec<i64> = auto["series"][0]["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|point| point[0].as_i64().unwrap())
+        .collect();
+    assert_eq!(timestamps.len(), 120);
+    assert_eq!(
+        timestamps.first().copied(),
+        Some(base - base.rem_euclid(60))
+    );
+    assert_eq!(timestamps.last().copied(), Some(end - end.rem_euclid(60)));
+    // Every timestamp sits on the epoch-aligned grid, and each bucket holds
+    // exactly the one sample inserted into it.
+    for (index, point) in auto["series"][0]["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+    {
+        let ts = point[0].as_i64().unwrap();
+        assert_eq!(ts.rem_euclid(60), 0, "timestamp {ts} is not epoch-aligned");
+        assert_eq!(point[1].as_f64().unwrap(), index as f64, "bucket {ts}");
+    }
+    drop(app);
+    storage.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 #[ignore = "requires a built timeless_ext shared library"]
 async fn series_discovery_windows_are_exact_bounded_and_reopenable() {

@@ -129,9 +129,35 @@ fn inferred_step(
         .min(limits.max_result_points / series.max(1))
         .max(1) as i128;
     let span = i128::from(stop) - i128::from(start) + 1;
-    i64::try_from((span + target - 1) / target)
-        .map(|step| step.max(60))
-        .map_err(|_| "query range is too wide to infer a whole-second step".to_string())
+    let infer = |points: i128| {
+        i64::try_from((span + points - 1) / points)
+            .map(|step| step.max(60))
+            .map_err(|_| "query range is too wide to infer a whole-second step".to_string())
+    };
+    let step = infer(target)?;
+    // An inferred grid is epoch-aligned (see range_origin), so its first
+    // bucket can begin before `start` and add one point. When that pushes
+    // the grid past the target, one point fewer per step always fits.
+    if target > 1 && grid_points(range_origin(start, step, false)?, stop, step)? > target as u128 {
+        return infer(target - 1);
+    }
+    Ok(step)
+}
+
+/// The origin of a range query's output grid. An explicit step is the
+/// caller's grid, anchored to the request's start. An inferred step is the
+/// server's choice, so it is anchored to the epoch: every tier's effective
+/// step is a multiple of its resolution, which makes each epoch-aligned
+/// rollup bucket nest inside exactly one output bucket. Anchoring an inferred
+/// grid to an unaligned start would split rollup buckets across output
+/// buckets, and the raw path uses the same origin so both agree.
+fn range_origin(start: i64, step: i64, step_explicit: bool) -> Result<i64, String> {
+    if step_explicit {
+        return Ok(start);
+    }
+    let width = i128::from(step);
+    i64::try_from(i128::from(start).div_euclid(width) * width)
+        .map_err(|_| "query range bucket timestamp overflows".to_string())
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -233,8 +259,8 @@ fn effective_step(step: i64, resolution: i64) -> Result<i64, String> {
         .ok_or_else(|| "effective range resolution overflows".to_string())
 }
 
-fn tier_output_timestamp(ts: i64, start: i64, step: i64, anchored: bool) -> Result<i64, String> {
-    let origin = if anchored { i128::from(start) } else { 0 };
+fn tier_output_timestamp(ts: i64, origin: i64, step: i64) -> Result<i64, String> {
+    let origin = i128::from(origin);
     let width = i128::from(step);
     let offset = (i128::from(ts) - origin).div_euclid(width) * width;
     i64::try_from(origin + offset).map_err(|_| "query range bucket timestamp overflows".to_string())
@@ -320,6 +346,7 @@ fn rollup_has_newer_raw(
         .map_err(|error| format!("check rollup freshness: {error}"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn choose_tier(
     context: &Context<'_>,
     catalog: &[SeriesMeta],
@@ -374,7 +401,11 @@ fn choose_tier(
             continue;
         }
         let effective_step = effective_step(step, resolution)?;
-        let upper_bound = grid_points(start, stop, effective_step)?;
+        let upper_bound = grid_points(
+            range_origin(start, effective_step, step_explicit)?,
+            stop,
+            effective_step,
+        )?;
         if upper_bound > context.limits.max_points_per_series as u128
             || upper_bound.saturating_mul(catalog.len() as u128)
                 > context.limits.max_result_points as u128
@@ -1132,6 +1163,7 @@ fn export(
     context.output(body, emitted, points, points, frame_bytes)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn range(
     context: &Context<'_>,
     metric: &str,
@@ -1172,7 +1204,8 @@ fn range(
             step_explicit,
         );
     }
-    let count = grid_points(start, stop, step)?;
+    let origin = range_origin(start, step, step_explicit)?;
+    let count = grid_points(origin, stop, step)?;
     if count > context.limits.max_points_per_series as u128 {
         return Err(format!("query exceeded the maximum of {} points per series; configure a suitable rollup tier or increase step", context.limits.max_points_per_series));
     }
@@ -1181,7 +1214,8 @@ fn range(
         && context.features.window_batch_work_limit
         && aggregate.native_name().is_some()
         && span > 0
-        && span % i128::from(step) == 0;
+        && span % i128::from(step) == 0
+        && origin == start;
     let mut body = Body::new(context.limits.max_response_bytes);
     body.text(br#"{"metric":"#)?;
     body.json(metric)?;
@@ -1262,7 +1296,7 @@ fn range(
             let Some(series) = by_id.get(&meta.id) else {
                 continue;
             };
-            let buckets = aggregate_raw(series, raw.frame.as_deref(), start, step, aggregate)?;
+            let buckets = aggregate_raw(series, raw.frame.as_deref(), origin, step, aggregate)?;
             points += buckets.len();
             context.result_points(points as u128)?;
             body.comma(emitted)?;
@@ -1295,6 +1329,7 @@ fn range(
     context.output(body, emitted, points, points, frame_bytes)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn range_tiered(
     context: &Context<'_>,
     metric: &str,
@@ -1306,6 +1341,7 @@ fn range_tiered(
     tier: TierChoice,
     step_explicit: bool,
 ) -> Result<ReadOutput, String> {
+    let origin = range_origin(start, tier.effective_step, step_explicit)?;
     let mut statement = context.conn.prepare(&format!(
         "SELECT series_id,buckets FROM timeless_rollup_batches('{}',?1,?2,?3,?4,?5) ORDER BY series_id",
         context.features.table.name()
@@ -1329,11 +1365,26 @@ fn range_tiered(
         frame_bytes = frame_bytes.saturating_add(bytes.len());
         let buckets = decode_rollup_batch(&bytes)?;
         decoded_count = decoded_count.saturating_add(buckets.len());
-        if decoded_count > tier.candidate_buckets
-            || decoded_count > context.limits.max_storage_points
-            || decoded_count > context.limits.max_work_points
-        {
-            return Err("rollup batch exceeded the query work or storage limit".into());
+        // Each limit names itself the way read_error() matches, so an
+        // over-budget rollup is a 400 client error like the raw path's,
+        // not a 500.
+        if decoded_count > tier.candidate_buckets {
+            return Err(format!(
+                "rollup batch decoded {} buckets, past its {}-bucket candidate work point limit",
+                decoded_count, tier.candidate_buckets
+            ));
+        }
+        if decoded_count > context.limits.max_storage_points {
+            return Err(format!(
+                "rollup batch storage point limit {} exceeded",
+                context.limits.max_storage_points
+            ));
+        }
+        if decoded_count > context.limits.max_work_points {
+            return Err(format!(
+                "rollup batch work point limit {} exceeded",
+                context.limits.max_work_points
+            ));
         }
         by_id.insert(id, buckets);
     }
@@ -1364,7 +1415,7 @@ fn range_tiered(
                 );
             }
             last_covered_end = Some(end);
-            let output_ts = tier_output_timestamp(ts, start, tier.effective_step, step_explicit)?;
+            let output_ts = tier_output_timestamp(ts, origin, tier.effective_step)?;
             buckets.entry(output_ts).or_default().add(stats);
             covered.push((ts, end));
             rollup_buckets += 1;
@@ -1412,8 +1463,7 @@ fn range_tiered(
                 for index in 0..series.len() {
                     let ts = series.timestamp(raw.frame.as_deref(), index)?;
                     let value = series.value(raw.frame.as_deref(), index)?;
-                    let output_ts =
-                        tier_output_timestamp(ts, start, tier.effective_step, step_explicit)?;
+                    let output_ts = tier_output_timestamp(ts, origin, tier.effective_step)?;
                     buckets
                         .entry(output_ts)
                         .or_default()

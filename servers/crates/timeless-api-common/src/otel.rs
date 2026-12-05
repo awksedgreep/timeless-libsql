@@ -2311,9 +2311,14 @@ mod tests {
             .collect()
     }
 
+    /// Joined attribute values, for checking that request data never leaks.
+    /// The measured duration is left out: it is a timing, not request data,
+    /// and its digits can contain a probed value by chance (12375ns
+    /// contains "123").
     fn attribute_values(span: &SpanData) -> String {
         span.attributes
             .iter()
+            .filter(|attribute| attribute.key.as_str() != "timeless.request.duration_ns")
             .map(|attribute| attribute.value.to_string())
             .collect::<Vec<_>>()
             .join("|")

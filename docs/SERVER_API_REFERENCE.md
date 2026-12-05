@@ -331,7 +331,12 @@ parameter. Unknown Prometheus/MetricsQL parameters fail explicitly.
   `resolution` is in seconds. With an explicit step, the tier must divide that
   step and the requested start must align with the tier, or the route returns
   an error. Without an explicit step, the effective step may be rounded up to
-  a multiple of the tier. Tiered output includes
+  a multiple of the tier, and output buckets are aligned to Unix-epoch
+  multiples of the effective step rather than to `start`, on both the raw and
+  tiered paths, so the first bucket's timestamp may precede `start` (it still
+  holds only samples at or after `start`). This keeps every stored rollup
+  bucket inside exactly one output bucket, so raw and tiered answers agree.
+  An explicit step stays anchored to `start`. Tiered output includes
   `source`, `resolution`, `effective_step`, and `coverage` counts. It combines
   stored buckets with raw samples in uncovered windows, including the live
   tail; empty windows remain gaps and zero values remain values. `first` and
