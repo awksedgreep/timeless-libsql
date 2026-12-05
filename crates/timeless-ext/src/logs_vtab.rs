@@ -2424,4 +2424,42 @@ mod schema_tests {
             .unwrap();
         assert_eq!(returned, 2);
     }
+
+    /// Another log TVF over the table supersedes the last scan's report,
+    /// so query stats never describe an earlier statement (#247).
+    #[test]
+    fn log_tvfs_clear_the_previous_scan_report() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::register_telemetry(&db).unwrap();
+        db.execute_batch(
+            "CREATE VIRTUAL TABLE logs USING timeless_logs;
+             INSERT INTO logs(ts, level, message) VALUES (1, 'info', 'a'), (2, 'error', 'b');",
+        )
+        .unwrap();
+        let stats = |db: &Connection| {
+            db.query_row(
+                "SELECT returned_entries FROM timeless_log_query_stats('logs')",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+        };
+        for tvf in [
+            "SELECT n FROM timeless_log_count('logs')",
+            "SELECT count(*) FROM timeless_log_values('logs', 'level')",
+            "SELECT count(*) FROM timeless_log_buckets('logs', 'level', '{}', 0, 10, 1)",
+        ] {
+            db.query_row("SELECT count(*) FROM (SELECT ts FROM logs)", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap();
+            db.query_row(tvf, [], |row| row.get::<_, i64>(0))
+                .unwrap_or_else(|error| panic!("{tvf}: {error}"));
+            assert!(stats(&db).is_err(), "{tvf} left the earlier report");
+        }
+        db.query_row("SELECT count(*) FROM (SELECT ts FROM logs)", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap();
+        assert_eq!(stats(&db).unwrap(), 2);
+    }
 }

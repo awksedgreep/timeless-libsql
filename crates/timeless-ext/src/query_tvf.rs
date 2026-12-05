@@ -426,11 +426,23 @@ pub(crate) fn register(db: &Connection, query_reports: Arc<LogQueryReportState>)
     db.create_module(c"timeless_rollup_batches", &ROLLUP_BATCHES, None::<()>)?;
     db.create_module(c"timeless_rollup_plan", &ROLLUP_PLAN, None::<()>)?;
     const LOG_BUCKETS: Module<LogBucketsTab> = Module::eponymous_only_module();
-    db.create_module(c"timeless_log_buckets", &LOG_BUCKETS, None::<()>)?;
+    db.create_module(
+        c"timeless_log_buckets",
+        &LOG_BUCKETS,
+        Some(Arc::clone(&query_reports)),
+    )?;
     const LOG_COUNT: Module<LogCountTab> = Module::eponymous_only_module();
-    db.create_module(c"timeless_log_count", &LOG_COUNT, None::<()>)?;
+    db.create_module(
+        c"timeless_log_count",
+        &LOG_COUNT,
+        Some(Arc::clone(&query_reports)),
+    )?;
     const LOG_VALUES: Module<LogValuesTab> = Module::eponymous_only_module();
-    db.create_module(c"timeless_log_values", &LOG_VALUES, None::<()>)?;
+    db.create_module(
+        c"timeless_log_values",
+        &LOG_VALUES,
+        Some(Arc::clone(&query_reports)),
+    )?;
     const LOG_QUERY_STATS: Module<LogQueryStatsTab> = Module::eponymous_only_module();
     db.create_module(
         c"timeless_log_query_stats",
@@ -3813,15 +3825,16 @@ const LOG_COUNT_FIRST_ARG: c_int = 1;
 pub(crate) struct LogCountTab {
     base: ffi::sqlite3_vtab,
     db: *mut ffi::sqlite3,
+    reports: Option<Arc<LogQueryReportState>>,
 }
 
 unsafe impl<'vtab> VTab<'vtab> for LogCountTab {
-    type Aux = ();
+    type Aux = Arc<LogQueryReportState>;
     type Cursor = LogCountCursor<'vtab>;
 
     fn connect(
         db: &mut VTabConnection,
-        _aux: Option<&()>,
+        aux: Option<&Arc<LogQueryReportState>>,
         _module_name: &[u8],
         _database_name: &[u8],
         _table_name: &[u8],
@@ -3838,6 +3851,7 @@ unsafe impl<'vtab> VTab<'vtab> for LogCountTab {
             LogCountTab {
                 base: ffi::sqlite3_vtab::default(),
                 db: handle,
+                reports: aux.cloned(),
             },
         ))
     }
@@ -3850,6 +3864,7 @@ unsafe impl<'vtab> VTab<'vtab> for LogCountTab {
         Ok(LogCountCursor {
             base: ffi::sqlite3_vtab_cursor::default(),
             db: self.db,
+            reports: self.reports.clone(),
             value: 0,
             pos: 0,
             phantom: PhantomData,
@@ -3861,6 +3876,7 @@ unsafe impl<'vtab> VTab<'vtab> for LogCountTab {
 pub(crate) struct LogCountCursor<'vtab> {
     base: ffi::sqlite3_vtab_cursor,
     db: *mut ffi::sqlite3,
+    reports: Option<Arc<LogQueryReportState>>,
     value: i64,
     pos: usize,
     phantom: PhantomData<&'vtab LogCountTab>,
@@ -3912,6 +3928,10 @@ unsafe impl VTabCursor for LogCountCursor<'_> {
 
         let _bind = DbGuard::bind(self.db);
         require_logs_table(M, &database, &table)?;
+        // A query stats report describes the last scan, which this is not.
+        if let Some(reports) = &self.reports {
+            reports.clear(&database, &table);
+        }
         let shared = LogsTab::shared_engine_for(self.db, &database, &table)?;
         let read = read_permit(&shared, self.db, &table)?;
         let count = shared
@@ -4004,15 +4024,16 @@ fn optional_positive_usize(
 pub(crate) struct LogValuesTab {
     base: ffi::sqlite3_vtab,
     db: *mut ffi::sqlite3,
+    reports: Option<Arc<LogQueryReportState>>,
 }
 
 unsafe impl<'vtab> VTab<'vtab> for LogValuesTab {
-    type Aux = ();
+    type Aux = Arc<LogQueryReportState>;
     type Cursor = LogValuesCursor<'vtab>;
 
     fn connect(
         db: &mut VTabConnection,
-        _aux: Option<&()>,
+        aux: Option<&Arc<LogQueryReportState>>,
         _module_name: &[u8],
         _database_name: &[u8],
         _table_name: &[u8],
@@ -4029,6 +4050,7 @@ unsafe impl<'vtab> VTab<'vtab> for LogValuesTab {
             LogValuesTab {
                 base: ffi::sqlite3_vtab::default(),
                 db: handle,
+                reports: aux.cloned(),
             },
         ))
     }
@@ -4041,6 +4063,7 @@ unsafe impl<'vtab> VTab<'vtab> for LogValuesTab {
         Ok(LogValuesCursor {
             base: ffi::sqlite3_vtab_cursor::default(),
             db: self.db,
+            reports: self.reports.clone(),
             values: Vec::new(),
             pos: 0,
             phantom: PhantomData,
@@ -4052,6 +4075,7 @@ unsafe impl<'vtab> VTab<'vtab> for LogValuesTab {
 pub(crate) struct LogValuesCursor<'vtab> {
     base: ffi::sqlite3_vtab_cursor,
     db: *mut ffi::sqlite3,
+    reports: Option<Arc<LogQueryReportState>>,
     values: Vec<String>,
     pos: usize,
     phantom: PhantomData<&'vtab LogValuesTab>,
@@ -4119,6 +4143,10 @@ unsafe impl VTabCursor for LogValuesCursor<'_> {
 
         let _bind = DbGuard::bind(self.db);
         require_logs_table(M, &database, &table)?;
+        // A query stats report describes the last scan, which this is not.
+        if let Some(reports) = &self.reports {
+            reports.clear(&database, &table);
+        }
         let shared = LogsTab::shared_engine_for(self.db, &database, &table)?;
         let read = read_permit(&shared, self.db, &table)?;
         self.values = shared
@@ -4219,15 +4247,16 @@ const LOG_BUCKETS_FIRST_ARG: c_int = 3;
 pub(crate) struct LogBucketsTab {
     base: ffi::sqlite3_vtab,
     db: *mut ffi::sqlite3,
+    reports: Option<Arc<LogQueryReportState>>,
 }
 
 unsafe impl<'vtab> VTab<'vtab> for LogBucketsTab {
-    type Aux = ();
+    type Aux = Arc<LogQueryReportState>;
     type Cursor = LogBucketsCursor<'vtab>;
 
     fn connect(
         db: &mut VTabConnection,
-        _aux: Option<&()>,
+        aux: Option<&Arc<LogQueryReportState>>,
         _module_name: &[u8],
         _database_name: &[u8],
         _table_name: &[u8],
@@ -4244,6 +4273,7 @@ unsafe impl<'vtab> VTab<'vtab> for LogBucketsTab {
             LogBucketsTab {
                 base: ffi::sqlite3_vtab::default(),
                 db: handle,
+                reports: aux.cloned(),
             },
         ))
     }
@@ -4256,6 +4286,7 @@ unsafe impl<'vtab> VTab<'vtab> for LogBucketsTab {
         Ok(LogBucketsCursor {
             base: ffi::sqlite3_vtab_cursor::default(),
             db: self.db,
+            reports: self.reports.clone(),
             rows: Vec::new(),
             pos: 0,
             phantom: PhantomData,
@@ -4267,6 +4298,7 @@ unsafe impl<'vtab> VTab<'vtab> for LogBucketsTab {
 pub(crate) struct LogBucketsCursor<'vtab> {
     base: ffi::sqlite3_vtab_cursor,
     db: *mut ffi::sqlite3,
+    reports: Option<Arc<LogQueryReportState>>,
     rows: Vec<(i64, String, u64)>,
     pos: usize,
     phantom: PhantomData<&'vtab LogBucketsTab>,
@@ -4312,6 +4344,10 @@ unsafe impl VTabCursor for LogBucketsCursor<'_> {
 
         let _bind = DbGuard::bind(self.db);
         require_logs_table(M, &database, &table)?;
+        // A query stats report describes the last scan, which this is not.
+        if let Some(reports) = &self.reports {
+            reports.clear(&database, &table);
+        }
         let shared = LogsTab::shared_engine_for(self.db, &database, &table)?;
         let read = read_permit(&shared, self.db, &table)?;
         let q = timeless_core::LogQuery {

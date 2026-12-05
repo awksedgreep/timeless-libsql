@@ -38,6 +38,11 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
 - The query TVFs and `timeless_log_query_stats` matched table names
   case-sensitively, so `timeless_log_count('logs')` failed for a table
   created as `Logs`; they now resolve names as SQL does (#246).
+- `timeless_log_query_stats` could return an earlier scan's report after a
+  `timeless_log_count`, `timeless_log_values`, or `timeless_log_buckets`
+  call on the table; those calls now clear it. The reference now says
+  which statements leave a report: a scan stopped by LIMIT or by an error
+  outside the scan reports the work it did (#247).
 ## [0.11.7] — 2026-12-05
 
 ### Fixed
