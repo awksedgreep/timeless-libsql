@@ -61,6 +61,12 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
   inside its limit could take seconds. The limit now also counts the
   samples every window folds. The row form `timeless_window` takes the
   same optional `max_work_points` argument (#183).
+- A scan of the metrics table copied the metric name and labels into every
+  row it held, more than 100 bytes a point, so `SELECT count(*) FROM m` over
+  a large table could exhaust memory. A row is now 24 bytes, with the name
+  and labels held once per series. The scan still holds its whole result
+  before the first row; for bounded reads use `LIMIT` or the frame
+  functions (#184).
 
 ## [0.11.2] — 2026-12-05
 

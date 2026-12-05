@@ -1606,6 +1606,7 @@ unsafe impl<'vtab> VTab<'vtab> for MetricsTab {
             connection: self.connection,
             table_name: self.table_name.clone(),
             rows: Vec::new(),
+            series: Vec::new(),
             pos: 0,
             phantom: PhantomData,
         })
@@ -1960,11 +1961,19 @@ impl SavepointVTab for MetricsTab {
 // ---------------------------------------------------------------------------
 
 /// One output row, fully materialized at filter() time.
+/// One point of a scan: 24 bytes. The series' name and labels are held
+/// once per series, not copied into every row (#184).
 struct OutRow {
-    series_id: i64,
-    name: String,
     ts: i64,
     value: f64,
+    /// Index into the cursor's `series`.
+    series: u32,
+}
+
+/// The identity of a series a scan returned points for.
+struct SeriesRow {
+    series_id: i64,
+    name: String,
     labels_json: String,
 }
 
@@ -1978,6 +1987,7 @@ pub struct MetricsCursor<'vtab> {
     connection: shared::ConnectionIdentity,
     table_name: String,
     rows: Vec<OutRow>,
+    series: Vec<SeriesRow>,
     pos: usize,
     /// Ties the cursor lifetime to its vtab so Rust prevents use-after-free.
     phantom: PhantomData<&'vtab MetricsTab>,
@@ -1986,6 +1996,7 @@ pub struct MetricsCursor<'vtab> {
 impl MetricsCursor<'_> {
     /// Query one durable catalog handle without enumerating a metric's series.
     /// An optional name constraint is intersected here before any chunk read.
+    #[allow(clippy::too_many_arguments)]
     fn collect_series(
         &self,
         series_id: i64,
@@ -1993,7 +2004,9 @@ impl MetricsCursor<'_> {
         t0: i64,
         t1: i64,
         capacity: Option<usize>,
-    ) -> Result<Vec<OutRow>> {
+        series: &mut Vec<SeriesRow>,
+        rows: &mut Vec<OutRow>,
+    ) -> Result<()> {
         let Some((name, labels)) = self
             .shared
             .engine
@@ -2002,29 +2015,18 @@ impl MetricsCursor<'_> {
             .filter(|info| expected_name.is_none_or(|expected| info.metric_name == expected))
             .map(|info| (info.metric_name, info.labels))
         else {
-            return Ok(Vec::new());
+            return Ok(());
         };
 
-        let labels_json = labels_to_json(&labels);
         let points = match capacity {
             Some(capacity) => self
                 .shared
                 .engine
                 .query_range_prefix_by_id(series_id, t0, t1, capacity),
             None => self.shared.engine.query_range_by_id(series_id, t0, t1),
-        };
-        points.map_err(module_err).map(|points| {
-            points
-                .into_iter()
-                .map(|(ts, value)| OutRow {
-                    series_id,
-                    name: name.clone(),
-                    ts,
-                    value,
-                    labels_json: labels_json.clone(),
-                })
-                .collect()
-        })
+        }
+        .map_err(module_err)?;
+        push_series_points(series, rows, series_id, name, &labels, points)
     }
 
     /// Query every series of one metric SEQUENTIALLY on this thread.
@@ -2042,7 +2044,9 @@ impl MetricsCursor<'_> {
         t0: i64,
         t1: i64,
         capacity: Option<usize>,
-    ) -> Result<Vec<OutRow>> {
+        series: &mut Vec<SeriesRow>,
+        rows: &mut Vec<OutRow>,
+    ) -> Result<()> {
         // Snapshot (series_id, labels) pairs, then drop the registry lock
         // before querying (queries take their own locks).
         let candidates: Vec<(i64, Labels)> = self
@@ -2051,9 +2055,9 @@ impl MetricsCursor<'_> {
             .select_series(metric, &BTreeMap::new())
             .map_err(module_err)?;
 
-        let mut out = Vec::new();
+        let start = rows.len();
         for (sid, labels) in candidates {
-            let remaining = capacity.map(|capacity| capacity.saturating_sub(out.len()));
+            let remaining = capacity.map(|capacity| capacity.saturating_sub(rows.len() - start));
             if remaining == Some(0) {
                 break;
             }
@@ -2065,22 +2069,38 @@ impl MetricsCursor<'_> {
                 None => self.shared.engine.query_range_by_id(sid, t0, t1),
             }
             .map_err(module_err)?;
-            if points.is_empty() {
-                continue;
-            }
-            let labels_json = labels_to_json(&labels);
-            for (ts, value) in points {
-                out.push(OutRow {
-                    series_id: sid,
-                    name: metric.to_string(),
-                    ts,
-                    value,
-                    labels_json: labels_json.clone(),
-                });
-            }
+            push_series_points(series, rows, sid, metric.to_string(), &labels, points)?;
         }
-        Ok(out)
+        Ok(())
     }
+}
+
+/// Add one series' points to a scan, its name and labels held once.
+fn push_series_points(
+    series: &mut Vec<SeriesRow>,
+    rows: &mut Vec<OutRow>,
+    series_id: i64,
+    name: String,
+    labels: &Labels,
+    points: Vec<(i64, f64)>,
+) -> Result<()> {
+    if points.is_empty() {
+        return Ok(());
+    }
+    let index = u32::try_from(series.len())
+        .map_err(|_| module_err("metrics scan holds more than u32::MAX series".into()))?;
+    series.push(SeriesRow {
+        series_id,
+        name,
+        labels_json: labels_to_json(labels),
+    });
+    rows.reserve(points.len());
+    rows.extend(points.into_iter().map(|(ts, value)| OutRow {
+        ts,
+        value,
+        series: index,
+    }));
+    Ok(())
 }
 
 unsafe impl VTabCursor for MetricsCursor<'_> {
@@ -2169,13 +2189,22 @@ unsafe impl VTabCursor for MetricsCursor<'_> {
         };
 
         let mut rows = Vec::new();
+        let mut series = Vec::new();
         if !impossible {
             if let Some(series_id) = series_id {
-                rows = self.collect_series(series_id, name.as_deref(), t0, t1, capacity)?;
+                self.collect_series(
+                    series_id,
+                    name.as_deref(),
+                    t0,
+                    t1,
+                    capacity,
+                    &mut series,
+                    &mut rows,
+                )?;
             } else if idx_num & 1 != 0 {
                 // Name pushdown: only this metric's series.
                 if let Some(name) = name {
-                    rows = self.collect_metric(&name, t0, t1, capacity)?;
+                    self.collect_metric(&name, t0, t1, capacity, &mut series, &mut rows)?;
                 }
             } else {
                 // Full scan: every metric the registry knows about.
@@ -2185,7 +2214,7 @@ unsafe impl VTabCursor for MetricsCursor<'_> {
                     if remaining == Some(0) {
                         break;
                     }
-                    rows.extend(self.collect_metric(&metric, t0, t1, remaining)?);
+                    self.collect_metric(&metric, t0, t1, remaining, &mut series, &mut rows)?;
                 }
             }
         }
@@ -2193,9 +2222,21 @@ unsafe impl VTabCursor for MetricsCursor<'_> {
         // Deterministic output order: ts ascending, then name/labels as
         // tie-breakers (points inside one series are already ts-sorted,
         // but rows from different series interleave).
-        rows.sort_by(|a, b| (a.ts, &a.name, &a.labels_json).cmp(&(b.ts, &b.name, &b.labels_json)));
+        // Rank the series by (name, labels) once, then sort the rows by
+        // (ts, rank): the same order, without comparing strings per row.
+        let mut order: Vec<usize> = (0..series.len()).collect();
+        order.sort_by(|&a, &b| {
+            (&series[a].name, &series[a].labels_json)
+                .cmp(&(&series[b].name, &series[b].labels_json))
+        });
+        let mut rank = vec![0_u32; series.len()];
+        for (position, index) in order.into_iter().enumerate() {
+            rank[index] = position as u32;
+        }
+        rows.sort_by_key(|row| (row.ts, rank[row.series as usize]));
 
         self.rows = rows;
+        self.series = series;
         self.pos = 0;
         Ok(())
     }
@@ -2216,12 +2257,16 @@ unsafe impl VTabCursor for MetricsCursor<'_> {
             .rows
             .get(self.pos)
             .ok_or_else(|| module_err("metrics cursor has no current row".into()))?;
+        let series = self
+            .series
+            .get(row.series as usize)
+            .ok_or_else(|| module_err("metrics cursor row has no series".into()))?;
         match i {
-            0 => ctx.set_result(&row.name),
+            0 => ctx.set_result(&series.name),
             1 => ctx.set_result(&row.ts),
             2 => ctx.set_result(&row.value),
-            3 => ctx.set_result(&row.labels_json),
-            4 => ctx.set_result(&row.series_id),
+            3 => ctx.set_result(&series.labels_json),
+            4 => ctx.set_result(&series.series_id),
             // 5 = the hidden command column: always NULL when read.
             _ => ctx.set_result(&Null),
         }
