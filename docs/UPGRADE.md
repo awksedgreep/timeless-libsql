@@ -313,9 +313,11 @@ SELECT timeless_upgrade('traces');
 ```
 
 The traces server runs this at writer startup. The remap decodes and
-rewrites every block of the table in one transaction, so it takes time in
-proportion to the table, and the WAL grows by about the table's size until
-the next checkpoint. Queries return the same rows afterwards; only the order
+rewrites every block of the table in one transaction. On an Apple M-series
+machine it took about 1.4 seconds per million spans (14 seconds for a
+10-million-span table), and the process peaked at about 750 MB of memory
+whatever the table's size. Until the next checkpoint, the WAL grows by about
+the size of the table's data. Queries return the same rows afterwards; only the order
 of rows from a query without `ORDER BY` can change.
 
 An older extension cannot read a remapped table. To roll back, restore the

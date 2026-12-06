@@ -1651,11 +1651,6 @@ impl SpanBlockEngine {
         let mut carry: Vec<SpanEntry> = Vec::new();
         let mut written = 0usize;
         for slice in 0..=cuts.len() {
-            let low = if slice == 0 {
-                i64::MIN
-            } else {
-                cuts[slice - 1]
-            };
             let high = cuts.get(slice).copied();
             let before_high = |ts: i64| high.is_none_or(|high| ts < high);
             while next < sources.len() && before_high(sources[next].meta.ts_min) {
@@ -1665,12 +1660,16 @@ impl SpanBlockEngine {
                 next += 1;
             }
             let mut spans = std::mem::take(&mut carry);
-            spans.extend(
-                live.iter()
-                    .flat_map(|(_, spans)| spans.iter())
-                    .filter(|span| span.start_ts >= low && before_high(span.start_ts))
-                    .cloned(),
-            );
+            // Move this slice's spans out of the live blocks (every span
+            // still there starts at or after `low`): no copies, and each
+            // block shrinks as its spans are written.
+            for (_, block) in &mut live {
+                let (taken, rest): (Vec<SpanEntry>, Vec<SpanEntry>) = std::mem::take(block)
+                    .into_iter()
+                    .partition(|span| before_high(span.start_ts));
+                *block = rest;
+                spans.extend(taken);
+            }
             live.retain(|(ts_max, _)| !before_high(*ts_max));
             if spans.is_empty() {
                 continue;
