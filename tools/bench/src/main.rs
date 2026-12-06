@@ -35,11 +35,27 @@ const N_SERIES: usize = N_HOSTS * N_METRICS; // 1000
 const PTS_PER_SERIES: usize = 1000;
 const N_POINTS: usize = N_SERIES * PTS_PER_SERIES; // 1_000_000
 
-/// Scrape interval: 10s in MILLISECONDS (timestamps are i64 millis here;
-/// the engine treats ts as an opaque i64, so the unit is the producer's
-/// choice — millis is what real collectors emit).
+/// Scrape interval, in milliseconds. Timestamps are generated in
+/// milliseconds and stored in `ticks()`: whole seconds by default, the unit
+/// the metrics server stores (docs/GUIDE.md).
 const STEP_MS: i64 = 10_000;
-const BASE_TS: i64 = 1_700_000_000_000; // 2023-11-14T22:13:20Z in millis
+const BASE_MS: i64 = 1_700_000_000_000; // 2023-11-14T22:13:20Z
+
+/// Stored timestamp ticks per second: 1 (seconds, the default) or 1000 with
+/// `BENCH_TS_UNIT=ms`, to run the same workload in milliseconds.
+fn ticks_per_second() -> i64 {
+    static TICKS: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *TICKS.get_or_init(|| match std::env::var("BENCH_TS_UNIT").as_deref() {
+        Err(_) | Ok("s") => 1,
+        Ok("ms") => 1000,
+        Ok(other) => panic!("BENCH_TS_UNIT must be s or ms, not {other:?}"),
+    })
+}
+
+/// A millisecond time in stored ticks (truncating, as the server does).
+fn ticks(ms: i64) -> i64 {
+    ms / (1000 / ticks_per_second())
+}
 
 /// Tier 2 batching: 10 blobs x 100k points.
 const BLOB_POINTS: usize = 100_000;
@@ -143,12 +159,13 @@ fn generate() -> Dataset {
             Kind::Sine => 0.0, // stateless
         };
         let phase = rng.next_f64() * std::f64::consts::TAU;
+        // Like a Prometheus target: scraped at a fixed offset within the
+        // interval, give or take a few milliseconds.
+        let offset = (rng.next_u64() % STEP_MS as u64) as i64;
 
         for i in 0..PTS_PER_SERIES {
-            // 10s cadence with 0-999ms of scrape jitter, like a real
-            // collector that never fires exactly on the tick.
-            let jitter = (rng.next_u64() % 1000) as i64;
-            sts.push(BASE_TS + (i as i64) * STEP_MS + jitter);
+            let jitter = (rng.next_u64() % 11) as i64 - 5;
+            sts.push(ticks(BASE_MS + offset + (i as i64) * STEP_MS + jitter));
 
             let v = match kind {
                 Kind::Walk => {
@@ -448,8 +465,8 @@ fn query_checks(data: &Dataset, path: &str, ext: &str) {
 
     // Name + ts-range query (the pushdown path: name EQ + ts GE/LE reach
     // best_index; the engine prunes chunks by series + ts_min/ts_max).
-    let lo = BASE_TS + 300 * STEP_MS;
-    let hi = BASE_TS + 400 * STEP_MS;
+    let lo = ticks(BASE_MS + 300 * STEP_MS);
+    let hi = ticks(BASE_MS + 400 * STEP_MS);
     let tq = Instant::now();
     let (cnt, avg): (i64, f64) = conn
         .query_row(
@@ -479,10 +496,10 @@ fn query_checks(data: &Dataset, path: &str, ext: &str) {
     // minute per host across the whole range. Q1 ships every raw sample
     // through SQLite and evaluates client-side; Q2 evaluates in the
     // engine and ships only grid points.
-    let g_start = BASE_TS;
-    let g_stop = BASE_TS + (PTS_PER_SERIES as i64 - 1) * STEP_MS;
-    let g_step = 60_000i64; // 1-minute grid
-    let g_lookback = 20_000i64; // 2 scrape intervals
+    let g_start = ticks(BASE_MS);
+    let g_stop = ticks(BASE_MS + PTS_PER_SERIES as i64 * STEP_MS);
+    let g_step = ticks(60_000); // 1-minute grid
+    let g_lookback = ticks(20_000); // 2 scrape intervals
 
     let tq1 = Instant::now();
     let mut by_series: std::collections::HashMap<String, Vec<(i64, f64)>> =
@@ -546,8 +563,8 @@ fn query_checks(data: &Dataset, path: &str, ext: &str) {
     let tw = Instant::now();
     let w_rows: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM timeless_window('metrics', 'cpu.usage', NULL, ?1, ?2, ?3, 300000, 'avg')",
-            params![g_start, g_stop, g_step],
+            "SELECT COUNT(*) FROM timeless_window('metrics', 'cpu.usage', NULL, ?1, ?2, ?3, ?4, 'avg')",
+            params![g_start, g_stop, g_step, ticks(300_000)],
             |r| r.get(0),
         )
         .expect("window TVF");
@@ -564,8 +581,8 @@ fn query_checks(data: &Dataset, path: &str, ext: &str) {
     let tp = Instant::now();
     let p_rows: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM timeless_window('metrics', 'cpu.usage', NULL, ?1, ?2, ?3, 300000, 'p95')",
-            params![g_start, g_stop, g_step],
+            "SELECT COUNT(*) FROM timeless_window('metrics', 'cpu.usage', NULL, ?1, ?2, ?3, ?4, 'p95')",
+            params![g_start, g_stop, g_step, ticks(300_000)],
             |r| r.get(0),
         )
         .expect("p95 TVF");
@@ -639,10 +656,12 @@ fn query_checks(data: &Dataset, path: &str, ext: &str) {
     );
 
     // F3 rollup ladder: the same 1M points into a laddered table
-    // (1-minute tier, ms units), then the dashboard aggregate served
+    // (1-minute tier), then the dashboard aggregate served
     // from the TIER vs computed from raw with GROUP BY.
-    conn.execute_batch("CREATE VIRTUAL TABLE metrics_r USING timeless_metrics(rollups='60000@0');")
-        .expect("create laddered vtab");
+    conn.execute_batch(&format!(
+        "CREATE VIRTUAL TABLE metrics_r USING timeless_metrics(rollups='{g_step}@0');"
+    ))
+    .expect("create laddered vtab");
     {
         conn.execute_batch("BEGIN").unwrap();
         let mut stmt = conn
@@ -666,8 +685,8 @@ fn query_checks(data: &Dataset, path: &str, ext: &str) {
     let tq = Instant::now();
     let tier_rows: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM timeless_rollup('metrics_r', 'cpu.usage', NULL, 60000, ?1, ?2, 'avg')",
-            params![g_start, g_stop],
+            "SELECT COUNT(*) FROM timeless_rollup('metrics_r', 'cpu.usage', NULL, ?3, ?1, ?2, 'avg')",
+            params![g_start, g_stop, g_step],
             |r| r.get(0),
         )
         .expect("rollup tier query");
@@ -676,9 +695,9 @@ fn query_checks(data: &Dataset, path: &str, ext: &str) {
     let tg = Instant::now();
     let raw_groups: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM (SELECT labels, (ts / 60000) * 60000 AS b, AVG(value)
+            "SELECT COUNT(*) FROM (SELECT labels, (ts / ?1) * ?1 AS b, AVG(value)
               FROM metrics_r WHERE name = 'cpu.usage' GROUP BY labels, b)",
-            [],
+            params![g_step],
             |r| r.get(0),
         )
         .expect("raw group-by");
@@ -747,8 +766,13 @@ fn main() {
     let tg = Instant::now();
     let data = generate();
     println!(
-        "- generated workload in {:.1} ms",
-        tg.elapsed().as_secs_f64() * 1e3
+        "- generated workload in {:.1} ms (timestamps in {})",
+        tg.elapsed().as_secs_f64() * 1e3,
+        if ticks_per_second() == 1 {
+            "seconds"
+        } else {
+            "milliseconds"
+        }
     );
 
     let plain_path = scratch.database("plain.db");
