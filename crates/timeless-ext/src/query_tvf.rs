@@ -3769,9 +3769,9 @@ unsafe impl VTabCursor for TraceDiscoveryCursor<'_> {
         } else {
             None
         };
-        let (database, table) = split_spec(self.db, &table_spec);
+        let (database, table, found) = resolve_spec(self.db, &table_spec);
         let _bind = DbGuard::bind(self.db);
-        require_traces_table(module, &database, &table)?;
+        require_traces_table(module, &database, &table, found)?;
         let shared = TracesTab::shared_engine_for(self.db, &database, &table)?;
         let _read = read_permit(&shared, self.db, &table)?;
         self.rows = match service {
@@ -3890,7 +3890,7 @@ unsafe impl VTabCursor for LogCountCursor<'_> {
         let table_spec: Option<String> = args.get(argv(&slots, 0)?)?;
         let table_spec =
             table_spec.ok_or_else(|| module_err(format!("{M}: tbl must not be NULL")))?;
-        let (database, table) = split_spec(self.db, &table_spec);
+        let (database, table, found) = resolve_spec(self.db, &table_spec);
         let filter_json: Option<String> = match slots[1] {
             Some(slot) => args.get(slot)?,
             None => None,
@@ -3928,7 +3928,7 @@ unsafe impl VTabCursor for LogCountCursor<'_> {
         }
 
         let _bind = DbGuard::bind(self.db);
-        require_logs_table(M, &database, &table)?;
+        require_logs_table(M, &database, &table, found)?;
         // A query stats report describes the last scan, which this is not.
         if let Some(reports) = &self.reports {
             reports.clear(&database, &table);
@@ -4096,7 +4096,7 @@ unsafe impl VTabCursor for LogValuesCursor<'_> {
         };
         let table_spec = required_text(slots[0], "tbl")?;
         let key = required_text(slots[1], "key")?;
-        let (database, table) = split_spec(self.db, &table_spec);
+        let (database, table, found) = resolve_spec(self.db, &table_spec);
         let filter_json: Option<String> = match slots[2] {
             Some(slot) => args.get(slot)?,
             None => None,
@@ -4143,7 +4143,7 @@ unsafe impl VTabCursor for LogValuesCursor<'_> {
         }
 
         let _bind = DbGuard::bind(self.db);
-        require_logs_table(M, &database, &table)?;
+        require_logs_table(M, &database, &table, found)?;
         // A query stats report describes the last scan, which this is not.
         if let Some(reports) = &self.reports {
             reports.clear(&database, &table);
@@ -4317,7 +4317,7 @@ unsafe impl VTabCursor for LogBucketsCursor<'_> {
             let v: Option<i64> = args.get(argv(&slots, i)?)?;
             v.ok_or_else(|| module_err(format!("{M}: {what} must not be NULL")))
         };
-        let (database, table) = split_spec(self.db, &text(0, "tbl")?);
+        let (database, table, found) = resolve_spec(self.db, &text(0, "tbl")?);
         let group_by = text(1, "group_by")?;
         let filter_json: Option<String> = match slots[2] {
             None => None,
@@ -4344,7 +4344,7 @@ unsafe impl VTabCursor for LogBucketsCursor<'_> {
         }
 
         let _bind = DbGuard::bind(self.db);
-        require_logs_table(M, &database, &table)?;
+        require_logs_table(M, &database, &table, found)?;
         // A query stats report describes the last scan, which this is not.
         if let Some(reports) = &self.reports {
             reports.clear(&database, &table);
@@ -4480,7 +4480,7 @@ unsafe impl VTabCursor for TraceBucketsCursor<'_> {
         };
         let spec: Option<String> = args.get(argv(&slots, 0)?)?;
         let spec = spec.ok_or_else(|| module_err(format!("{M}: tbl must not be NULL")))?;
-        let (database, table) = split_spec(self.db, &spec);
+        let (database, table, found) = resolve_spec(self.db, &spec);
         let service: Option<String> = match slots[1] {
             None => None,
             // NULL means every service; '' selects spans with an empty
@@ -4491,7 +4491,7 @@ unsafe impl VTabCursor for TraceBucketsCursor<'_> {
         let max_work_entries = optional_positive_usize(M, "max_work_entries", slots[5], args)?;
 
         let _bind = DbGuard::bind(self.db);
-        require_traces_table(M, &database, &table)?;
+        require_traces_table(M, &database, &table, found)?;
         let shared = TracesTab::shared_engine_for(self.db, &database, &table)?;
         let read = read_permit(&shared, self.db, &table)?;
         let q = timeless_core::SpanQuery {
@@ -4571,7 +4571,13 @@ impl TimelessModule {
 fn detect_module(database: &str, table: &str) -> Result<TimelessModule> {
     let conn = shared::current_conn().map_err(module_err)?;
     let sql = crate::catalog::declared_table(&conn, database, table).and_then(|(_, sql)| sql);
-    match sql.as_deref().and_then(crate::catalog::timeless_module) {
+    module_of(database, table, sql.as_deref())
+}
+
+/// The module a table's `CREATE` text names, or the "not a timeless table"
+/// error.
+fn module_of(database: &str, table: &str, sql: Option<&str>) -> Result<TimelessModule> {
+    match sql.and_then(crate::catalog::timeless_module) {
         Some("timeless_metrics") => Ok(TimelessModule::Metrics),
         Some("timeless_traces") => Ok(TimelessModule::Traces),
         Some(_) => Ok(TimelessModule::Logs),
@@ -4581,26 +4587,42 @@ fn detect_module(database: &str, table: &str) -> Result<TimelessModule> {
     }
 }
 
-fn require_traces_table(caller: &str, database: &str, table: &str) -> Result<()> {
-    let found = detect_module(database, table)?;
-    if found != TimelessModule::Traces {
+/// The module [`resolve_spec`] read with the table's name, or `None` when it
+/// could not look (no connection handle): then the catalog is read again.
+type FoundModule = Option<Option<String>>;
+
+fn require_module(
+    caller: &str,
+    database: &str,
+    table: &str,
+    found: FoundModule,
+    want: TimelessModule,
+) -> Result<()> {
+    let found = match found {
+        Some(sql) => module_of(database, table, sql.as_deref())?,
+        None => detect_module(database, table)?,
+    };
+    if found != want {
         return Err(module_err(format!(
-            "{caller}: {database}.{table} is not a timeless_traces table (found {})",
+            "{caller}: {database}.{table} is not a {} table (found {})",
+            want.name(),
             found.name()
         )));
     }
     Ok(())
 }
 
-fn require_logs_table(caller: &str, database: &str, table: &str) -> Result<()> {
-    let found = detect_module(database, table)?;
-    if found != TimelessModule::Logs {
-        return Err(module_err(format!(
-            "{caller}: {database}.{table} is not a timeless_logs table (found {})",
-            found.name()
-        )));
-    }
-    Ok(())
+fn require_traces_table(
+    caller: &str,
+    database: &str,
+    table: &str,
+    found: FoundModule,
+) -> Result<()> {
+    require_module(caller, database, table, found, TimelessModule::Traces)
+}
+
+fn require_logs_table(caller: &str, database: &str, table: &str, found: FoundModule) -> Result<()> {
+    require_module(caller, database, table, found, TimelessModule::Logs)
 }
 
 /// `'<table>'` or `'<schema>.<table>'`, with the table named as the schema
@@ -4609,6 +4631,13 @@ fn require_logs_table(caller: &str, database: &str, table: &str) -> Result<()> {
 /// and shadow-table lookups and query reports key by the declared name
 /// (#246).
 fn split_spec(db: *mut ffi::sqlite3, spec: &str) -> (String, String) {
+    let (database, table, _) = resolve_spec(db, spec);
+    (database, table)
+}
+
+/// [`split_spec`], plus the table's `CREATE` text from the same catalog
+/// read, so a caller that checks the table's module needs no second query.
+fn resolve_spec(db: *mut ffi::sqlite3, spec: &str) -> (String, String, FoundModule) {
     let (database, table) = match spec.split_once('.') {
         Some((schema, tbl)) => (schema.to_owned(), tbl.to_owned()),
         None => ("main".to_owned(), spec.to_owned()),
@@ -4617,14 +4646,21 @@ fn split_spec(db: *mut ffi::sqlite3, spec: &str) -> (String, String) {
         .then(|| unsafe { rusqlite::Connection::from_handle(db) }.ok())
         .flatten()
     else {
-        return (database, table);
+        return (database, table, None);
     };
     // The schema too (#277): `'MAIN.traces'` must reach the engine that
     // `'traces'` does, not build a second one over the same shadow tables.
-    let database = crate::catalog::canonical_schema(&conn, &database).unwrap_or(database);
-    let table =
-        crate::catalog::declared_table(&conn, &database, &table).map_or(table, |(name, _)| name);
-    (database, table)
+    // `main` and `temp` are already spelled as `PRAGMA database_list` spells
+    // them, so they skip that lookup.
+    let database = if database == "main" || database == "temp" {
+        database
+    } else {
+        crate::catalog::canonical_schema(&conn, &database).unwrap_or(database)
+    };
+    match crate::catalog::declared_table(&conn, &database, &table) {
+        Some((name, sql)) => (database, name, Some(sql)),
+        None => (database, table, Some(None)),
+    }
 }
 
 /// Shared single-arg (tbl) best_index for the catalog/stats TVFs.

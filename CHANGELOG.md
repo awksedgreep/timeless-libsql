@@ -14,6 +14,17 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
 
 ## [Unreleased]
 
+### Fixed
+
+- Table-valued functions: 0.11.10 made each call read the catalog up to
+  three times to resolve its table, which cost about 7 µs per call
+  (`timeless_log_count` was 14% slower). A plain `main` or `temp` schema no
+  longer looks up `PRAGMA database_list`, and the logs and traces functions
+  take the table's module from the same catalog read as its name.
+- Traces server: since 0.11.10 the live tail parsed each span's attributes
+  and resource JSON twice to find its service (#284), which slowed ingest
+  while a tail was connected. Each is parsed once again.
+
 ## [0.11.10] — 2026-12-05
 
 ### Changed
