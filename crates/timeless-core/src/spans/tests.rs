@@ -17,8 +17,8 @@ use std::thread;
 use std::time::Duration;
 
 use super::codec::{
-    decode_span_block, decode_span_block_projected, encode_span_block, CODEC_COLUMNAR,
-    CODEC_COLUMNAR_V2, CODEC_RAW, CODEC_ZSTD,
+    decode_span_block, decode_span_block_projected, encode_span_block,
+    encode_span_block_generation3, CODEC_COLUMNAR, CODEC_COLUMNAR_V2, CODEC_RAW, CODEC_ZSTD,
 };
 use super::engine::{SpanBlockEngine, SpanEngineConfig, SpanQuery, SpanQueryOrder};
 use super::mem::MemSpanStore;
@@ -409,7 +409,17 @@ fn span_codec_round_trips_all_codecs() {
         // Generation 2 is the exact first fourteen columns of generation 3.
         // Pin old databases with every codec and deterministic defaults for
         // each additive rich-span-v2 field.
-        let legacy = generation_two_prefix(&bytes);
+        // Generation 3 (presence-byte parents) stays readable, and is the
+        // base the generation-2 prefix is cut from.
+        let (generation_three, _) = encode_span_block_generation3(&entries, codec, 7).unwrap();
+        assert_eq!(generation_three[0], 3);
+        assert_eq!(
+            decode_span_block(&generation_three).unwrap(),
+            entries,
+            "codec {codec} generation-3 round-trip"
+        );
+        assert_eq!(bytes[0], 4, "new blocks are generation 4");
+        let legacy = generation_two_prefix(&generation_three);
         let decoded = decode_span_block(&legacy).unwrap();
         for (actual, expected) in decoded.iter().zip(&entries) {
             assert_eq!(actual.trace_id, expected.trace_id);
@@ -2561,5 +2571,37 @@ fn fixed_width_columns_inflate_within_their_width() {
             error.contains(&format!("zstd decompress of {name} column")),
             "{name}: {error}"
         );
+    }
+}
+
+/// Generation-4 parent references: a parent in the same block is a row
+/// reference (either direction), a parent elsewhere keeps its 8 bytes, a
+/// root has none, and duplicate span ids still decode to the same bytes.
+/// Projected decodes of parent_id resolve references too.
+#[test]
+fn parent_references_round_trip_in_every_codec() {
+    let with_parent = |trace: u8, id: u8, parent: Option<u8>, ts: i64| {
+        span(trace, id, parent, "op", "svc", 1, 1, ts, &[])
+    };
+    let entries = vec![
+        with_parent(1, 2, Some(1), 20), // parent is the next row
+        with_parent(1, 1, None, 10),    // root
+        with_parent(1, 3, Some(2), 30), // parent two rows back
+        with_parent(2, 4, Some(9), 40), // parent outside the block
+        with_parent(2, 4, Some(4), 50), // duplicate span id, self-shaped parent
+    ];
+    for codec in [CODEC_RAW, CODEC_ZSTD, CODEC_COLUMNAR, CODEC_COLUMNAR_V2] {
+        let (bytes, _) = encode_span_block(&entries, codec, 3).unwrap();
+        assert_eq!(decode_span_block(&bytes).unwrap(), entries, "codec {codec}");
+        let (projected, _) = decode_span_block_projected(
+            &bytes,
+            SpanColumnMask::default(),
+            SpanColumnMask::PARENT_SPAN_ID,
+            |_| Ok(true),
+        )
+        .unwrap();
+        let parents: Vec<_> = projected.iter().map(|e| e.parent_span_id).collect();
+        let expected: Vec<_> = entries.iter().map(|e| e.parent_span_id).collect();
+        assert_eq!(parents, expected, "codec {codec} projected parents");
     }
 }

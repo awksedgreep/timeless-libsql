@@ -90,6 +90,8 @@
 //! a truncated or corrupt block is an error naming the field, never a
 //! panic or garbage spans.
 
+use std::collections::HashMap;
+
 use timeless_codec::{
     check_block_range, check_entry_count, decode_fixed_bytes, decode_i64, decode_str,
     decode_str_selected, decode_u8, encode_fixed_bytes, encode_i64, encode_str, encode_u8,
@@ -104,7 +106,11 @@ use super::{BlockMeta, SpanEntry};
 
 const FORMAT_VERSION_V1: u8 = 1;
 const FORMAT_VERSION_V2: u8 = 2;
-const FORMAT_VERSION: u8 = 3;
+const FORMAT_VERSION_V3: u8 = 3;
+/// Generation 4: generation 3's columns, with the parent_id column stored as
+/// references to rows of the same block (see [`encode_parent_refs`]).
+const FORMAT_VERSION_V4: u8 = 4;
+const FORMAT_VERSION: u8 = FORMAT_VERSION_V4;
 const V1_N_COLUMNS: usize = 10;
 const V2_N_COLUMNS: usize = 14;
 const N_COLUMNS: usize = 24;
@@ -346,19 +352,12 @@ pub fn encode_span_block(
     // ── Raw column material shared by every codec ────────────────────
     let mut col_trace = Vec::with_capacity(n * 16);
     let mut col_span = Vec::with_capacity(n * 8);
-    let mut col_parent = Vec::with_capacity(n); // + 8/present
+    let col_parent = encode_parent_refs(entries);
     let mut col_kind = Vec::with_capacity(n);
     let mut col_status = Vec::with_capacity(n);
     for e in entries {
         col_trace.extend_from_slice(&e.trace_id);
         col_span.extend_from_slice(&e.span_id);
-        match &e.parent_span_id {
-            Some(p) => {
-                col_parent.push(1);
-                col_parent.extend_from_slice(p);
-            }
-            None => col_parent.push(0),
-        }
         col_kind.push(e.kind);
         col_status.push(e.status);
 
@@ -415,8 +414,7 @@ pub fn encode_span_block(
         vec![
             encode_fixed_bytes(&col_trace, 16, zstd_level)?.to_bytes()?,
             encode_fixed_bytes(&col_span, 8, zstd_level)?.to_bytes()?,
-            // Parent ids: variable-width presence serialization, plain
-            // zstd (unframed, byte-identical to the codec-2 column).
+            // Parent ids: in-block references (generation 4), plain zstd.
             zstd_compress(&col_parent, zstd_level)?,
             encode_str(entries.iter().map(|e| e.name.as_str()), n, zstd_level)?.to_bytes()?,
             encode_str(entries.iter().map(|e| e.service.as_str()), n, zstd_level)?.to_bytes()?,
@@ -595,6 +593,56 @@ pub fn encode_span_block(
     Ok((out, meta))
 }
 
+/// A generation-3 block: [`encode_span_block`]'s bytes with the parent_id
+/// column in the generation-3 presence serialization. Production writes
+/// generation 4 only; tests use this to build the blocks an older extension
+/// wrote, so the legacy decoders and the upgrade remap stay covered.
+#[doc(hidden)]
+pub fn encode_span_block_generation3(
+    entries: &[SpanEntry],
+    codec: u8,
+    zstd_level: i32,
+) -> Result<(Vec<u8>, BlockMeta), String> {
+    let (bytes, meta) = encode_span_block(entries, codec, zstd_level)?;
+    let mut presence = Vec::with_capacity(entries.len() * 9);
+    for entry in entries {
+        match entry.parent_span_id {
+            Some(parent) => {
+                presence.push(1);
+                presence.extend_from_slice(&parent);
+            }
+            None => presence.push(0),
+        }
+    }
+    let parent_column = if codec == CODEC_RAW {
+        presence
+    } else {
+        zstd_compress(&presence, zstd_level)?
+    };
+    let mut lengths = [0usize; N_COLUMNS];
+    for (index, length) in lengths.iter_mut().enumerate() {
+        let offset = 22 + index * 4;
+        *length = u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
+    }
+    let mut columns = Vec::with_capacity(N_COLUMNS);
+    let mut offset = HEADER_LEN;
+    for length in lengths {
+        columns.push(&bytes[offset..offset + length]);
+        offset += length;
+    }
+    columns[2] = &parent_column;
+    let mut out = Vec::with_capacity(bytes.len() + parent_column.len());
+    out.push(FORMAT_VERSION_V3);
+    out.extend_from_slice(&bytes[1..22]);
+    for column in &columns {
+        out.extend_from_slice(&(column.len() as u32).to_le_bytes());
+    }
+    for column in &columns {
+        out.extend_from_slice(column);
+    }
+    Ok((out, meta))
+}
+
 enum ProjectedColumn {
     TraceIds(Vec<[u8; 16]>),
     SpanIds(Vec<[u8; 8]>),
@@ -683,16 +731,23 @@ fn selected_fixed<const WIDTH: usize>(flat: Vec<u8>, selected: &[usize]) -> Vec<
 }
 
 fn selected_parents(
-    raw: &[u8],
+    stored: &[&[u8]],
+    version: u8,
     n: usize,
     selected: &[usize],
 ) -> Result<Vec<Option<[u8; 8]>>, String> {
-    let parents = parse_parents(raw, n)?;
+    let raw = inflate_column(stored[2], 2, n)?;
+    let parents = if version >= FORMAT_VERSION_V4 {
+        parse_parent_refs(&raw, n, &decode_fixed_bytes(stored[1], n, 8)?)?
+    } else {
+        parse_parents(&raw, n)?
+    };
     Ok(selected.iter().map(|index| parents[*index]).collect())
 }
 
 fn decode_columnar_column(
     stored: &[&[u8]],
+    version: u8,
     n: usize,
     column: usize,
     selected: &[usize],
@@ -706,12 +761,9 @@ fn decode_columnar_column(
             decode_fixed_bytes(stored[1], n, 8)?,
             selected,
         ))),
-        2 => {
-            let raw = inflate_column(stored[2], 2, n)?;
-            Ok(ProjectedColumn::Parents(selected_parents(
-                &raw, n, selected,
-            )?))
-        }
+        2 => Ok(ProjectedColumn::Parents(selected_parents(
+            stored, version, n, selected,
+        )?)),
         3 | 4 | 9..=15 | 20 | 21 => Ok(ProjectedColumn::Strings(decode_str_selected(
             stored[column],
             n,
@@ -756,12 +808,14 @@ fn decode_columnar_column(
     }
 }
 
-fn parse_columnar(bytes: &[u8]) -> Result<Option<(usize, usize, Vec<&[u8]>)>, String> {
+type ParsedColumnar<'a> = (u8, usize, usize, Vec<&'a [u8]>);
+
+fn parse_columnar(bytes: &[u8]) -> Result<Option<ParsedColumnar<'_>>, String> {
     let mut reader = Reader::new(bytes);
     let version = reader.u8("format version")?;
     let physical_columns = match version {
         FORMAT_VERSION_V2 => V2_N_COLUMNS,
-        FORMAT_VERSION => N_COLUMNS,
+        FORMAT_VERSION_V3 | FORMAT_VERSION_V4 => N_COLUMNS,
         _ => return Ok(None),
     };
     let codec = reader.u8("codec")?;
@@ -791,7 +845,7 @@ fn parse_columnar(bytes: &[u8]) -> Result<Option<(usize, usize, Vec<&[u8]>)>, St
             reader.remaining()
         ));
     }
-    Ok(Some((n, physical_columns, stored)))
+    Ok(Some((version, n, physical_columns, stored)))
 }
 
 fn projected_row<'a>(columns: &'a [Option<ProjectedColumn>], row: usize) -> SpanPredicateRow<'a> {
@@ -912,7 +966,7 @@ pub(crate) fn decode_span_block_projected<F>(
 where
     F: FnMut(SpanPredicateRow<'_>) -> Result<bool, String>,
 {
-    let Some((n, physical_columns, stored)) = parse_columnar(bytes)? else {
+    let Some((version, n, physical_columns, stored)) = parse_columnar(bytes)? else {
         let entries = decode_span_block(bytes)?;
         let examined = entries.len() as u64;
         let materialized = predicate_mask.union(output_mask);
@@ -949,7 +1003,9 @@ where
     let mut columns = (0..N_COLUMNS).map(|_| None).collect::<Vec<_>>();
     for (column, slot) in columns.iter_mut().take(physical_columns).enumerate() {
         if predicate_mask.column(column) {
-            *slot = Some(decode_columnar_column(&stored, n, column, &all_rows)?);
+            *slot = Some(decode_columnar_column(
+                &stored, version, n, column, &all_rows,
+            )?);
             profile.columns += 1;
             profile.column_bytes = profile
                 .column_bytes
@@ -988,7 +1044,7 @@ where
             }
             continue;
         }
-        let values = decode_columnar_column(&stored, n, column, &selected)?;
+        let values = decode_columnar_column(&stored, version, n, column, &selected)?;
         profile.columns += 1;
         profile.column_bytes = profile
             .column_bytes
@@ -1015,9 +1071,11 @@ where
 pub fn decode_span_block(bytes: &[u8]) -> Result<Vec<SpanEntry>, String> {
     match bytes.first().copied() {
         Some(FORMAT_VERSION_V1) => decode_span_block_v1(bytes),
-        Some(FORMAT_VERSION_V2 | FORMAT_VERSION) => decode_span_block_v2_v3(bytes),
+        Some(FORMAT_VERSION_V2 | FORMAT_VERSION_V3 | FORMAT_VERSION_V4) => {
+            decode_span_block_v2_v3(bytes)
+        }
         Some(version) => Err(format!(
-            "span block: unsupported format version {version} (this build speaks 1, 2, and 3)"
+            "span block: unsupported format version {version} (this build speaks 1 to 4)"
         )),
         None => Err("span block: missing format version".into()),
     }
@@ -1087,7 +1145,10 @@ fn decode_raw_u32(raw: &[u8]) -> Vec<u32> {
 fn decode_span_block_v2_v3(bytes: &[u8]) -> Result<Vec<SpanEntry>, String> {
     let mut r = Reader::new(bytes);
     let version = r.u8("format version")?;
-    debug_assert!(version == FORMAT_VERSION_V2 || version == FORMAT_VERSION);
+    debug_assert!(matches!(
+        version,
+        FORMAT_VERSION_V2 | FORMAT_VERSION_V3 | FORMAT_VERSION_V4
+    ));
     let physical_columns = if version == FORMAT_VERSION_V2 {
         V2_N_COLUMNS
     } else {
@@ -1134,7 +1195,7 @@ fn decode_span_block_v2_v3(bytes: &[u8]) -> Result<Vec<SpanEntry>, String> {
         let trace_flat = decode_fixed_bytes(stored[0], n, 16)?;
         let span_flat = decode_fixed_bytes(stored[1], n, 8)?;
         let parent_raw = inflate_column(stored[2], 2, n)?;
-        let parents = parse_parents(&parent_raw, n)?;
+        let parents = decode_parent_column(version, &parent_raw, n, &span_flat)?;
         let names = decode_str(stored[3], n)?;
         let services = decode_str(stored[4], n)?;
         let kinds = decode_u8(stored[5], n)?;
@@ -1208,7 +1269,7 @@ fn decode_span_block_v2_v3(bytes: &[u8]) -> Result<Vec<SpanEntry>, String> {
         (
             cols[0].clone(),
             cols[1].clone(),
-            parse_parents(&cols[2], n)?,
+            decode_parent_column(version, &cols[2], n, &cols[1])?,
             parse_len_strings(&cols[3], n, COLUMN_NAMES[3], false)?,
             parse_len_strings(&cols[4], n, COLUMN_NAMES[4], false)?,
             cols[5].clone(),
@@ -1253,7 +1314,7 @@ fn decode_span_block_v2_v3(bytes: &[u8]) -> Result<Vec<SpanEntry>, String> {
             scope_dropped_attributes_count: 0,
         });
     }
-    if version == FORMAT_VERSION {
+    if version >= FORMAT_VERSION_V3 {
         let (
             links,
             trace_states,
@@ -1572,6 +1633,113 @@ fn parse_parents(raw: &[u8], n: usize) -> Result<Vec<Option<[u8; 8]>>, String> {
         return Err("span block: trailing bytes in parent_id column".into());
     }
     Ok(parents)
+}
+
+/// The generation-4 parent_id column: per span, a varint tag. 0 = root,
+/// 1 = a parent outside this block (its 8 id bytes follow), and t >= 2 =
+/// the parent is row `i + unzigzag(t - 2)` of this block. A span's parent is
+/// almost always another span of its trace, and blocks keep traces together,
+/// so most parents cost one or two bytes instead of nine.
+fn encode_parent_refs(entries: &[SpanEntry]) -> Vec<u8> {
+    let mut rows: HashMap<[u8; 8], usize> = HashMap::with_capacity(entries.len());
+    for (row, entry) in entries.iter().enumerate() {
+        rows.entry(entry.span_id).or_insert(row);
+    }
+    let mut out = Vec::with_capacity(entries.len() * 2);
+    for (row, entry) in entries.iter().enumerate() {
+        match entry.parent_span_id {
+            None => out.push(0),
+            Some(parent) => match rows.get(&parent) {
+                Some(&target) => {
+                    let delta = target as i64 - row as i64;
+                    push_varint(&mut out, 2 + ((delta << 1) ^ (delta >> 63)) as u64);
+                }
+                None => {
+                    out.push(1);
+                    out.extend_from_slice(&parent);
+                }
+            },
+        }
+    }
+    out
+}
+
+fn push_varint(out: &mut Vec<u8>, mut value: u64) {
+    while value >= 0x80 {
+        out.push((value as u8) | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+/// The inverse of [`encode_parent_refs`], resolving each reference against
+/// the block's own span_id column (`span_flat`, 8 bytes a span).
+fn parse_parent_refs(
+    raw: &[u8],
+    n: usize,
+    span_flat: &[u8],
+) -> Result<Vec<Option<[u8; 8]>>, String> {
+    if span_flat.len() != n * 8 {
+        return Err("span block: span_id column does not match entry_count".into());
+    }
+    let mut parents = Vec::with_capacity(n);
+    let mut reader = Reader::new(raw);
+    for row in 0..n {
+        let mut tag = 0u64;
+        let mut shift = 0u32;
+        loop {
+            let byte = reader.u8("parent reference")?;
+            if shift > 63 {
+                return Err(format!(
+                    "span block: span {row}: parent reference overflows"
+                ));
+            }
+            tag |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                break;
+            }
+            shift += 7;
+        }
+        match tag {
+            0 => parents.push(None),
+            1 => {
+                let id = reader.take(8, "parent span id")?;
+                parents.push(Some(<[u8; 8]>::try_from(id).unwrap()));
+            }
+            reference => {
+                let zigzag = reference - 2;
+                let delta = ((zigzag >> 1) as i64) ^ -((zigzag & 1) as i64);
+                let target = (row as i64)
+                    .checked_add(delta)
+                    .filter(|target| (0..n as i64).contains(target))
+                    .ok_or_else(|| {
+                        format!("span block: span {row}: parent reference outside the block")
+                    })? as usize;
+                parents.push(Some(
+                    <[u8; 8]>::try_from(&span_flat[target * 8..target * 8 + 8]).unwrap(),
+                ));
+            }
+        }
+    }
+    if reader.remaining() != 0 {
+        return Err("span block: trailing bytes in parent_id column".into());
+    }
+    Ok(parents)
+}
+
+/// The parent_id column of a generation-2/3 (presence bytes) or 4
+/// (references) block.
+fn decode_parent_column(
+    version: u8,
+    raw: &[u8],
+    n: usize,
+    span_flat: &[u8],
+) -> Result<Vec<Option<[u8; 8]>>, String> {
+    if version >= FORMAT_VERSION_V4 {
+        parse_parent_refs(raw, n, span_flat)
+    } else {
+        parse_parents(raw, n)
+    }
 }
 
 /// Parse the attribute pair serialization — shared by every decode path

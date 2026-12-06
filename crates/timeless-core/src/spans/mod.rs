@@ -62,7 +62,10 @@ pub use attributes::{
     SpanAttributeFilter, SpanAttributeIndex, SpanAttributeScope, MAX_SPAN_ATTRIBUTE_INDEXES,
     SPAN_ATTRIBUTE_BLOOM_BYTES, SPAN_ATTRIBUTE_BLOOM_HASHES, SPAN_ATTRIBUTE_BLOOM_VERSION,
 };
-pub use codec::{decode_span_block, encode_span_block, SpanColumnMask, SpanDecodeProfile};
+pub use codec::{
+    decode_span_block, encode_span_block, encode_span_block_generation3, SpanColumnMask,
+    SpanDecodeProfile,
+};
 pub use engine::{
     SpanBlockEngine, SpanEngineConfig, SpanOptimizeBacklog, SpanOptimizeProfileSnapshot, SpanQuery,
     SpanQueryOrder, SpanQueryStream, TraceBucketStat,
