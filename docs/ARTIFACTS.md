@@ -9,26 +9,29 @@ reachable from `main`.
 
 ## Current publication status
 
-[`v0.11.9`](https://github.com/awksedgreep/timeless-libsql/releases/tag/v0.11.9)
-was published on 2026-12-05 at 22:05:56 UTC from `main` commit
-`f16d7600bb3ed48ee8456db7495dd6a3c12d5034`. A patch release on the 0.11
-line, the first traces-review milestone: the span block index reloads after
-another engine's writes, `-0.0` matches a zero attribute filter, empty-service
-spans stay findable, oversized span names and services are refused at
-insert, and logs and traces flush committed rows when the last connection
-closes; plus bounded memory on the traces server for OTLP ingest, the live
-tail and Jaeger reads. See the [changelog](../CHANGELOG.md).
+[`v0.11.10`](https://github.com/awksedgreep/timeless-libsql/releases/tag/v0.11.10)
+was published on 2026-12-06 at 00:08:35 UTC from `main` commit
+`726fe0258bee67b69ba0176877aef9babc5f2511`. A patch release on the 0.11
+line, the second traces-review milestone. `optimize` merges stop at 32 MiB of
+decoded data as well as 8,192 entries. This adds a `<table>_block_sizes`
+shadow table, so older logs and traces tables need `timeless_upgrade`; the
+servers run it at startup. Traces filters, ordered scans and
+`attribute_filter` arrays are fixed, schemas resolve in any case, and floats
+round-trip exactly. On the traces server: shutdown, tail, OTLP and Jaeger
+fixes, and a shared reader queue. See the [changelog](../CHANGELOG.md) and the
+[upgrade guide](UPGRADE.md#block-size-table-in-01110).
 
-The [release workflow](https://github.com/awksedgreep/timeless-libsql/actions/runs/47574162546)
+The [release workflow](https://github.com/awksedgreep/timeless-libsql/actions/runs/47585465599)
 built, identity-checked, and install/remove-drilled the three native
 Linux/macOS archives (Linux x86-64, Linux AArch64, macOS Apple Silicon),
 verified the complete outer `SHA256SUMS`, and published the three archives
 plus that checksum file as permanent release assets. All assets were
 downloaded and verified after publication, including outer and inner
-checksums and manifest source identities (version `0.11.9`, commit
-`f16d760` on every target). The complete post-bump local checklist in
+checksums and manifest source identities (version `0.11.10`, commit
+`726fe02` on every target). The complete post-bump local checklist in
 [RELEASING.md](RELEASING.md) passed before the tag.
 
+`v0.11.9` (commit `f16d760`) was the first traces-review milestone.
 `v0.11.8` (commit `c01e636`), `v0.11.7` (commit `38fa429`), `v0.11.6`
 (commit `a1986e2`) and `v0.11.5` (commit `8722120`) were the four
 logs-review milestones;
