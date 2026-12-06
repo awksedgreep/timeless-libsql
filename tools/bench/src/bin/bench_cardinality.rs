@@ -26,6 +26,10 @@ use std::time::Instant;
 
 use rusqlite::{params, Connection};
 
+#[path = "../ts_unit.rs"]
+mod ts_unit;
+use ts_unit::{scrape_ts, ticks, unit_name};
+
 const N_METRICS: usize = 10;
 const METRIC_NAMES: [&str; N_METRICS] = [
     "cpu.usage",
@@ -41,8 +45,9 @@ const METRIC_NAMES: [&str; N_METRICS] = [
 ];
 
 const PTS_PER_SERIES: usize = 100;
+/// Scrape interval and start, in milliseconds; stored in `ts_unit` ticks.
 const STEP_MS: i64 = 10_000;
-const BASE_TS: i64 = 1_700_000_000_000;
+const BASE_MS: i64 = 1_700_000_000_000;
 
 fn splitmix(mut z: u64) -> u64 {
     z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -60,8 +65,10 @@ fn unit(h: u64) -> f64 {
 /// driver streams blobs instead of materializing 10M points. Compresses
 /// like a periodic gauge (the honest middle of the hero bench's kinds).
 fn point(series: usize, i: usize) -> (i64, f64) {
-    let jitter = (splitmix((series as u64) << 32 | i as u64) % 1000) as i64;
-    let ts = BASE_TS + (i as i64) * STEP_MS + jitter;
+    // A fixed scrape offset per series, give or take a few milliseconds.
+    let offset = (splitmix(series as u64 ^ 0x5CA7E) % STEP_MS as u64) as i64;
+    let jitter = (splitmix((series as u64) << 32 | i as u64) % 11) as i64 - 5;
+    let ts = scrape_ts(BASE_MS, STEP_MS, i, offset, jitter);
     let phase = unit(splitmix(series as u64 ^ 0xC0FFEE)) * std::f64::consts::TAU;
     let noise = (unit(splitmix((series as u64) << 20 ^ i as u64)) - 0.5) * 2.0;
     let v = 50.0 + 40.0 * ((i as f64) * 0.05 + phase).sin() + noise;
@@ -167,7 +174,8 @@ fn run_probe(db: &str, ext: &str, n_series: usize) {
     let conn = open_with_ext(db, ext);
     emit("open", 0.0, String::new());
 
-    let stop = BASE_TS + (PTS_PER_SERIES as i64 - 1) * STEP_MS;
+    let start = ticks(BASE_MS);
+    let stop = ticks(BASE_MS + PTS_PER_SERIES as i64 * STEP_MS);
 
     // ── Regime 1: TVF-only (engine rebuilt per statement) ──
     let t = Instant::now();
@@ -187,8 +195,8 @@ fn run_probe(db: &str, ext: &str, n_series: usize) {
     let rows: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM timeless_grid('m', 'cpu.usage',
-               '{\"host\":\"host-00000\"}', ?1, ?2, 60000, 20000)",
-            params![BASE_TS, stop],
+               '{\"host\":\"host-00000\"}', ?1, ?2, ?3, ?4)",
+            params![start, stop, ticks(60_000), ticks(20_000)],
             |r| r.get(0),
         )
         .expect("unpinned eq grid");
@@ -205,7 +213,7 @@ fn run_probe(db: &str, ext: &str, n_series: usize) {
         .query_row(
             "SELECT COUNT(*) FROM (SELECT ts FROM m
                WHERE name = 'cpu.usage' AND ts <= ?1 LIMIT 1)",
-            params![BASE_TS],
+            params![start],
             |r| r.get(0),
         )
         .expect("pin vtab");
@@ -248,8 +256,8 @@ fn run_probe(db: &str, ext: &str, n_series: usize) {
     let rows: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM timeless_grid('m', 'cpu.usage',
-               '{\"host\":\"host-00000\"}', ?1, ?2, 60000, 20000)",
-            params![BASE_TS, stop],
+               '{\"host\":\"host-00000\"}', ?1, ?2, ?3, ?4)",
+            params![start, stop, ticks(60_000), ticks(20_000)],
             |r| r.get(0),
         )
         .expect("eq grid");
@@ -265,8 +273,8 @@ fn run_probe(db: &str, ext: &str, n_series: usize) {
     let rows: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM timeless_grid('m', 'cpu.usage',
-               '{\"host\":{\"re\":\"host-000[0-4][0-9]\"}}', ?1, ?2, 60000, 20000)",
-            params![BASE_TS, stop],
+               '{\"host\":{\"re\":\"host-000[0-4][0-9]\"}}', ?1, ?2, ?3, ?4)",
+            params![start, stop, ticks(60_000), ticks(20_000)],
             |r| r.get(0),
         )
         .expect("regex grid");
@@ -282,8 +290,8 @@ fn run_probe(db: &str, ext: &str, n_series: usize) {
     let rows: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM timeless_window('m', 'cpu.usage', NULL,
-               ?1, ?2, 60000, 300000, 'rate')",
-            params![BASE_TS, stop],
+               ?1, ?2, ?3, ?4, 'rate')",
+            params![start, stop, ticks(60_000), ticks(300_000)],
             |r| r.get(0),
         )
         .expect("window rate");
@@ -313,7 +321,10 @@ fn run_one(n_series: usize, ext: &str, dir: &str) -> Vec<String> {
         let _ = fs::remove_file(format!("{path}{suffix}"));
     }
     let n_points = n_series * PTS_PER_SERIES;
-    println!("== {n_series} series x {PTS_PER_SERIES} pts = {n_points} points ==");
+    println!(
+        "== {n_series} series x {PTS_PER_SERIES} pts = {n_points} points (timestamps in {}) ==",
+        unit_name()
+    );
     println!("  driver rss before ingest: {} MB", fmt_mb(rss_kb()));
 
     let conn = open_with_ext(&path, ext);

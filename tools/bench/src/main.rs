@@ -24,6 +24,8 @@ use std::time::Instant;
 use rusqlite::{params, Connection};
 
 mod scratch;
+mod ts_unit;
+use ts_unit::{scrape_ts, ticks, unit_name};
 
 // ---------------------------------------------------------------------------
 // Workload shape (PLAN.md: TSBS-style; deterministic so runs are comparable)
@@ -40,22 +42,6 @@ const N_POINTS: usize = N_SERIES * PTS_PER_SERIES; // 1_000_000
 /// the metrics server stores (docs/GUIDE.md).
 const STEP_MS: i64 = 10_000;
 const BASE_MS: i64 = 1_700_000_000_000; // 2023-11-14T22:13:20Z
-
-/// Stored timestamp ticks per second: 1 (seconds, the default) or 1000 with
-/// `BENCH_TS_UNIT=ms`, to run the same workload in milliseconds.
-fn ticks_per_second() -> i64 {
-    static TICKS: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
-    *TICKS.get_or_init(|| match std::env::var("BENCH_TS_UNIT").as_deref() {
-        Err(_) | Ok("s") => 1,
-        Ok("ms") => 1000,
-        Ok(other) => panic!("BENCH_TS_UNIT must be s or ms, not {other:?}"),
-    })
-}
-
-/// A millisecond time in stored ticks (truncating, as the server does).
-fn ticks(ms: i64) -> i64 {
-    ms / (1000 / ticks_per_second())
-}
 
 /// Tier 2 batching: 10 blobs x 100k points.
 const BLOB_POINTS: usize = 100_000;
@@ -165,7 +151,7 @@ fn generate() -> Dataset {
 
         for i in 0..PTS_PER_SERIES {
             let jitter = (rng.next_u64() % 11) as i64 - 5;
-            sts.push(ticks(BASE_MS + offset + (i as i64) * STEP_MS + jitter));
+            sts.push(scrape_ts(BASE_MS, STEP_MS, i, offset, jitter));
 
             let v = match kind {
                 Kind::Walk => {
@@ -768,11 +754,7 @@ fn main() {
     println!(
         "- generated workload in {:.1} ms (timestamps in {})",
         tg.elapsed().as_secs_f64() * 1e3,
-        if ticks_per_second() == 1 {
-            "seconds"
-        } else {
-            "milliseconds"
-        }
+        unit_name()
     );
 
     let plain_path = scratch.database("plain.db");

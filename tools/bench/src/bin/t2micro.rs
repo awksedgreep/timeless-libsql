@@ -37,10 +37,11 @@ fn encode_blob(blob_idx: usize, steps: usize) -> Vec<u8> {
             out.extend_from_slice(&(s as u32).to_le_bytes());
         }
     }
-    let base = 1_700_000_000_000i64 + (blob_idx * steps) as i64 * 10_000;
+    // Whole seconds on a 10 s step, the unit the metrics server stores.
+    let base = 1_700_000_000i64 + (blob_idx * steps) as i64 * 10;
     for i in 0..steps {
         for _ in 0..N_SERIES {
-            out.extend_from_slice(&(base + i as i64 * 10_000).to_le_bytes());
+            out.extend_from_slice(&(base + i as i64 * 10).to_le_bytes());
         }
     }
     for i in 0..steps {
