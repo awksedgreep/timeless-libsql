@@ -24,6 +24,11 @@ use std::sync::Arc;
 /// flushes and consumed by compaction).
 pub const ENC_PCO: u8 = 0;
 pub const ENC_RAW: u8 = 1;
+/// Timestamps and values each led by a form byte (see
+/// `crate::chunk_codec`): a regular timestamp step is stored as its start
+/// and step, and values that are all exact decimals as pco integers.
+/// Encoding 2 is the rollup payload (`crate::rollup::ENC_ROLLUP_V1`).
+pub const ENC_PCO_V2: u8 = 3;
 
 /// The series a read of an index covers.
 #[derive(Clone, Copy, Debug)]

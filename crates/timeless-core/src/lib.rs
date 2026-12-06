@@ -13,6 +13,8 @@
 #![allow(clippy::type_complexity, clippy::too_many_arguments)]
 
 pub mod blocks;
+#[doc(hidden)]
+pub mod chunk_codec;
 mod engine;
 mod prom_text;
 pub mod rollup;

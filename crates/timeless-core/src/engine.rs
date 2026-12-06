@@ -1,6 +1,6 @@
 use crate::store::{
     ChunkBytes, ChunkIdentity, ChunkLoc, ChunkMeta, ChunkStore, EncodedChunk, StoredChunk,
-    StoredSeries, ENC_PCO, ENC_RAW,
+    StoredSeries, ENC_PCO_V2, ENC_RAW,
 };
 
 use crate::rollup::{decode_rollup_payload, encode_rollup_payload};
@@ -41,6 +41,8 @@ const COMPACT_MIN_AGE_SECS: i64 = 3600;
 struct DecodeScratch {
     ts: Vec<i64>,
     val: Vec<f64>,
+    /// Decimal-form values before scaling (`ENC_PCO_V2`).
+    ints: Vec<i64>,
 }
 
 /// Target size of one compressed metrics chunk. Size-tiered compaction may
@@ -3121,7 +3123,7 @@ impl Engine {
         let encoding = if self.defer_compression {
             ENC_RAW
         } else {
-            ENC_PCO
+            ENC_PCO_V2
         };
         if timestamps.len() <= timeless_codec::MAX_BLOCK_ENTRIES {
             return Ok(vec![self.encode_partition(
@@ -3241,6 +3243,21 @@ impl Engine {
                 val_raw.extend_from_slice(&v.to_be_bytes());
             }
             (ts_raw, val_raw)
+        } else if encoding == ENC_PCO_V2 {
+            (
+                crate::chunk_codec::encode_timestamps(ts_slice, level).map_err(|err| {
+                    format!(
+                        "failed to compress timestamps for series {}: {err}",
+                        key.series_id
+                    )
+                })?,
+                crate::chunk_codec::encode_values(val_slice, level).map_err(|err| {
+                    format!(
+                        "failed to compress values for series {}: {err}",
+                        key.series_id
+                    )
+                })?,
+            )
         } else {
             let config = pco::ChunkConfig::default().with_compression_level(level);
             let ts_compressed =
@@ -3572,7 +3589,7 @@ impl Engine {
             for slice in points.chunks(METRICS_COMPACTION_TARGET_POINTS) {
                 let (ts, vals): (Vec<i64>, Vec<f64>) = slice.iter().copied().unzip();
                 let encoded =
-                    self.encode_partition(&group.key, &ts, &vals, ENC_PCO, COMPACTION_LEVEL)?;
+                    self.encode_partition(&group.key, &ts, &vals, ENC_PCO_V2, COMPACTION_LEVEL)?;
                 output_bytes = output_bytes.saturating_add(encoded.payload_bytes());
                 add.push(encoded);
                 new_count += 1;
@@ -6711,8 +6728,23 @@ impl Engine {
         let DecodeScratch {
             ts: timestamps,
             val: values,
+            ints,
         } = scratch;
-        if meta.encoding == ENC_RAW {
+        if meta.encoding == ENC_PCO_V2 {
+            let n = meta.point_count as usize;
+            if n > timeless_codec::MAX_BLOCK_ENTRIES {
+                return Err(format!(
+                    "chunk claims {} points in {:?} (limit {})",
+                    meta.point_count,
+                    meta.loc,
+                    timeless_codec::MAX_BLOCK_ENTRIES
+                ));
+            }
+            crate::chunk_codec::decode_timestamps(ts_data, n, timestamps)
+                .map_err(|err| format!("chunk timestamps in {:?}: {err}", meta.loc))?;
+            crate::chunk_codec::decode_values(val_data, n, ints, values)
+                .map_err(|err| format!("chunk values in {:?}: {err}", meta.loc))?;
+        } else if meta.encoding == ENC_RAW {
             if ts_data.len() % 8 != 0 || val_data.len() % 8 != 0 {
                 return Err(format!("raw payload misaligned in {:?}", meta.loc));
             }
@@ -7878,7 +7910,7 @@ mod compaction_order_tests {
                         max_val: 0.0,
                         sum_val: 0.0,
                         loc: ChunkLoc::Row { rowid },
-                        encoding: ENC_PCO,
+                        encoding: crate::store::ENC_PCO,
                     },
                 )
             })
