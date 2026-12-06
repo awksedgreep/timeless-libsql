@@ -2059,6 +2059,30 @@ impl MetricsCursor<'_> {
             .map_err(module_err)?;
 
         let start = rows.len();
+        if capacity.is_none() {
+            // Unbounded: batched reads. A read a series at a time compiled
+            // the store's chunk statement once a series, because every
+            // store call borrows the connection afresh and so starts with
+            // an empty statement cache; a batch reads up to
+            // SCAN_BATCH_SERIES series with one statement.
+            for batch in candidates.chunks(SCAN_BATCH_SERIES) {
+                let ids: Vec<i64> = batch.iter().map(|(sid, _)| *sid).collect();
+                let results = self
+                    .shared
+                    .engine
+                    .query_range_batch_by_id(&ids, t0, t1)
+                    .map_err(module_err)?;
+                for ((sid, labels), (result_sid, points)) in batch.iter().zip(results) {
+                    if *sid != result_sid {
+                        return Err(module_err(format!(
+                            "metrics scan: batch read returned series {result_sid} for {sid}"
+                        )));
+                    }
+                    push_series_points(series, rows, *sid, metric.to_string(), labels, points)?;
+                }
+            }
+            return Ok(());
+        }
         for (sid, labels) in candidates {
             let remaining = capacity.map(|capacity| capacity.saturating_sub(rows.len() - start));
             if remaining == Some(0) {
@@ -2077,6 +2101,10 @@ impl MetricsCursor<'_> {
         Ok(())
     }
 }
+
+/// Series an unbounded scan reads per batch: the most the store reads
+/// with one prepared statement (`ShadowTableStore::PROBE_SERIES_AT_MOST`).
+const SCAN_BATCH_SERIES: usize = 256;
 
 /// Add one series' points to a scan, its name and labels held once.
 fn push_series_points(
