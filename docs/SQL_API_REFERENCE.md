@@ -84,7 +84,7 @@ attribute equality is available. `configuration`, `hidden_input`, `scopes`,
 the public contract. This is an SQLite predicate surface, not TraceQL syntax.
 
 It also advertises `projection_decode.version=1`. SQLite's requested-column
-mask is honored for generation-2 and generation-3 adaptive columnar blocks: predicate columns
+mask is honored for generation-2, -3 and -4 adaptive columnar blocks: predicate columns
 are decoded first and requested rich values are materialized only for matching
 rows. The ten rich-span-v2 fields form one late-materialized projection group
 because SQLite `idxNum` is signed 32-bit. Raw, zstd, and generation-1 blocks remain exact through the conservative

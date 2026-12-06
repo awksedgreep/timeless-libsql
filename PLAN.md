@@ -285,8 +285,10 @@ CREATE VIRTUAL TABLE traces USING timeless_traces;
 
 Shadow tables: `_blocks`, `_terms`, `_meta` identical to logs, plus:
 ```sql
-"<name>_trace_blocks" (trace_id BLOB, block_id INTEGER,
-                       PRIMARY KEY(trace_id, block_id)) WITHOUT ROWID
+"<name>_trace_blocks" (trace_key INTEGER, block_id INTEGER,
+                       PRIMARY KEY(trace_key, block_id)) WITHOUT ROWID
+-- trace_key: the trace id's last 8 bytes (trace layout 2; the original
+-- design below stored the packed 16-byte id)
 ```
 
 Design decisions:

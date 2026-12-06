@@ -14,6 +14,26 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
 
 ## [Unreleased]
 
+### Changed
+
+- Trace storage: blocks hold whole traces instead of one block per span
+  status, with traces that contain an error span in blocks of their own. A
+  trace lookup reads one block instead of about two, and `status = 'error'`
+  still skips every block without errors. Optimize reunites a trace whose
+  spans arrived in several flushes.
+- Trace blocks are format generation 4: a span's parent is stored as a
+  reference to a row of the same block where it can be, instead of the
+  parent's 8-byte id. Generations 1 to 3 remain readable.
+- The `<table>_trace_blocks` index is keyed by the last 8 bytes of each
+  trace id, as an integer.
+
+### Upgrade
+
+- Existing traces tables must be remapped by `timeless_upgrade` before they
+  open (the traces server does this at startup). The remap rewrites every
+  block, and an older extension cannot read the result. See the
+  [upgrade guide](docs/UPGRADE.md#trace-layout-remap-unreleased).
+
 ## [0.11.11] — 2026-12-05
 
 ### Fixed

@@ -465,8 +465,6 @@ pub struct SpanOptimizeBacklog {
 enum SpanOptimizeKind {
     RawCompression,
     CompressedMerge,
-    /// The layout remap (`regroup_all`): any blocks, regrouped by trace.
-    Regroup,
 }
 
 struct SpanOptimizeGroup {
@@ -1362,7 +1360,7 @@ impl SpanBlockEngine {
                     backlog.raw_blocks += group.sources.len() as u64;
                     backlog.raw_entries += entries;
                 }
-                SpanOptimizeKind::CompressedMerge | SpanOptimizeKind::Regroup => {
+                SpanOptimizeKind::CompressedMerge => {
                     backlog.merge_ready_groups += 1;
                     backlog.merge_ready_blocks += group.sources.len() as u64;
                     backlog.merge_ready_entries += entries;
@@ -1618,65 +1616,117 @@ impl SpanBlockEngine {
 
     /// Rewrite every block of the table in the trace-grouped layout: the
     /// remap `timeless_upgrade` runs once on tables written before it.
-    /// Blocks are taken in time windows of up to four merge targets, so a
-    /// trace whose spans an older layout scattered over parallel status
-    /// blocks lands in one block again. Each window is its own atomic
-    /// replace, so memory stays bounded by one window. Returns
-    /// (blocks_removed, blocks_written).
+    ///
+    /// The table is cut into time slices of about four merge targets of
+    /// spans (estimated from block metadata) and at most
+    /// `merge_max_ts_span` each. Each span goes to the slice holding its
+    /// start time, so it is written exactly once; a trace is split only if
+    /// it crosses a slice boundary. Each source block is decoded once and
+    /// kept only while it overlaps the current slice, which bounds memory
+    /// even when an older layout's blocks overlap in time. New blocks are
+    /// written slice by slice and the sources deleted at the end. Run it
+    /// outside a virtual-table write transaction: the caller's transaction
+    /// makes the remap atomic. Returns (blocks_removed, blocks_written).
     pub fn regroup_all(&self) -> Result<(usize, usize), String> {
         let _transition = self.transition_write();
         self.refresh_index_if_stale()?;
-        let mut entries: Vec<IndexEntry> = self.index_lock().clone();
-        entries.sort_by_key(|entry| (entry.meta.ts_min, entry.meta.ts_max, entry.loc.id));
+        let mut sources: Vec<IndexEntry> = self.index_lock().clone();
+        if sources.is_empty() {
+            return Ok((0, 0));
+        }
+        sources.sort_by_key(|entry| (entry.meta.ts_min, entry.loc.id));
         let target = self.merge_target();
-        let window = MergeTarget {
-            entries: target.entries.saturating_mul(4),
-            bytes: target.bytes.saturating_mul(2),
-        };
-        let mut windows: Vec<Vec<IndexEntry>> = Vec::new();
-        let mut current: Vec<IndexEntry> = Vec::new();
-        let (mut count, mut bytes, mut min, mut max) = (0usize, 0u64, 0i64, 0i64);
-        for entry in entries {
-            let fits = current.is_empty()
-                || (window.holds_raw(
-                    count.saturating_add(entry.meta.entry_count as usize),
-                    bytes.saturating_add(entry.meta.raw_bytes),
-                ) && Self::merged_span_fits(
-                    min,
-                    max,
-                    entry.meta,
-                    self.config.merge_max_ts_span,
-                ));
-            if !fits {
-                windows.push(std::mem::take(&mut current));
-                (count, bytes) = (0, 0);
-            }
-            if current.is_empty() {
-                (min, max) = (entry.meta.ts_min, entry.meta.ts_max);
+        let cuts = regroup_cuts(
+            &sources,
+            target.entries.saturating_mul(4) as f64,
+            self.config.merge_max_ts_span,
+        );
+        let mut next = 0usize;
+        let mut live: Vec<(i64, Vec<SpanEntry>)> = Vec::new();
+        // Each slice's last, under-target block per partition is carried
+        // into the next slice instead of written, so slices do not leave
+        // small blocks, and a trace crossing the cut is reunited.
+        let mut carry: Vec<SpanEntry> = Vec::new();
+        let mut written = 0usize;
+        for slice in 0..=cuts.len() {
+            let low = if slice == 0 {
+                i64::MIN
             } else {
-                (min, max) = (min.min(entry.meta.ts_min), max.max(entry.meta.ts_max));
+                cuts[slice - 1]
+            };
+            let high = cuts.get(slice).copied();
+            let before_high = |ts: i64| high.is_none_or(|high| ts < high);
+            while next < sources.len() && before_high(sources[next].meta.ts_min) {
+                let entry = sources[next];
+                let spans = decode_span_block(&self.store.read_block(&entry.loc)?)?;
+                live.push((entry.meta.ts_max, spans));
+                next += 1;
             }
-            count = count.saturating_add(entry.meta.entry_count as usize);
-            bytes = bytes.saturating_add(entry.meta.raw_bytes);
-            current.push(entry);
+            let mut spans = std::mem::take(&mut carry);
+            spans.extend(
+                live.iter()
+                    .flat_map(|(_, spans)| spans.iter())
+                    .filter(|span| span.start_ts >= low && before_high(span.start_ts))
+                    .cloned(),
+            );
+            live.retain(|(ts_max, _)| !before_high(*ts_max));
+            if spans.is_empty() {
+                continue;
+            }
+            let mut laid_out = layout_group(spans, true, None, target);
+            if let Some(high) = high {
+                // Keep each partition's tail back while it is small and
+                // young enough to share a block with the next slice.
+                let tails: Vec<bool> = (0..laid_out.len())
+                    .map(|index| {
+                        laid_out
+                            .get(index + 1)
+                            .is_none_or(|next| next.0 != laid_out[index].0)
+                    })
+                    .collect();
+                for index in (0..laid_out.len()).rev() {
+                    let is_tail = tails[index];
+                    let block = &laid_out[index].1;
+                    let oldest = block.iter().map(|span| span.start_ts).min().unwrap_or(high);
+                    let bytes = block.iter().map(SpanEntry::raw_ingest_bytes).sum::<u64>();
+                    if is_tail
+                        && block.len() < target.entries
+                        && (target.bytes == 0 || bytes < target.bytes)
+                        && high.saturating_sub(oldest) < self.config.merge_max_ts_span
+                    {
+                        carry.extend(laid_out.remove(index).1);
+                    }
+                }
+            }
+            let mut blocks = Vec::new();
+            let mut bounds = Vec::new();
+            for (_, block) in laid_out {
+                let (data, meta) =
+                    encode_span_block(&block, CODEC_COLUMNAR_V2, self.config.zstd_level)?;
+                bounds.push(span_duration_bounds(&block)?);
+                blocks.push(EncodedSpanBlock {
+                    meta,
+                    terms: extract_terms(&block),
+                    trace_ids: extract_trace_ids(&block),
+                    attribute_blooms: build_span_attribute_blooms(
+                        &block,
+                        &self.config.attribute_indexes,
+                    )?,
+                    data,
+                });
+            }
+            written += blocks.len();
+            self.store
+                .put_blocks_with_duration_bounds(&blocks, &bounds)?;
         }
-        if !current.is_empty() {
-            windows.push(current);
+        let locs: Vec<BlockLoc> = sources.iter().map(|entry| entry.loc).collect();
+        let errors = self.store.delete_blocks(&locs);
+        if !errors.is_empty() {
+            return Err(format!("regroup: {}", errors.join("; ")));
         }
-        let (mut removed, mut written) = (0usize, 0usize);
-        for sources in windows {
-            let outcome = self.apply_optimize_groups(
-                &[SpanOptimizeGroup {
-                    sources,
-                    partition: None,
-                    kind: SpanOptimizeKind::Regroup,
-                }],
-                false,
-            )?;
-            removed += outcome.blocks_removed;
-            written += outcome.blocks_written;
-        }
-        Ok((removed, written))
+        *self.index_lock() = Self::load_index(self.store.as_ref())?;
+        self.note_own_write()?;
+        Ok((sources.len(), written))
     }
 
     /// Decode each group, lay its spans out by trace (`layout_group`),
@@ -1743,7 +1793,7 @@ impl SpanBlockEngine {
                         outcome.raw_output_bytes.saturating_add(output_bytes);
                     outcome.raw_total_ns = outcome.raw_total_ns.saturating_add(elapsed);
                 }
-                SpanOptimizeKind::CompressedMerge | SpanOptimizeKind::Regroup => {
+                SpanOptimizeKind::CompressedMerge => {
                     outcome.merge_groups += 1;
                     outcome.merge_blocks += group.sources.len() as u64;
                     outcome.merge_entries += entry_count;
@@ -3437,6 +3487,56 @@ fn order_by_trace(entries: &mut [SpanEntry], by_partition: bool) {
     });
 }
 
+/// Slice boundaries for [`SpanBlockEngine::regroup_all`]: ascending start
+/// times that cut the blocks' spans into slices of about `per_slice` spans
+/// and at most `max_ts_span` long. Each block's spans are taken as spread
+/// evenly over its [ts_min, ts_max]; the estimate only sizes the slices,
+/// and every span lands in exactly one slice whatever the cuts.
+fn regroup_cuts(sources: &[IndexEntry], per_slice: f64, max_ts_span: i64) -> Vec<i64> {
+    // Density changes at each block edge: +rate at ts_min, -rate past ts_max.
+    let mut edges: Vec<(i64, f64)> = Vec::with_capacity(sources.len() * 2);
+    for entry in sources {
+        let (low, high) = (entry.meta.ts_min, entry.meta.ts_max.max(entry.meta.ts_min));
+        let width = (high as f64 - low as f64) + 1.0;
+        let rate = f64::from(entry.meta.entry_count) / width;
+        edges.push((low, rate));
+        edges.push((high.saturating_add(1), -rate));
+    }
+    edges.sort_by_key(|edge| edge.0);
+    let max_ts_span = max_ts_span.max(1);
+    let mut cuts: Vec<i64> = Vec::new();
+    let (mut rate, mut filled) = (0.0f64, 0.0f64);
+    let mut slice_start = edges[0].0;
+    for (index, &(edge, change)) in edges.iter().enumerate() {
+        rate += change;
+        let Some(&(end, _)) = edges.get(index + 1) else {
+            break;
+        };
+        let mut at = edge;
+        while at < end {
+            // Where the slice fills at the current density, or reaches the
+            // span cap, whichever is first.
+            let fill_at = if rate > f64::EPSILON {
+                at.saturating_add(((per_slice - filled) / rate).ceil().max(1.0) as i64)
+            } else {
+                i64::MAX
+            };
+            let cut = fill_at.min(slice_start.saturating_add(max_ts_span));
+            if cut >= end {
+                filled += rate * (end - at) as f64;
+                break;
+            }
+            if cut > slice_start {
+                cuts.push(cut);
+                slice_start = cut;
+            }
+            filled = 0.0;
+            at = cut.max(at + 1);
+        }
+    }
+    cuts
+}
+
 /// The output blocks of one optimize group: its spans split by trace
 /// partition (`split`) or kept in the group's own, ordered by trace, and
 /// cut into target-sized blocks at trace boundaries ([`trace_chunks`]).
@@ -3471,12 +3571,17 @@ fn layout_group(
     out
 }
 
-/// Cut trace-ordered spans into blocks that each fit `target` (with the
-/// merge planner's 1.25x allowance, so a planned merge stays one block), at
-/// trace boundaries; a single trace over the target or over the codec's
-/// per-block ceiling is split.
+/// Cut trace-ordered spans into blocks at trace boundaries. A group that
+/// fits the merge planner's 1.25x allowance stays one block (so a planned
+/// merge writes one block); a larger one is cut into blocks filled to the
+/// target, the last holding the rest. A single trace over the target or
+/// over the codec's per-block ceiling is split.
 fn trace_chunks(mut entries: Vec<SpanEntry>, target: MergeTarget) -> Vec<Vec<SpanEntry>> {
     let limit = timeless_codec::MAX_BLOCK_ENTRIES;
+    let sizes: Vec<u64> = entries.iter().map(SpanEntry::raw_ingest_bytes).collect();
+    if entries.len() <= limit && target.holds_merge(entries.len(), sizes.iter().sum()) {
+        return vec![entries];
+    }
     let mut cuts = Vec::new();
     let (mut count, mut bytes) = (0usize, 0u64);
     let mut start = 0usize;
@@ -3487,22 +3592,19 @@ fn trace_chunks(mut entries: Vec<SpanEntry>, target: MergeTarget) -> Vec<Vec<Spa
                 .iter()
                 .take_while(|entry| entry.trace_id == trace)
                 .count();
-        let run_bytes: u64 = entries[start..end]
-            .iter()
-            .map(SpanEntry::raw_ingest_bytes)
-            .sum();
+        let run_bytes: u64 = sizes[start..end].iter().sum();
         if count > 0
-            && (!target.holds_merge(count + (end - start), bytes.saturating_add(run_bytes))
+            && (!target.holds_raw(count + (end - start), bytes.saturating_add(run_bytes))
                 || count + (end - start) > limit)
         {
             cuts.push(start);
             (count, bytes) = (0, 0);
         }
         // A trace too big for one block: whole blocks of it, then the rest
-        // starts the next block.
+        // continues into the next block.
         let mut run_start = start;
-        while end - run_start > limit {
-            run_start += limit;
+        while end - run_start > target.entries.clamp(1, limit) {
+            run_start += target.entries.clamp(1, limit);
             cuts.push(run_start);
         }
         count += end - run_start;

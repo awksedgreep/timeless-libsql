@@ -580,7 +580,7 @@ storage engine can use to *skip* decompression:
 | logs | `level = ...`, any index-key `= ...`, `ts` ranges, `message_contains = ...`; `max_work_entries = ...` bounds examined entries |
 | traces | `trace_id = ...`, `service`/`name`/`kind`/`status` `= ...`, `start_ts` ranges, inclusive `duration_ns` lower/upper bounds, configured `attribute_filter = ...` typed scalar equality |
 
-Optimized generation-2 and generation-3 trace blocks also honor SQLite's projection. The
+Optimized generation-2, -3 and -4 trace blocks also honor SQLite's projection. The
 engine first decodes only columns required by pushed predicates, then
 materializes selected rich columns for matching rows. The ten rich-span-v2
 columns are one late-materialized group. Thus `count(*)`, scalar

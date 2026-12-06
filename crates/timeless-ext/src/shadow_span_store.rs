@@ -8,8 +8,9 @@
 //! connection via shared::current_conn per operation).
 //!
 //! What is different from the logs block store:
-//!   - a THIRD index table, `"<name>_trace_blocks"`, maps each packed
-//!     16-byte trace id to the blocks holding its spans. The PLAN.md
+//!   - a THIRD index table, `"<name>_trace_blocks"`, maps each trace
+//!     (keyed by its id's last 8 bytes, see [`trace_key`]) to the blocks
+//!     holding its spans. The PLAN.md
 //!     never-dangle rule covers it exactly like `_terms`: any operation
 //!     that writes or removes a block row writes/removes its trace rows
 //!     in the same operation.
@@ -20,7 +21,9 @@
 //!     tables atomic.
 //!   - query_trace() answers the hero pushdown IN SQL: one primary-key
 //!     probe of the trace index joined against the block metadata —
-//!     `WHERE trace_id = x'...'` never scans anything.
+//!     `WHERE trace_id = x'...'` never scans anything. The engine re-checks
+//!     every span's full trace id, so a key shared by two traces only adds
+//!     a candidate block, never a wrong row.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -46,18 +49,21 @@ const ATTRIBUTE_BLOOM_QUERY_BLOCKS: usize = 256;
 /// Schema notes (on top of the shadow_block_store.rs notes, which all
 /// apply — explicit INTEGER PRIMARY KEY, WITHOUT ROWID posting list,
 /// ts_min index):
-/// - `_trace_blocks` stores PACKED 16-byte BLOBs (the timeless_traces
-///   lesson: no hex text anywhere in storage — half the bytes, and
-///   blob comparison is memcmp). It is WITHOUT ROWID for the same
-///   reason as `_terms`: the (trace_id, block_id) pair IS the primary
-///   key, so the table is its own covering index and a trace lookup is
-///   one b-tree descent.
+/// - `_trace_blocks` keys each trace by an INTEGER: the last 8 bytes of
+///   its id ([`trace_key`]). Trace ids are random (W3C), so 64 bits
+///   separate any realistic table's traces, and the key costs half the
+///   packed id. It is WITHOUT ROWID for the same reason as `_terms`: the
+///   (trace_key, block_id) pair IS the primary key, so the table is its
+///   own covering index and a trace lookup is one b-tree descent.
+/// - `_meta.trace_layout` records the block layout ([`TRACE_LAYOUT`]):
+///   blocks that hold whole traces, generation-4 parents, and this index.
+///   A table without it was written by an older extension and is remapped
+///   by `timeless_upgrade`.
 pub(crate) fn ddl(database: &str, table: &str) -> String {
     let blocks = sql_ident::qualified_shadow(database, table, "blocks");
     let blocks_local = sql_ident::quoted_shadow(table, "blocks");
     let blocks_index = sql_ident::qualified_shadow(database, table, "blocks_ts");
     let terms = sql_ident::qualified_shadow(database, table, "terms");
-    let traces = sql_ident::qualified_shadow(database, table, "trace_blocks");
     let durations = sql_ident::qualified_shadow(database, table, "duration_bounds");
     let attributes = sql_ident::qualified_shadow(database, table, "attribute_blooms");
     let meta = sql_ident::qualified_shadow(database, table, "meta");
@@ -78,11 +84,7 @@ CREATE TABLE IF NOT EXISTS {terms} (
   block_id INTEGER NOT NULL,
   PRIMARY KEY(term, block_id)
 ) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS {traces} (
-  trace_id BLOB NOT NULL,
-  block_id INTEGER NOT NULL,
-  PRIMARY KEY(trace_id, block_id)
-) WITHOUT ROWID;
+{traces_ddl}
 CREATE TABLE IF NOT EXISTS {durations} (
   block_id     INTEGER PRIMARY KEY,
   duration_min INTEGER NOT NULL,
@@ -109,9 +111,81 @@ INSERT OR IGNORE INTO {meta}(k, v) VALUES
   ('stats_term_rows', 0),
   ('stats_trace_index_rows', 0),
   ('stats_attribute_bloom_rows', 0),
-  ('stats_attribute_bloom_bytes', 0);
-"#
+  ('stats_attribute_bloom_bytes', 0),
+  ('trace_layout', '{TRACE_LAYOUT}');
+"#,
+        traces_ddl = trace_index_ddl(database, table),
     )
+}
+
+/// The trace block layout this build writes (`_meta.trace_layout`): blocks
+/// hold whole traces, parents are in-block references, and `_trace_blocks`
+/// is keyed by [`trace_key`]. Tables without it are remapped by
+/// `timeless_upgrade` (see `TracesTab::upgrade_legacy_schema`).
+pub(crate) const TRACE_LAYOUT: &str = "2";
+
+/// The trace index key: the last 8 bytes of a trace id, as an integer.
+pub(crate) fn trace_key(trace_id: &[u8; 16]) -> i64 {
+    i64::from_be_bytes(trace_id[8..].try_into().unwrap())
+}
+
+fn trace_index_ddl(database: &str, table: &str) -> String {
+    let traces = sql_ident::qualified_shadow(database, table, "trace_blocks");
+    format!(
+        "CREATE TABLE IF NOT EXISTS {traces} (trace_key INTEGER NOT NULL, \
+         block_id INTEGER NOT NULL, PRIMARY KEY(trace_key, block_id)) WITHOUT ROWID;"
+    )
+}
+
+/// True when the table already has this build's trace layout.
+pub(crate) fn has_trace_layout(
+    conn: &Connection,
+    database: &str,
+    table: &str,
+) -> rusqlite::Result<bool> {
+    let meta = sql_ident::qualified_shadow(database, table, "meta");
+    Ok(conn
+        .query_row(
+            &format!("SELECT CAST(v AS TEXT) FROM {meta} WHERE k = 'trace_layout'"),
+            [],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten()
+        .as_deref()
+        == Some(TRACE_LAYOUT))
+}
+
+/// First step of the layout remap: replace the old trace index with an
+/// empty one in the new shape. The remap that follows rewrites every block,
+/// and each rewrite inserts its blocks' rows. The row counter restarts at
+/// zero to match.
+pub(crate) fn reset_trace_index(
+    conn: &Connection,
+    database: &str,
+    table: &str,
+) -> rusqlite::Result<()> {
+    let traces = sql_ident::qualified_shadow(database, table, "trace_blocks");
+    let meta = sql_ident::qualified_shadow(database, table, "meta");
+    conn.execute_batch(&format!(
+        "DROP TABLE IF EXISTS {traces}; {ddl} \
+         UPDATE {meta} SET v = 0 WHERE k = 'stats_trace_index_rows';",
+        ddl = trace_index_ddl(database, table),
+    ))
+}
+
+/// Last step of the layout remap.
+pub(crate) fn mark_trace_layout(
+    conn: &Connection,
+    database: &str,
+    table: &str,
+) -> rusqlite::Result<()> {
+    let meta = sql_ident::qualified_shadow(database, table, "meta");
+    conn.execute(
+        &format!("INSERT OR REPLACE INTO {meta}(k, v) VALUES ('trace_layout', ?1)"),
+        [TRACE_LAYOUT],
+    )?;
+    Ok(())
 }
 
 /// Add the duration-extrema side table to databases created by an older
@@ -177,6 +251,9 @@ pub(crate) fn require_read_schema(
     conn.prepare(&format!("SELECT block_id FROM {attributes} LIMIT 0"))
         .map_err(|_| upgrade())?;
     crate::shadow_block_store::require_block_sizes(conn, database, table)?;
+    if !has_trace_layout(conn, database, table)? {
+        return Err(upgrade());
+    }
     Ok(())
 }
 
@@ -276,7 +353,7 @@ impl ShadowSpanStore {
                 "INSERT OR IGNORE INTO {terms} (term, block_id) VALUES "
             ),
             insert_trace_prefix: format!(
-                "INSERT OR IGNORE INTO {traces} (trace_id, block_id) VALUES "
+                "INSERT OR IGNORE INTO {traces} (trace_key, block_id) VALUES "
             ),
             insert_attribute_bloom_sql: format!(
                 "INSERT INTO {attributes} \
@@ -389,7 +466,7 @@ impl ShadowSpanStore {
                 "SELECT b.id, b.ts_min, b.ts_max, b.entry_count, b.codec \
                  FROM {blocks} b LEFT JOIN {durations} d ON d.block_id = b.id \
                  WHERE b.id IN \
-                 (SELECT block_id FROM {traces} WHERE trace_id = ?1) \
+                 (SELECT block_id FROM {traces} WHERE trace_key = ?1) \
                  AND b.ts_min <= ?2 AND b.ts_max >= ?3 \
                  AND (d.duration_max IS NULL OR d.duration_max >= ?4) \
                  AND (d.duration_min IS NULL OR d.duration_min <= ?5) \
@@ -625,8 +702,11 @@ impl ShadowSpanStore {
         id: i64,
     ) -> Result<i64, String> {
         const ROWS_PER_CHUNK: usize = 400;
+        let mut keys: Vec<i64> = trace_ids.iter().map(trace_key).collect();
+        keys.sort_unstable();
+        keys.dedup();
         let mut inserted = 0_i64;
-        for (c, chunk) in trace_ids.chunks(ROWS_PER_CHUNK).enumerate() {
+        for (c, chunk) in keys.chunks(ROWS_PER_CHUNK).enumerate() {
             let mut sql = String::with_capacity(self.insert_trace_prefix.len() + chunk.len() * 5);
             sql.push_str(&self.insert_trace_prefix);
             for i in 0..chunk.len() {
@@ -638,7 +718,7 @@ impl ShadowSpanStore {
             let params = params_from_iter(
                 chunk
                     .iter()
-                    .flat_map(|tid| [tid as &dyn rusqlite::ToSql, &id as &dyn rusqlite::ToSql]),
+                    .flat_map(|key| [key as &dyn rusqlite::ToSql, &id as &dyn rusqlite::ToSql]),
             );
             inserted += conn
                 .prepare_cached(&sql)
@@ -1116,7 +1196,7 @@ impl SpanBlockStore for ShadowSpanStore {
         Self::meta_rows(
             &mut stmt,
             vec![
-                Value::Blob(trace_id.to_vec()),
+                Value::Integer(trace_key(trace_id)),
                 Value::Integer(ts_max),
                 Value::Integer(ts_min),
                 Value::Integer(duration_min_ns),

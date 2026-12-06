@@ -269,6 +269,22 @@ pub struct TracesTab {
     rowid_counter: i64,
 }
 
+/// The engine configuration every traces table runs with.
+fn engine_config(attribute_indexes: Vec<SpanAttributeIndex>) -> SpanEngineConfig {
+    SpanEngineConfig {
+        flush_threshold: FLUSH_THRESHOLD,
+        flush_threshold_bytes: FLUSH_THRESHOLD_BYTES,
+        zstd_level: ZSTD_LEVEL,
+        merge_target_entries: MERGE_TARGET_ENTRIES,
+        merge_target_bytes: MERGE_TARGET_BYTES,
+        merge_max_ts_span: MERGE_MAX_TS_SPAN,
+        native_per_second: 1_000_000_000,
+        attribute_indexes,
+        auto_optimize_interval_flushes: AUTO_OPTIMIZE_INTERVAL_FLUSHES,
+        auto_optimize_budget_entries: AUTO_OPTIMIZE_BUDGET_ENTRIES,
+    }
+}
+
 impl TracesTab {
     pub(crate) fn upgrade_legacy_schema(
         handle: *mut ffi::sqlite3,
@@ -281,6 +297,22 @@ impl TracesTab {
         shadow_span_store::ensure_attribute_blooms_table(&host, database, table)?;
         crate::shadow_block_store::ensure_block_sizes_table(&host, database, table)?;
         shadow_meta::ensure_instance_id(&host, database, table).map_err(module_err)?;
+        if !shadow_span_store::has_trace_layout(&host, database, table)? {
+            // The layout remap: every block is rewritten so blocks hold
+            // whole traces with generation-4 parents, and the trace index
+            // is rebuilt with suffix keys. No engine for this table can be
+            // open (connecting requires the layout), and the whole remap
+            // rides this statement's transaction.
+            shadow_span_store::reset_trace_index(&host, database, table)?;
+            let engine = SpanBlockEngine::new(
+                Box::new(ShadowSpanStore::new(database, table)),
+                engine_config(load_attribute_indexes(&host, database, table)?),
+            )
+            .map_err(module_err)?;
+            engine.regroup_all().map_err(module_err)?;
+            drop(engine);
+            shadow_span_store::mark_trace_layout(&host, database, table)?;
+        }
         Ok(())
     }
 
@@ -302,22 +334,8 @@ impl TracesTab {
         let store = ShadowSpanStore::new(database, table);
         let key = shared::registry_key(handle, database.as_bytes(), table, instance_id);
         let shared = shared::get_or_create(&key, move || {
-            SpanBlockEngine::new(
-                Box::new(store),
-                SpanEngineConfig {
-                    flush_threshold: FLUSH_THRESHOLD,
-                    flush_threshold_bytes: FLUSH_THRESHOLD_BYTES,
-                    zstd_level: ZSTD_LEVEL,
-                    merge_target_entries: MERGE_TARGET_ENTRIES,
-                    merge_target_bytes: MERGE_TARGET_BYTES,
-                    merge_max_ts_span: MERGE_MAX_TS_SPAN,
-                    native_per_second: 1_000_000_000,
-                    attribute_indexes,
-                    auto_optimize_interval_flushes: AUTO_OPTIMIZE_INTERVAL_FLUSHES,
-                    auto_optimize_budget_entries: AUTO_OPTIMIZE_BUDGET_ENTRIES,
-                },
-            )
-            .map_err(module_err)
+            SpanBlockEngine::new(Box::new(store), engine_config(attribute_indexes))
+                .map_err(module_err)
         })?;
         // P1: connection-lifetime pin (see shared::pin_engine).
         shared::pin_engine(handle, &key, shared.clone());
@@ -460,22 +478,8 @@ impl TracesTab {
         // connection recovers block metadata; later connections share it.
         let key = shared::registry_key(handle, database_name, &table, instance_id);
         let shared_engine = shared::get_or_create(&key, move || {
-            SpanBlockEngine::new(
-                Box::new(store),
-                SpanEngineConfig {
-                    flush_threshold: FLUSH_THRESHOLD,
-                    flush_threshold_bytes: FLUSH_THRESHOLD_BYTES,
-                    zstd_level: ZSTD_LEVEL,
-                    merge_target_entries: MERGE_TARGET_ENTRIES,
-                    merge_target_bytes: MERGE_TARGET_BYTES,
-                    merge_max_ts_span: MERGE_MAX_TS_SPAN,
-                    native_per_second: 1_000_000_000,
-                    attribute_indexes,
-                    auto_optimize_interval_flushes: AUTO_OPTIMIZE_INTERVAL_FLUSHES,
-                    auto_optimize_budget_entries: AUTO_OPTIMIZE_BUDGET_ENTRIES,
-                },
-            )
-            .map_err(module_err)
+            SpanBlockEngine::new(Box::new(store), engine_config(attribute_indexes))
+                .map_err(module_err)
         })?;
         // Held for the connection's life, not only the vtab's: a schema
         // reset disconnects the old vtab before the new one connects, which

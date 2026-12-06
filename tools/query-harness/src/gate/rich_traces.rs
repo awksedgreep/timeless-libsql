@@ -716,15 +716,11 @@ fn trace_summary_contract(connection: &Connection, table: &str) -> Result<Retain
     connection.execute_batch("ROLLBACK")?;
     ensure!(retained_trace_summary(connection, table, &trace_id)? == complete_snapshot);
 
-    connection.execute(
-        &format!("INSERT INTO \"{table}\"(\"{table}\") VALUES ('optimize')"),
-        [],
-    )?;
-    ensure!(retained_trace_summary(connection, table, &trace_id)? == complete_snapshot);
-
-    // Retention removes both old root rows while leaving the later child.
-    // The retained snapshot is exact, but no query can tell whether the root
-    // was source-missing or retention-truncated without unbounded history.
+    // Retention removes both old root rows while leaving the later child:
+    // until optimize regroups the trace, the three batches are three raw
+    // blocks, and retention drops whole blocks. The retained snapshot is
+    // exact, but no query can tell whether the root was source-missing or
+    // retention-truncated without unbounded history.
     connection.execute(
         &format!("INSERT INTO \"{table}\"(\"{table}\") VALUES ('prune:150')"),
         [],
@@ -745,6 +741,11 @@ fn trace_summary_contract(connection: &Connection, table: &str) -> Result<Retain
         service_count: 1,
         completeness: "unknown".into(),
     };
+    ensure!(retained_trace_summary(connection, table, &trace_id)? == partial);
+    connection.execute(
+        &format!("INSERT INTO \"{table}\"(\"{table}\") VALUES ('optimize')"),
+        [],
+    )?;
     ensure!(retained_trace_summary(connection, table, &trace_id)? == partial);
     Ok(partial)
 }
@@ -1374,7 +1375,8 @@ pub(super) fn run(extension: &Path, database: &Path) -> Result<()> {
         connection.query_row("SELECT COUNT(*) FROM threshold_spans_blocks", [], |row| {
             row.get(0)
         })?;
-    ensure!(blocks == 3);
+    // One raw block of clean traces and one of traces with an error span.
+    ensure!(blocks == 2);
     let count: i64 =
         connection.query_row("SELECT COUNT(*) FROM threshold_spans", [], |row| row.get(0))?;
     ensure!(count == 8192);

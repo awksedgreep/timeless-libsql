@@ -469,7 +469,7 @@ check_eq "traces rollback: auto-flush + trace-index rows fully undone" "$got" "$
 got=$(sqlite3 "$RTDB" <<SQL
 .load $EXT
 SELECT COUNT(*), (SELECT COUNT(*) FROM traces WHERE name = 'bulk') FROM traces;
-SELECT hex(tb.trace_id) FROM traces_trace_blocks tb LEFT JOIN traces_blocks b ON tb.block_id = b.id WHERE b.id IS NULL;
+SELECT tb.trace_key FROM traces_trace_blocks tb LEFT JOIN traces_blocks b ON tb.block_id = b.id WHERE b.id IS NULL;
 SELECT t.term FROM traces_terms t LEFT JOIN traces_blocks b ON t.block_id = b.id WHERE b.id IS NULL;
 SELECT d.block_id FROM traces_duration_bounds d LEFT JOIN traces_blocks b ON d.block_id = b.id WHERE b.id IS NULL;
 SELECT b.id FROM traces_blocks b LEFT JOIN traces_duration_bounds d ON d.block_id = b.id WHERE d.block_id IS NULL;
@@ -826,20 +826,20 @@ SELECT 'opt', hex(trace_id), name, kind, status FROM traces ORDER BY start_ts;
 SELECT 'null_filter', COUNT(*) FROM traces WHERE attribute_filter = NULL;
 SQL
 )
-# Block counts: the 3 buffered spans span 3 statuses (ok/unset/error),
-# so the status-partitioned flush writes 3 status-pure raw blocks and
-# optimize compacts each partition separately: 3 raw -> 3 codec-5
-# (adaptive columnar v2, shredded attributes) blocks.
+# Block counts: trace A has an error span and trace B none, so the
+# trace-partitioned flush writes 2 raw blocks (B's clean trace, and all
+# of trace A) and optimize compacts each partition separately: 2 raw ->
+# 2 codec-5 (adaptive columnar v2, shredded attributes) blocks.
 expected='pre|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|1111111111111111|-|GET /checkout|api|server|ok|1000|5000|{"http.method":"GET","http.status":"200"}
 pre|BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB|3333333333333333|-|cache.get|cache|internal|unset|1500|0|{}
 pre|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|2222222222222222|1111111111111111|db.query|db|client|error|2000|700|{}
 post|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|1111111111111111|-|GET /checkout|api|server|ok|1000|5000|{"http.method":"GET","http.status":"200"}
 post|BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB|3333333333333333|-|cache.get|cache|internal|unset|1500|0|{}
 post|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|2222222222222222|1111111111111111|db.query|db|client|error|2000|700|{}
-raw_blocks|3
+raw_blocks|2
 ts_unit|ns
-codecs|0|3
-maint|1|8192|3|3|0|3
+codecs|0|2
+maint|1|8192|2|3|0|3
 opt|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|GET /checkout|server|ok
 opt|BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB|cache.get|internal|unset
 opt|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|db.query|client|error
@@ -864,8 +864,9 @@ check_eq "traces reopen recovery (scan + partition re-derivation)" "$got" "$expe
 # ---------------------------------------------------------------------------
 echo "== section 14: trace_id pushdown proof =="
 # Two proofs:
-#  a) the _trace_blocks index holds PACKED 16-byte rows (dedup per
-#     block: trace A has spans in 2 blocks -> 2 rows, trace B in 1);
+#  a) the _trace_blocks index holds one INTEGER key row per trace per
+#     block (the trace id's last 8 bytes; blocks hold whole traces, so
+#     trace A and trace B have one row each);
 #  b) the PLANNER picks the trace plan: best_index claims trace_id
 #     equality as the low idx_num bit with cost ~10. Higher bits encode
 #     additive predicates and the requested-column projection, so the exact
@@ -873,22 +874,22 @@ echo "== section 14: trace_id pushdown proof =="
 #     too (the filter parses both forms).
 got=$(sqlite3 "$TRACEDB" <<SQL
 .load $EXT
-SELECT 'rows', COUNT(*), SUM(LENGTH(trace_id)) FROM traces_trace_blocks;
-SELECT 'trace_a', COUNT(*) FROM traces_trace_blocks WHERE trace_id = x'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
+SELECT 'rows', COUNT(*), COUNT(*) FILTER (WHERE typeof(trace_key) = 'integer') FROM traces_trace_blocks;
+SELECT 'trace_a', COUNT(*) FROM traces_trace_blocks WHERE trace_key = -6148914691236517206;
 SELECT 'q_blob', name FROM traces WHERE trace_id = x'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' ORDER BY start_ts;
 SELECT 'q_hex', COUNT(*) FROM traces WHERE trace_id = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 SELECT 'q_miss', COUNT(*) FROM traces WHERE trace_id = x'CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC';
 SQL
 )
-# 3 status-pure blocks: trace A is in the ok block AND the error block
-# (2 rows), trace B in the unset block (1 row) -> 3 rows, 16 bytes each.
-expected='rows|3|48
-trace_a|2
+# 2 blocks, one per trace: 2 integer-keyed rows. Trace A's key is
+# 0xAAAAAAAAAAAAAAAA as a signed 64-bit integer.
+expected='rows|2|2
+trace_a|1
 q_blob|GET /checkout
 q_blob|db.query
 q_hex|2
 q_miss|0'
-check_eq "_trace_blocks packed rows + trace_id lookups (blob + hex)" "$got" "$expected"
+check_eq "_trace_blocks integer-keyed rows + trace_id lookups (blob + hex)" "$got" "$expected"
 
 plan=$(sqlite3 "$TRACEDB" ".load $EXT" \
   "EXPLAIN QUERY PLAN SELECT * FROM traces WHERE trace_id = x'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';")
@@ -3012,9 +3013,17 @@ sqlite3 "$UPGRADEDB" <<SQL
 .load $EXT
 CREATE VIRTUAL TABLE old_logs USING timeless_logs;
 CREATE VIRTUAL TABLE old_traces USING timeless_traces;
+INSERT INTO old_traces(trace_id, span_id, parent_span_id, name, service, status, start_ts) VALUES
+  (x'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', x'0000000000000001', NULL, 'root', 'api', 'ok', 1000),
+  (x'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', x'0000000000000002', x'0000000000000001', 'db', 'db', 'error', 1100),
+  (x'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB', x'0000000000000003', NULL, 'root', 'api', 'unset', 1050);
+INSERT INTO old_traces(old_traces) VALUES ('flush');
 SQL
+# A table an older extension wrote: no layout marker, and the trace index
+# in its old shape (packed 16-byte ids). The upgrade remaps the blocks and
+# rebuilds the index.
 sqlite3 "$UPGRADEDB" \
-  "DELETE FROM old_logs_meta WHERE k='instance_id'; DELETE FROM old_traces_meta WHERE k='instance_id'; DROP TABLE old_traces_duration_bounds; DROP TABLE old_traces_attribute_blooms;"
+  "DELETE FROM old_logs_meta WHERE k='instance_id'; DELETE FROM old_traces_meta WHERE k='instance_id'; DROP TABLE old_traces_duration_bounds; DROP TABLE old_traces_attribute_blooms; DELETE FROM old_traces_meta WHERE k='trace_layout'; DROP TABLE old_traces_trace_blocks; CREATE TABLE old_traces_trace_blocks(trace_id BLOB NOT NULL, block_id INTEGER NOT NULL, PRIMARY KEY(trace_id, block_id)) WITHOUT ROWID;"
 
 set +e
 logs_upgrade_err=$(sqlite3 "$UPGRADEDB" ".load $EXT" \
@@ -3045,13 +3054,23 @@ SELECT timeless_upgrade('old_logs');
 SELECT timeless_upgrade('main.old_traces');
 SELECT COUNT(*) FROM old_logs;
 SELECT COUNT(*) FROM old_traces;
+SELECT 'trace_a', group_concat(name || ':' || status, ',') FROM (SELECT name, status FROM old_traces WHERE trace_id = x'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' ORDER BY start_ts);
+SELECT 'parent', hex(parent_span_id) FROM old_traces WHERE span_id = x'0000000000000002';
+SELECT 'layout', CAST(v AS TEXT), (SELECT COUNT(*) FROM old_traces_trace_blocks) FROM old_traces_meta WHERE k = 'trace_layout';
+SELECT timeless_upgrade('main.old_traces');
+SELECT 'again', COUNT(*) FROM old_traces;
 SQL
 )
-check_eq "explicit logs/traces upgrades restore reads" "$got" \
+check_eq "explicit logs/traces upgrades restore reads and remap traces" "$got" \
 'timeless_logs
 timeless_traces
 0
-0'
+3
+trace_a|root:ok,db:error
+parent|0000000000000001
+layout|2|2
+timeless_traces
+again|3'
 
 # ---------------------------------------------------------------------------
 echo

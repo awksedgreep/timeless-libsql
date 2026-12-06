@@ -296,6 +296,31 @@ The logs and traces servers run this upgrade at writer startup themselves.
 Blocks written before the upgrade have no size row. Until `optimize`
 rewrites them, they are planned by entry count alone, as before.
 
+## Trace layout remap (unreleased)
+
+Trace blocks now hold whole traces. Before, each flush wrote one block per
+span status, so the spans of one trace were spread over up to three blocks.
+Traces that contain an error span are still kept in blocks of their own, so
+`status = 'error'` reads as few blocks as before. Parent ids are stored as
+references to rows of the same block (block format generation 4), and the
+`<table>_trace_blocks` index is keyed by the last 8 bytes of each trace id.
+
+A traces table written by an older extension refuses to open until it is
+remapped. Run this on a writable connection, once per table:
+
+```sql
+SELECT timeless_upgrade('traces');
+```
+
+The traces server runs this at writer startup. The remap decodes and
+rewrites every block of the table in one transaction, so it takes time in
+proportion to the table, and the WAL grows by about the table's size until
+the next checkpoint. Queries return the same rows afterwards; only the order
+of rows from a query without `ORDER BY` can change.
+
+An older extension cannot read a remapped table. To roll back, restore the
+backup taken in step 2.
+
 ## 2. Drain and create the rollback point
 
 For a Rust signal server, stop producers, call its flush route

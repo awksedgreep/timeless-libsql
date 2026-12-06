@@ -153,12 +153,12 @@ async fn session_zero_fixture_has_semantically_exact_jaeger_routes() {
     assert_eq!(stats.attribute_bloom_rows, 0);
     assert_eq!(stats.attribute_bloom_bytes, 0);
     assert_eq!(stats.extension_query_count, 4);
-    // Duration extrema reject the non-overlapping status-pure block for each
-    // duration-bounded search before payload decode. The trace, operation,
-    // and two bounded searches therefore read five blocks instead of six.
-    assert_eq!(stats.extension_query_candidate_blocks, 5);
-    assert_eq!(stats.extension_query_payload_blocks_read, 5);
-    assert_eq!(stats.extension_query_decoded_spans, 5);
+    // The fixture's one trace has an error span, so both of its spans live
+    // in one error-trace block. The trace, operation, and two bounded
+    // searches each read that block once.
+    assert_eq!(stats.extension_query_candidate_blocks, 4);
+    assert_eq!(stats.extension_query_payload_blocks_read, 4);
+    assert_eq!(stats.extension_query_decoded_spans, 8);
     assert!(stats.extension_query_decoded_columns > 0);
     assert!(stats.extension_query_decoded_column_bytes > 0);
     assert!(stats.extension_query_materialized_values > 0);
