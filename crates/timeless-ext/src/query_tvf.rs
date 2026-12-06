@@ -1090,7 +1090,10 @@ enum SeriesSelection {
     Id(i64),
 }
 
-type KernelRow = (i64, String, i64, Option<f64>);
+/// One kernel output row. Rows of one series share its rendered labels:
+/// a query returning a million rows renders and allocates each series'
+/// labels once, not once a row.
+type KernelRow = (i64, std::rc::Rc<str>, i64, Option<f64>);
 
 /// Decode the series-id argv appended by `best_index_args_with_series_id`.
 /// SQL `series_id = NULL` is an empty predicate, not an extension error.
@@ -1360,7 +1363,7 @@ fn run_kernel(
         results,
         |points| !points.is_empty(),
     )? {
-        let labels_json = labels_to_json(&labels);
+        let labels_json: std::rc::Rc<str> = labels_to_json(&labels).into();
         if ka.fill {
             // Dense emission: every grid point, NULL where the kernel
             // had no row. The kernel already validated step > 0 and the
@@ -3151,7 +3154,7 @@ unsafe impl<T: KernelVTab> VTabCursor for KernelCursor<'_, T> {
     fn column(&self, ctx: &mut Context, col: c_int) -> Result<()> {
         let (series_id, labels, ts, value) = cursor_row(&self.rows, self.pos)?;
         match col {
-            COL_LABELS => ctx.set_result(labels),
+            COL_LABELS => ctx.set_result(&labels.as_ref()),
             1 => ctx.set_result(ts),
             2 => match value {
                 Some(v) => ctx.set_result(v),
