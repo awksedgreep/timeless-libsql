@@ -483,29 +483,11 @@ fn bytes_id<const N: usize>(value: &[u8], name: &str) -> Result<[u8; N], String>
 /// Attribute bundles travel as JSON text and are parsed back here. Text that
 /// does not parse yields no row rather than a row that misstates the span --
 /// the span itself is still stored normally.
-/// The service the extension stores for `span`, so a tail filter sees what
-/// search does (#284): a string `service.name` span attribute, else the
-/// resource's, else the batch's `"unknown"` fallback.
-fn stored_service(span: &Span) -> Option<String> {
-    let attributes: Value = serde_json::from_str(&span.attributes).ok()?;
-    let resource: Value = serde_json::from_str(&span.resource).ok()?;
-    let named = |value: &Value| {
-        value
-            .get("service.name")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-    };
-    Some(
-        named(&attributes)
-            .or_else(|| named(&resource))
-            .unwrap_or_else(|| "unknown".to_owned()),
-    )
-}
-
 pub(crate) fn tail_row(span: &Span) -> Option<Value> {
     let end_time = span.start_ts.checked_add(span.duration_ns)?;
+    let attributes: Value = serde_json::from_str(&span.attributes).ok()?;
     let resource: Value = serde_json::from_str(&span.resource).ok()?;
-    let service = stored_service(span)?;
+    let service = stored_service(&attributes, &resource);
 
     let mut row = Map::new();
     row.insert("trace_id".into(), Value::String(hex_id(&span.trace_id)));
@@ -535,10 +517,7 @@ pub(crate) fn tail_row(span: &Span) -> Option<Value> {
             Value::String(span.status_description.clone())
         },
     );
-    row.insert(
-        "attributes".into(),
-        serde_json::from_str(&span.attributes).ok()?,
-    );
+    row.insert("attributes".into(), attributes);
     row.insert("events".into(), serde_json::from_str(&span.events).ok()?);
     row.insert("resource".into(), resource);
     row.insert(
@@ -580,6 +559,20 @@ pub(crate) fn tail_row(span: &Span) -> Option<Value> {
         Value::Number(span.scope_dropped_attributes_count.into()),
     );
     Some(Value::Object(row))
+}
+
+/// The service the extension stores for a span, so a tail filter sees what
+/// search does (#284): a string `service.name` span attribute, else the
+/// resource's, else the batch's `"unknown"` fallback. Takes the bundles
+/// `tail_row` already parsed: the tail sees every ingested span.
+fn stored_service(attributes: &Value, resource: &Value) -> String {
+    fn named(value: &Value) -> Option<&str> {
+        value.get("service.name").and_then(Value::as_str)
+    }
+    named(attributes)
+        .or_else(|| named(resource))
+        .unwrap_or("unknown")
+        .to_owned()
 }
 
 /// The wire encoding is numeric; the query surface exposes these names, and a
