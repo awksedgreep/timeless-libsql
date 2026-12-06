@@ -1162,11 +1162,9 @@ impl SpanBlockEngine {
     /// are recompressed to CODEC_COLUMNAR_V2 (codec 5, adaptive
     /// per-column strategies + typed JSON string columns — legacy codec-2/4
     /// blocks stay decodable and upgrade whenever a merge rewrites
-    /// them) in time-ordered groups across partitions, each group's spans
-    /// laid out trace by trace and split into clean and error-trace
-    /// blocks again (so a trace whose spans arrived in several flushes is
-    /// reunited); small blocks merge toward merge_target_entries WITHIN
-    /// their partition only, subject to the
+    /// them) in time-ordered groups within their partition, each group's
+    /// spans laid out trace by trace; small blocks merge toward
+    /// merge_target_entries WITHIN their partition only, subject to the
     /// merge_max_ts_span retention-boundary cap, all in ONE
     /// replace_blocks call (the SQLite backend rides one host
     /// transaction: new blocks + terms + trace rows in, old ones out,
@@ -1378,24 +1376,28 @@ impl SpanBlockEngine {
     }
 
     fn plan_optimize(&self, candidates: &[IndexEntry]) -> Vec<SpanOptimizeGroup> {
-        // Raw blocks group by time across partitions: a trace's error and
-        // clean spans can arrive in different flushes, and the group's
-        // output is split by trace partition again (`layout_group`).
-        // Compressed blocks already hold whole partitions and merge within
-        // their own.
-        let mut raw = Vec::new();
+        // Each partition plans on its own, so every group fills its output
+        // block to the target in one pass. Flush already writes whole traces
+        // into one partition; a trace whose error span arrives in a later
+        // flush keeps its earlier spans in a clean block (queries stay
+        // exact), and the upgrade remap regroups older tables.
+        let mut raw_buckets: [Vec<IndexEntry>; 4] = Default::default();
         let mut compressed_buckets: [Vec<IndexEntry>; 4] = Default::default();
         for entry in candidates {
+            let bucket = entry.partition.map_or(3, usize::from);
             if entry.meta.codec == CODEC_RAW {
-                raw.push(*entry);
+                raw_buckets[bucket].push(*entry);
             } else {
-                compressed_buckets[entry.partition.map_or(3, usize::from)].push(*entry);
+                compressed_buckets[bucket].push(*entry);
             }
         }
-        let mut groups = self.plan_raw_groups(raw, None);
-        for (bucket, sources) in compressed_buckets.into_iter().enumerate() {
+        let mut groups = Vec::new();
+        for (bucket, (raw, compressed)) in
+            raw_buckets.into_iter().zip(compressed_buckets).enumerate()
+        {
             let partition = (bucket < 3).then_some(bucket as u8);
-            groups.extend(self.plan_compressed_groups(sources, partition));
+            groups.extend(self.plan_raw_groups(raw, partition));
+            groups.extend(self.plan_compressed_groups(compressed, partition));
         }
         groups.sort_by_key(|group| {
             (
@@ -1760,10 +1762,9 @@ impl SpanBlockEngine {
                 entries.extend(decode_span_block(&bytes)?);
             }
             let entry_count = entries.len() as u64;
-            let split = group.kind != SpanOptimizeKind::CompressedMerge;
             let mut output_bytes = 0u64;
             for (partition, block) in
-                layout_group(entries, split, group.partition, self.merge_target())
+                layout_group(entries, false, group.partition, self.merge_target())
             {
                 let (data, meta) =
                     encode_span_block(&block, CODEC_COLUMNAR_V2, self.config.zstd_level)?;

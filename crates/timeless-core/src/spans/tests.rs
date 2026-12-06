@@ -2608,11 +2608,12 @@ fn parent_references_round_trip_in_every_codec() {
     }
 }
 
-/// Blocks hold whole traces: a trace whose clean spans and error span arrive
-/// in different flushes is reunited by optimize, in the error-trace
-/// partition, while clean traces stay apart from it.
+/// Optimize merges within a partition, so each pass fills its blocks: the
+/// clean traces of two flushes share one block, each trace once. A trace
+/// whose error span arrives in a later flush than its root keeps the root in
+/// the clean block, and queries still see every span exactly.
 #[test]
-fn optimize_reunites_a_trace_split_across_flushes() {
+fn optimize_merges_within_partitions_and_stays_exact() {
     let store = SpyStore::new();
     let inner = Arc::clone(&store.inner);
     let engine = SpanBlockEngine::new(Box::new(store), SpanEngineConfig::default()).unwrap();
@@ -2653,10 +2654,11 @@ fn optimize_reunites_a_trace_split_across_flushes() {
         "one clean block, one error-trace block"
     );
     for trace in 1..=4u8 {
+        let blocks = if trace == 2 { 2 } else { 1 };
         assert_eq!(
             inner.query_trace(&tid(trace)).unwrap().len(),
-            1,
-            "trace {trace} lives in one block"
+            blocks,
+            "trace {trace}"
         );
     }
     assert_eq!(engine.query(&full_range_query()).unwrap(), before);
