@@ -9,28 +9,31 @@ reachable from `main`.
 
 ## Current publication status
 
-[`v0.12.0`](https://github.com/awksedgreep/timeless-libsql/releases/tag/v0.12.0)
-was published on 2026-12-06 at 04:10:56 UTC from `main` commit
-`027a18f47d953b18ad21df1a31a01ec939766015`. The first release on the 0.12
-line: traces tables hold whole traces per block, store parents as in-block
-references, and key the trace index by the last 8 bytes of each trace id.
-Fresh ingest is about 30% smaller and a trace lookup reads one block. Older
-traces tables are remapped once by `timeless_upgrade`, which the traces
-server runs at startup; the remap is one-way, and the handshake refuses
-0.11 partners. See the [changelog](../CHANGELOG.md) and the
-[upgrade guide](UPGRADE.md#trace-layout-remap-in-0120).
+[`v0.13.0`](https://github.com/awksedgreep/timeless-libsql/releases/tag/v0.13.0)
+was published on 2026-12-06 at 06:22:04 UTC from `main` commit
+`80c3898310d96569427613d45bb66bb81ce461bb`. The first release on the 0.13
+line: dictionary-encoded string columns store narrow codes, and shredded
+metadata and attribute columns omit the presence bitmap of a key every
+entry has. A logs table is about 17% smaller and a traces table about 5%,
+with no query slower. Older blocks stay readable; the change is one-way,
+and the handshake refuses 0.12 partners. See the
+[changelog](../CHANGELOG.md) and the
+[upgrade guide](UPGRADE.md#block-encodings-in-0130).
 
-The [release workflow](https://github.com/awksedgreep/timeless-libsql/actions/runs/47606264522)
+The [release workflow](https://github.com/awksedgreep/timeless-libsql/actions/runs/47616935840)
 built, identity-checked, and install/remove-drilled the three native
 Linux/macOS archives (Linux x86-64, Linux AArch64, macOS Apple Silicon),
 verified the complete outer `SHA256SUMS`, and published the three archives
 plus that checksum file as permanent release assets. All assets were
 downloaded and verified after publication, including outer and inner
-checksums and manifest source identities (version `0.12.0`, commit
-`027a18f` on every target), and the published macOS extension remapped a
-0.11-layout traces table. The complete post-bump local checklist in
-[RELEASING.md](RELEASING.md) passed before the tag.
+checksums and manifest source identities (version `0.13.0`, commit
+`80c3898` on every target), and the published macOS extension read, wrote
+and optimized a logs table written by 0.12.0. The complete post-bump local
+checklist in [RELEASING.md](RELEASING.md) passed before the tag.
 
+`v0.12.0` (commit `027a18f`) was the last 0.12 release; it moved traces to
+whole-trace blocks (see the
+[upgrade guide](UPGRADE.md#trace-layout-remap-in-0120)).
 `v0.11.11` (commit `750ba37`) was the last 0.11 release.
 `v0.11.10` (commit `726fe02`) was the second traces-review milestone; it
 added the `<table>_block_sizes` shadow table that older logs and traces
@@ -46,7 +49,7 @@ logs-review milestones;
 same day and verified the same way.
 
 This is the current download channel. Complete published releases also exist
-for `v0.11.11`, `v0.11.10`, `v0.11.9`, `v0.11.8`, `v0.11.7`, `v0.11.6`, `v0.11.5`, `v0.11.4`, `v0.11.3`, `v0.11.2`, `v0.11.1`, `v0.11.0`, `v0.10.0`, `v0.9.0`, `v0.8.17`, `v0.8.16`, `v0.8.15`, `v0.8.14`, `v0.8.13`, `v0.8.12`, `v0.8.11`, `v0.8.10`, `v0.8.9`, `v0.8.8`, `v0.8.7`, `v0.8.6`, `v0.8.5`, `v0.8.4`, `v0.8.3`, `v0.8.2`,
+for `v0.12.0`, `v0.11.11`, `v0.11.10`, `v0.11.9`, `v0.11.8`, `v0.11.7`, `v0.11.6`, `v0.11.5`, `v0.11.4`, `v0.11.3`, `v0.11.2`, `v0.11.1`, `v0.11.0`, `v0.10.0`, `v0.9.0`, `v0.8.17`, `v0.8.16`, `v0.8.15`, `v0.8.14`, `v0.8.13`, `v0.8.12`, `v0.8.11`, `v0.8.10`, `v0.8.9`, `v0.8.8`, `v0.8.7`, `v0.8.6`, `v0.8.5`, `v0.8.4`, `v0.8.3`, `v0.8.2`,
 `v0.8.1`, `v0.8.0`,
 `v0.7.9`, `v0.7.8`, `v0.7.7`, `v0.7.6`, `v0.7.5` back through `v0.7.1`,
 `v0.6.4`, `v0.6.2`, `v0.6.1`, `v0.6.0`, `v0.5.0`, and `v0.4.2`.
