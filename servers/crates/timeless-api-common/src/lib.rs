@@ -36,7 +36,7 @@ use serde::{Deserialize, Serialize};
 
 pub const DATA_SCHEMA_VERSION: i64 = 1;
 pub const REQUIRED_EXTENSION_DATA_ABI: u64 = 1;
-pub const MINIMUM_EXTENSION_VERSION: &str = "0.13.0";
+pub const MINIMUM_EXTENSION_VERSION: &str = "0.14.0";
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -698,12 +698,12 @@ mod tests {
             "the tagged v0.3.0 artifact predates the release server handshake"
         );
         assert!(
-            env!("CARGO_PKG_VERSION").starts_with("0.13."),
-            "the current servers must remain on the documented 0.13 compatibility line"
+            env!("CARGO_PKG_VERSION").starts_with("0.14."),
+            "the current servers must remain on the documented 0.14 compatibility line"
         );
         assert_eq!(
-            MINIMUM_EXTENSION_VERSION, "0.13.0",
-            "0.13 servers expect an extension that reads the 0.13 block encodings"
+            MINIMUM_EXTENSION_VERSION, "0.14.0",
+            "0.14 servers expect an extension that reads the 0.14 metrics chunk encoding"
         );
     }
 

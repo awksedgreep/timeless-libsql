@@ -10,9 +10,45 @@ capability document remains authoritative for a particular binary pairing.
 See the [compatibility statement](docs/COMPATIBILITY.md) and
 [upgrade guide](docs/UPGRADE.md).
 
-<!-- release-target: 0.13.0 -->
+<!-- release-target: 0.14.0 -->
 
 ## [Unreleased]
+
+## [0.14.0] — 2026-12-06
+
+Both workspaces move to the 0.14 compatibility line with matching handshake
+floors; the data ABI is unchanged.
+
+### Changed
+
+- Metrics storage: new chunks store timestamps on a fixed step as their
+  first value and step, and values that are all exact decimals as pco
+  integers when that is smaller. On demo data with 15-second scrapes this is
+  0.15 to 0.07 bytes a point of timestamps and about 8% less for values
+  (a table 5% to 11% smaller); jittered timestamps and full-precision floats
+  are stored as before.
+
+### Performance
+
+- `timeless_window`, `timeless_grid` and `timeless_rollup` share each
+  series' rendered labels across its rows instead of copying them into
+  every row.
+- A scan of the metrics table reads a metric's series in batches of 256
+  instead of one at a time; each single-series read compiled the store's
+  chunk statement again.
+- Range and window reads decode chunks into reused buffers, straight into
+  the series' points, and skip the dedupe sort for points already in
+  order.
+- Together, on a 21,600-series table: `rate` over every series -31%, a
+  10-minute raw range -65%, a whole metric -12% to -41%; the query-read benchmark's
+  raw, grid and window reads are 6% to 11% faster.
+
+### Upgrade
+
+- Nothing to run: earlier chunks stay readable and are rewritten in the new
+  encoding by compaction. The change is one-way, so an older extension
+  cannot read a metrics table this one has compacted. See the
+  [upgrade guide](docs/UPGRADE.md#metrics-chunk-encoding-in-0140).
 
 ## [0.13.0] — 2026-12-06
 

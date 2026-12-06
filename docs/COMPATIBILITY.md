@@ -15,14 +15,14 @@ constants that enforce the handshake.
 
 | Contract key | Current value | Meaning |
 |---|---:|---|
-| `extension_workspace` | `0.13.0` | Current extension/core/dbhealth source line. |
-| `server_workspace` | `0.13.0` | Current metrics/logs/traces server source line. |
+| `extension_workspace` | `0.14.0` | Current extension/core/dbhealth source line. |
+| `server_workspace` | `0.14.0` | Current metrics/logs/traces server source line. |
 | `extension_data_abi` | `1` | Stored/public telemetry data compatibility generation. |
 | `sql_surface_version` | `1` | Advertised public SQL inventory generation. |
-| `extension_minimum_server` | `0.13.0` | Oldest server accepted by the current extension document. |
+| `extension_minimum_server` | `0.14.0` | Oldest server accepted by the current extension document. |
 | `server_data_schema` | `1` | Additive `_timeless_schema_migrations` ledger generation. |
 | `server_required_data_abi` | `1` | Data ABI required by all current signal servers. |
-| `server_minimum_extension` | `0.13.0` | Oldest extension semantic version considered by current servers. |
+| `server_minimum_extension` | `0.14.0` | Oldest extension semantic version considered by current servers. |
 
 <!-- public-compatibility-versions:end -->
 
@@ -158,6 +158,20 @@ cannot open a remapped traces table. The handshake refuses a mixed
 0.12/0.11 pairing. See the
 [upgrade guide](UPGRADE.md#trace-layout-remap-in-0120).
 
+### Behavior changes on the 0.14 line
+
+- Metrics chunks written by the 0.14 extension use a new payload encoding:
+  timestamps on a fixed step are stored as their first value and step, and
+  values that are all exact decimals as integers. Older chunks stay
+  readable and move to the new encoding only as compaction rewrites them;
+  nothing is remapped.
+- Queries return the same rows.
+
+The data ABI is unchanged, but the change is one-way: a 0.13 or older
+extension cannot decode a chunk the 0.14 extension has written. The
+handshake refuses a mixed 0.14/0.13 pairing. See the
+[upgrade guide](UPGRADE.md#metrics-chunk-encoding-in-0140).
+
 ### Behavior changes on the 0.13 line
 
 - Logs and traces blocks written by the 0.13 extension store dictionary
@@ -176,9 +190,11 @@ handshake refuses a mixed 0.13/0.12 pairing. See the
 
 | Extension | Rust server | Verdict | Reason |
 |---|---|---|---|
-| current `0.13.x` | matching current `0.13.x` | supported when the full capability preflight passes | Both sides require data ABI 1 and the same release floor. |
-| tagged `0.4.x`–`0.12.x` | current `0.13.x` server | unsupported | The current servers declare a `0.13.0` extension floor: an older extension cannot decode a block the 0.13 extension has written. |
-| `0.13.x` | tagged `0.3.x`–`0.12.x` server | unsupported | The current extension declares a `0.13.0` server floor; an older server cannot prove it understands the current API/resource contract. |
+| current `0.14.x` | matching current `0.14.x` | supported when the full capability preflight passes | Both sides require data ABI 1 and the same release floor. |
+| tagged `0.4.x`–`0.13.x` | current `0.14.x` server | unsupported | The current servers declare a `0.14.0` extension floor: an older extension cannot decode a metrics chunk the 0.14 extension has written. |
+| `0.14.x` | tagged `0.3.x`–`0.13.x` server | unsupported | The current extension declares a `0.14.0` server floor; an older server cannot prove it understands the current API/resource contract. |
+| tagged `0.4.x`–`0.12.x` | `0.13.x` server | unsupported | The 0.13 servers declare a `0.13.0` extension floor: an older extension cannot decode a block the 0.13 extension has written. |
+| `0.13.x` | tagged `0.3.x`–`0.12.x` server | unsupported | The 0.13 extension declares a `0.13.0` server floor; an older server cannot prove it understands the current API/resource contract. |
 | tagged `0.4.x`–`0.11.x` | `0.12.x` server | unsupported | The 0.12 servers declare a `0.12.0` extension floor: an older extension cannot open a traces table the 0.12 extension has remapped. |
 | `0.12.x` | tagged `0.3.x`–`0.11.x` server | unsupported | The 0.12 extension declares a `0.12.0` server floor; an older server cannot prove it understands the current API/resource contract. |
 | `0.11.10` or older | `0.11.11` server | supported | The 0.11.11 extension fix is absent: table-valued functions take up to 7 µs longer per call to resolve their table. The server does not depend on it. |
@@ -226,6 +242,10 @@ Within data ABI 1:
 - trace duration extrema are additive private metadata: legacy blocks without
   a metadata row decode exactly, current writers publish both bounds atomically,
   and public optimize backfills them without changing the stored span payload;
+- the 0.14 metrics chunk encoding (a form byte before each column:
+  regular-step timestamps and exact-decimal values) is a new private chunk
+  encoding id; every earlier chunk encoding still decodes, and the 0.14
+  floors keep an older reader from meeting a chunk in the new encoding;
 - the 0.13 string-column encodings (narrow dictionary codes and presence
   bytes before shredded-key bitmaps) are new private codec choices inside
   existing block codecs; every earlier encoding still decodes, and the 0.13

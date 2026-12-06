@@ -324,6 +324,23 @@ An older extension cannot read a remapped table, and the 0.12 handshake
 refuses a 0.11 partner: upgrade the extension and servers together. To roll
 back, restore the backup taken in step 2.
 
+## Metrics chunk encoding in 0.14.0
+
+Metrics chunks use a new payload encoding. Timestamps on a fixed scrape
+step are stored as their first value and the step, and values that are all
+exact decimals (`12.5`, `1024`) are stored as integers. How much this saves
+depends on the data: about 5% to 11% on demo data with fixed-step
+timestamps and one-decimal gauges, nothing on jittered timestamps or
+full-precision floats. Queries return the same rows.
+
+No upgrade step is needed. Existing chunks stay readable, and they move to
+the new encoding only as compaction rewrites them.
+
+The change is one-way: a 0.13 or older extension cannot decode a chunk the
+0.14 extension has written, and the 0.14 handshake refuses a 0.13 partner.
+Upgrade the extension and servers together. To roll back, restore the backup
+taken in step 2.
+
 ## Block encodings in 0.13.0
 
 Logs and traces blocks use smaller string-column encodings: dictionary
