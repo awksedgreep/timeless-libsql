@@ -317,7 +317,7 @@ SELECT 'chunks_post', COUNT(*) FROM metrics_chunks;
 SELECT 'rows_post', name, ts, value FROM metrics ORDER BY ts;
 BEGIN;
 INSERT INTO metrics(metrics) VALUES ('compact');
-SELECT 'compact_in_txn', COUNT(*) FILTER (WHERE encoding = 0) FROM metrics_chunks;
+SELECT 'compact_in_txn', COUNT(*) FILTER (WHERE encoding = 3) FROM metrics_chunks;
 ROLLBACK;
 SELECT 'compact_post',
   (SELECT COUNT(*) FILTER (WHERE encoding = 1) FROM metrics_chunks),
