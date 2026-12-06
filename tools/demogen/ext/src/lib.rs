@@ -161,11 +161,19 @@ fn dispatch(ctx: &Context) -> std::result::Result<String, String> {
             seed_cmd(&conn, &profile_name, seed, targets.as_deref())
         }
         "tick" => {
-            let secs: i64 = if ctx.len() > 1 { ctx.get(1).map_err(|e| e.to_string())? } else { 15 };
+            let secs: i64 = if ctx.len() > 1 {
+                ctx.get(1).map_err(|e| e.to_string())?
+            } else {
+                15
+            };
             tick_cmd(&conn, secs.clamp(1, 3600))
         }
         "follow" => {
-            let secs: i64 = if ctx.len() > 1 { ctx.get(1).map_err(|e| e.to_string())? } else { 60 };
+            let secs: i64 = if ctx.len() > 1 {
+                ctx.get(1).map_err(|e| e.to_string())?
+            } else {
+                60
+            };
             follow_cmd(&conn, secs.clamp(1, 86_400))
         }
         "report" => report_cmd(&conn),
@@ -195,14 +203,18 @@ struct DemoState {
 }
 
 fn ensure_state_table(conn: &Connection) -> std::result::Result<(), String> {
-    conn.execute_batch("CREATE TABLE IF NOT EXISTS demogen_state(key TEXT PRIMARY KEY, value TEXT);")
-        .map_err(|e| e.to_string())
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS demogen_state(key TEXT PRIMARY KEY, value TEXT);",
+    )
+    .map_err(|e| e.to_string())
 }
 
 fn load_state(conn: &Connection) -> std::result::Result<Option<DemoState>, String> {
     ensure_state_table(conn)?;
     let row: Option<String> = conn
-        .query_row("SELECT value FROM demogen_state WHERE key='v1'", [], |r| r.get(0))
+        .query_row("SELECT value FROM demogen_state WHERE key='v1'", [], |r| {
+            r.get(0)
+        })
         .optional()
         .map_err(|e| e.to_string())?;
     let Some(row) = row else { return Ok(None) };
@@ -210,11 +222,21 @@ fn load_state(conn: &Connection) -> std::result::Result<Option<DemoState>, Strin
     // integers, and names are not integers. A database seeded before this
     // existed has no row and falls back to the original hardcoded names.
     let names: Option<String> = conn
-        .query_row("SELECT value FROM demogen_state WHERE key='tables'", [], |r| r.get(0))
+        .query_row(
+            "SELECT value FROM demogen_state WHERE key='tables'",
+            [],
+            |r| r.get(0),
+        )
         .optional()
         .map_err(|e| e.to_string())?;
-    let tables = names.as_deref().map(Tables::parse).unwrap_or_else(Tables::defaults);
-    let v: Vec<i64> = row.split_whitespace().filter_map(|t| t.parse().ok()).collect();
+    let tables = names
+        .as_deref()
+        .map(Tables::parse)
+        .unwrap_or_else(Tables::defaults);
+    let v: Vec<i64> = row
+        .split_whitespace()
+        .filter_map(|t| t.parse().ok())
+        .collect();
     // 12 fields was the pre-report layout; raw counters default to zero.
     if v.len() != 12 && v.len() != 15 {
         return Err("demogen_state is corrupt — remove the row or start a fresh db".into());
@@ -246,9 +268,21 @@ fn save_state(conn: &Connection, st: &DemoState) -> std::result::Result<(), Stri
     let c = &st.cfg;
     let value = format!(
         "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
-        c.seed, c.services, c.pods, c.paths, c.minutes, c.step_secs, c.logs, c.traces, c.end_ms,
-        st.steps_done, st.next_scrape_ms, st.last_ms,
-        st.metrics_raw, st.logs_raw, st.spans_raw
+        c.seed,
+        c.services,
+        c.pods,
+        c.paths,
+        c.minutes,
+        c.step_secs,
+        c.logs,
+        c.traces,
+        c.end_ms,
+        st.steps_done,
+        st.next_scrape_ms,
+        st.last_ms,
+        st.metrics_raw,
+        st.logs_raw,
+        st.spans_raw
     );
     conn.execute(
         "INSERT OR REPLACE INTO demogen_state(key, value) VALUES ('v1', ?1)",
@@ -268,7 +302,10 @@ fn save_state(conn: &Connection, st: &DemoState) -> std::result::Result<(), Stri
 // ---------------------------------------------------------------------------
 
 fn now_ms() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
 }
 
 fn fmt_count(n: usize) -> String {
@@ -399,9 +436,12 @@ fn resolve_tables(conn: &Connection) -> std::result::Result<Tables, String> {
 }
 
 fn command(conn: &Connection, table: &str, cmd: &str) -> std::result::Result<(), String> {
-    conn.execute(&format!("INSERT INTO {table}({table}) VALUES ('{cmd}')"), [])
-        .map(|_| ())
-        .map_err(|e| format!("{table} {cmd}: {e}"))
+    conn.execute(
+        &format!("INSERT INTO {table}({table}) VALUES ('{cmd}')"),
+        [],
+    )
+    .map(|_| ())
+    .map_err(|e| format!("{table} {cmd}: {e}"))
 }
 
 /// One integer counter from the public timeless_stats surface.
@@ -490,7 +530,10 @@ fn report_cmd(conn: &Connection) -> std::result::Result<String, String> {
 
 /// Flush every signal this database has, and only those.
 fn flush_all(conn: &Connection, tables: &Tables) -> std::result::Result<(), String> {
-    for t in [&tables.metrics, &tables.logs, &tables.spans].into_iter().flatten() {
+    for t in [&tables.metrics, &tables.logs, &tables.spans]
+        .into_iter()
+        .flatten()
+    {
         command(conn, t, "flush")?;
     }
     Ok(())
@@ -514,7 +557,9 @@ fn seed_cmd(
         );
     }
     let Some(spec) = profile(profile_name) else {
-        return Err(format!("unknown profile '{profile_name}' (small|medium|large)"));
+        return Err(format!(
+            "unknown profile '{profile_name}' (small|medium|large)"
+        ));
     };
     let tables = match targets {
         Some(list) => resolve_named(conn, list)?,
@@ -554,13 +599,23 @@ fn seed_cmd(
             Ok(())
         };
         traces_t = drive_traces(
-            &cfg, &incident, &mut rng, cfg.start_ms(), cfg.end_ms, cfg.traces,
-            &mut reservoir, &mut sink,
+            &cfg,
+            &incident,
+            &mut rng,
+            cfg.start_ms(),
+            cfg.end_ms,
+            cfg.traces,
+            &mut reservoir,
+            &mut sink,
         )?;
         drop(sink);
         drop(stmt);
         trace_secs = t0.elapsed().as_secs_f64();
-        eprintln!("\r  traces: {} spans in {:.1}s", fmt_count(traces_t.items), trace_secs);
+        eprintln!(
+            "\r  traces: {} spans in {:.1}s",
+            fmt_count(traces_t.items),
+            trace_secs
+        );
     }
 
     let mut logs_t = DriveTotals::default();
@@ -577,12 +632,23 @@ fn seed_cmd(
             Ok(())
         };
         logs_t = drive_logs(
-            &cfg, &incident, &mut rng, cfg.start_ms(), cfg.end_ms, cfg.logs, &reservoir, &mut sink,
+            &cfg,
+            &incident,
+            &mut rng,
+            cfg.start_ms(),
+            cfg.end_ms,
+            cfg.logs,
+            &reservoir,
+            &mut sink,
         )?;
         drop(sink);
         drop(stmt);
         log_secs = t1.elapsed().as_secs_f64();
-        eprintln!("\r  logs: {} entries in {:.1}s", fmt_count(logs_t.items), log_secs);
+        eprintln!(
+            "\r  logs: {} entries in {:.1}s",
+            fmt_count(logs_t.items),
+            log_secs
+        );
     }
 
     let step_ms = (cfg.step_secs * 1000) as i64;
@@ -601,13 +667,23 @@ fn seed_cmd(
             Ok(())
         };
         metrics_t = drive_metrics(
-            &cfg, &incident, &catalog, &mut states, 0, cfg.steps(),
-            &|i| start + i as i64 * step_ms, &mut sink,
+            &cfg,
+            &incident,
+            &catalog,
+            &mut states,
+            0,
+            cfg.steps(),
+            &|i| start + i as i64 * step_ms,
+            &mut sink,
         )?;
         drop(sink);
         drop(stmt);
         metric_secs = t2.elapsed().as_secs_f64();
-        eprintln!("\r  metrics: {} samples in {:.1}s", fmt_count(metrics_t.items), metric_secs);
+        eprintln!(
+            "\r  metrics: {} samples in {:.1}s",
+            fmt_count(metrics_t.items),
+            metric_secs
+        );
     }
 
     let tm = Instant::now();
@@ -707,7 +783,15 @@ fn open_session(conn: &Connection) -> std::result::Result<LiveSession, String> {
     let catalog = build_catalog(&cfg);
     let states = warm_states(&catalog, &cfg, &incident, st.steps_done);
     let rng = Rng::new(cfg.seed ^ st.last_ms as u64 ^ 0x11FE);
-    Ok(LiveSession { cfg, incident, catalog, states, reservoir: TraceReservoir::new(20_000), rng, st })
+    Ok(LiveSession {
+        cfg,
+        incident,
+        catalog,
+        states,
+        reservoir: TraceReservoir::new(20_000),
+        rng,
+        st,
+    })
 }
 
 /// Append fleet activity for (from_ms, to_ms]; returns (logs, spans, samples).
@@ -733,8 +817,14 @@ fn append_window(
             Ok(())
         };
         let t = drive_traces(
-            &s.cfg, &s.incident, &mut s.rng, from_ms, to_ms, n_traces,
-            &mut s.reservoir, &mut sink,
+            &s.cfg,
+            &s.incident,
+            &mut s.rng,
+            from_ms,
+            to_ms,
+            n_traces,
+            &mut s.reservoir,
+            &mut sink,
         )?;
         spans = t.items;
         s.st.spans_raw += t.raw_bytes;
@@ -752,7 +842,14 @@ fn append_window(
             Ok(())
         };
         let t = drive_logs(
-            &s.cfg, &s.incident, &mut s.rng, from_ms, to_ms, n_logs, &s.reservoir, &mut sink,
+            &s.cfg,
+            &s.incident,
+            &mut s.rng,
+            from_ms,
+            to_ms,
+            n_logs,
+            &s.reservoir,
+            &mut sink,
         )?;
         entries = t.items;
         s.st.logs_raw += t.raw_bytes;
@@ -772,7 +869,14 @@ fn append_window(
             Ok(())
         };
         let t = drive_metrics(
-            &s.cfg, &s.incident, &s.catalog, &mut s.states, step, 1, &|_| ts, &mut sink,
+            &s.cfg,
+            &s.incident,
+            &s.catalog,
+            &mut s.states,
+            step,
+            1,
+            &|_| ts,
+            &mut sink,
         )?;
         samples += t.items;
         s.st.metrics_raw += t.raw_bytes;

@@ -690,6 +690,7 @@ fn live(
 fn cheat_sheet(cfg: &Config, incident: &Incident) {
     let svc = cfg.service_name(incident.service);
     let (start, stop) = (cfg.start_ms(), cfg.end_ms);
+    let (start_s, stop_s) = (start.div_euclid(1000), stop.div_euclid(1000));
     println!(
         r#"
 Try these in `sqlite3 <db>` (after .load of the extension):
@@ -699,7 +700,7 @@ Try these in `sqlite3 <db>` (after .load of the extension):
 
   -- 1-minute average cpu for one pod of the incident service ({svc})
   SELECT ts, round(value,1) FROM timeless_window('metrics','cpu_usage_percent',
-    '{{"instance":"{svc}-000","mode":"user"}}', {start}, {stop}, 60000, 60000, 'avg');
+    '{{"instance":"{svc}-000","mode":"user"}}', {start_s}, {stop_s}, 60, 60, 'avg');
 
   -- error volume per service (indexed metadata columns)
   SELECT n FROM timeless_log_count('logs','{{"level":"error","service":"{svc}"}}',NULL,{start},{stop});

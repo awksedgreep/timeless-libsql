@@ -69,14 +69,15 @@ SCRIPT = [
     ("SELECT count(*) AS series FROM timeless_series('metrics');", 2.5),
     # The incident jumps out of a per-bucket error count. Log timestamps are
     # in the table's persisted unit (ms by default), so /1000 before
-    # 'unixepoch'; time-of-day alone keeps the ramp scannable.
+    # 'unixepoch'; time-of-day alone keeps the ramp scannable. Metrics are
+    # epoch seconds, so their range is scaled to the logs' milliseconds.
     (".print '-- bucket auth errors into 5-minute counts -- nobody told it "
      "when the incident was'", 0.4, 0),
     ("SELECT strftime('%H:%M', bucket_ts/1000, 'unixepoch') AS bucket, n "
      "FROM timeless_log_buckets('logs','level',"
      "'{\"service\":\"auth\",\"level\":\"error\"}',"
-     "(SELECT min(min_ts) FROM timeless_series('metrics')),"
-     "(SELECT max(max_ts) FROM timeless_series('metrics')), 300000);", 4.0),
+     "(SELECT min(min_ts) * 1000 FROM timeless_series('metrics')),"
+     "(SELECT max(max_ts) * 1000 + 999 FROM timeless_series('metrics')), 300000);", 4.0),
     (".print '-- indexed metadata columns read like an ordinary table'",
      0.4, 0),
     ("SELECT datetime(ts/1000,'unixepoch') AS time, message FROM logs "

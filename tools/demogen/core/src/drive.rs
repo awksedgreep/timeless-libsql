@@ -199,8 +199,10 @@ pub fn drive_logs(
 }
 
 /// Advance every series `n_steps` scrapes starting at absolute step
-/// `first_step` (timestamps come from `ts_of(step)`), pushing metric
-/// blobs grouped so each blob holds ~BLOB_METRIC_POINTS samples.
+/// `first_step` (timestamps come from `ts_of(step)`, in milliseconds),
+/// pushing metric blobs grouped so each blob holds ~BLOB_METRIC_POINTS
+/// samples. Samples are stored in whole epoch seconds, the metrics unit
+/// (docs/SQL_API_REFERENCE.md); the value model keeps millisecond time.
 /// `states` must be positioned at `first_step` (see `warm_states`).
 pub fn drive_metrics(
     cfg: &Config,
@@ -223,8 +225,9 @@ pub fn drive_metrics(
         points.clear();
         for (local, (spec, state)) in chunk.iter().zip(schunk.iter_mut()).enumerate() {
             for i in first_step..first_step + n_steps {
-                let ts = ts_of(i);
-                points.push((local as u32, ts, state.value(spec, cfg, incident, i, ts)));
+                let ts_ms = ts_of(i);
+                let value = state.value(spec, cfg, incident, i, ts_ms);
+                points.push((local as u32, ts_ms.div_euclid(1000), value));
             }
         }
         totals.items += points.len();

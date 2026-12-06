@@ -196,8 +196,8 @@ seeding a database path that already exists needs it.
 ## Notes
 
 - Load order: `libtimeless_ext` first, then `libtimeless_demogen`.
-- Timestamps: metrics and logs are unix **millis**, traces unix **nanos**,
-  matching `docs/SQL_API_REFERENCE.md`.
+- Timestamps: metrics are unix **seconds**, logs unix **millis**, traces
+  unix **nanos**, matching `docs/SQL_API_REFERENCE.md`.
 - The `ext/` crate must stay separate from the CLI crate: rusqlite's
   `loadable_extension` build (calls routed through the host's api-routines
   table, no SQLite linked) is incompatible with the CLI's `bundled` build.
