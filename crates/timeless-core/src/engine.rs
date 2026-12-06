@@ -36,6 +36,13 @@ const STALE_MARKER_BITS: u64 = 0x7ff0_0000_0000_0002;
 /// small chunks so narrow dashboard queries stay cheap.
 const COMPACT_MIN_AGE_SECS: i64 = 3600;
 
+/// Decoded chunk columns, reused from one chunk decode to the next.
+#[derive(Default)]
+struct DecodeScratch {
+    ts: Vec<i64>,
+    val: Vec<f64>,
+}
+
 /// Target size of one compressed metrics chunk. Size-tiered compaction may
 /// briefly plan up to 125% of this many input points so two half-full peers
 /// can converge instead of remaining stranded just above the target.
@@ -3536,8 +3543,9 @@ impl Engine {
                 total.saturating_add(meta.point_count as usize)
             });
             let mut points: Vec<(i64, f64)> = Vec::with_capacity(expected_points);
+            let mut scratch = DecodeScratch::default();
             let mut input_bytes = 0u64;
-            let mut decoded = Vec::with_capacity(group.sources.len());
+            let mut sources = Vec::with_capacity(group.sources.len());
             for (_, meta) in &group.sources {
                 let bytes = source_payloads
                     .next()
@@ -3545,12 +3553,15 @@ impl Engine {
                 input_bytes = input_bytes
                     .saturating_add(bytes.ts().len() as u64)
                     .saturating_add(bytes.val().len() as u64);
-                decoded.push((
-                    meta.write_sequence(),
-                    Self::decode_chunk_data(meta, &bytes, i64::MIN, i64::MAX)?,
-                ));
+                sources.push((meta, bytes));
             }
-            Self::join_in_write_order(&mut points, decoded);
+            Self::decode_in_write_order(
+                sources.iter().map(|(meta, bytes)| (*meta, bytes)),
+                i64::MIN,
+                i64::MAX,
+                &mut scratch,
+                &mut points,
+            )?;
             if points.is_empty() {
                 continue;
             }
@@ -4157,7 +4168,9 @@ impl Engine {
     }
 
     pub(crate) fn sort_and_dedupe_last_write(points: &mut Vec<(i64, f64)>) {
-        if points.len() < 2 {
+        // Already strictly increasing (one chunk, or chunks in time order):
+        // nothing to sort and no duplicate to drop.
+        if points.windows(2).all(|pair| pair[0].0 < pair[1].0) {
             return;
         }
         points.sort_by_key(|&(ts, _)| ts);
@@ -4346,6 +4359,7 @@ impl Engine {
         let mut result = Vec::with_capacity(series_ids.len());
         let buffered_points_considered = 0_u64;
         let mut returned_points = 0_u64;
+        let mut scratch = DecodeScratch::default();
         for (&series_id, chunks) in series_ids.iter().zip(matching) {
             // Pre-size from the chunk point counts: one allocation per
             // series instead of geometric regrowth across chunks.
@@ -4355,17 +4369,20 @@ impl Engine {
                     .map(|meta| meta.point_count as usize)
                     .sum::<usize>(),
             );
-            let mut decoded = Vec::with_capacity(chunks.len());
+            let mut sources = Vec::with_capacity(chunks.len());
             for meta in chunks {
                 let bytes = payloads
                     .next()
                     .ok_or_else(|| "batch chunk payload order underflow".to_string())?;
-                decoded.push((
-                    meta.write_sequence(),
-                    Self::decode_chunk_data(&meta, &bytes, t_start, t_end)?,
-                ));
+                sources.push((meta, bytes));
             }
-            Self::join_in_write_order(&mut points, decoded);
+            Self::decode_in_write_order(
+                sources.iter().map(|(meta, bytes)| (meta, bytes)),
+                t_start,
+                t_end,
+                &mut scratch,
+                &mut points,
+            )?;
 
             Self::sort_and_dedupe_last_write(&mut points);
             returned_points = returned_points.saturating_add(points.len() as u64);
@@ -4445,14 +4462,13 @@ impl Engine {
             ));
         }
         let mut results = Vec::new();
-        let mut decoded = Vec::with_capacity(matching.len());
-        for (meta, bytes) in matching.iter().zip(chunk_bytes.iter()) {
-            decoded.push((
-                meta.write_sequence(),
-                Self::decode_chunk_data(meta, bytes, t_start, t_end)?,
-            ));
-        }
-        Self::join_in_write_order(&mut results, decoded);
+        Self::decode_in_write_order(
+            matching.iter().zip(chunk_bytes.iter()),
+            t_start,
+            t_end,
+            &mut DecodeScratch::default(),
+            &mut results,
+        )?;
 
         Self::sort_and_dedupe_last_write(&mut results);
         Ok(results)
@@ -5478,19 +5494,23 @@ impl Engine {
         let mut returned_points = 0_u64;
         let mut series_samples = Vec::with_capacity(series_ids.len());
         let mut fold_work = 0_u64;
+        let mut scratch = DecodeScratch::default();
         for chunks in matching {
             let mut samples = Vec::new();
-            let mut decoded = Vec::with_capacity(chunks.len());
+            let mut sources = Vec::with_capacity(chunks.len());
             for meta in chunks {
                 let bytes = payloads
                     .next()
                     .ok_or_else(|| "batch chunk payload order underflow".to_string())?;
-                decoded.push((
-                    meta.write_sequence(),
-                    Self::decode_chunk_data(&meta, &bytes, range_start, stop)?,
-                ));
+                sources.push((meta, bytes));
             }
-            Self::join_in_write_order(&mut samples, decoded);
+            Self::decode_in_write_order(
+                sources.iter().map(|(meta, bytes)| (meta, bytes)),
+                range_start,
+                stop,
+                &mut scratch,
+                &mut samples,
+            )?;
             Self::sort_and_dedupe_last_write(&mut samples);
             fold_work = fold_work
                 .saturating_add(Self::window_walk_work(&samples, start, stop, step, window));
@@ -6664,26 +6684,54 @@ impl Engine {
         t_start: i64,
         t_end: i64,
     ) -> Result<Vec<(i64, f64)>, String> {
-        let (ts_data, val_data) = (bytes.ts(), bytes.val());
+        let mut out = Vec::new();
+        Self::decode_chunk_into(
+            meta,
+            bytes,
+            t_start,
+            t_end,
+            &mut DecodeScratch::default(),
+            &mut out,
+        )?;
+        Ok(out)
+    }
 
-        let (timestamps, values): (Vec<i64>, Vec<f64>) = if meta.encoding == ENC_RAW {
+    /// Decode one chunk's points within `[t_start, t_end]`, appending them to
+    /// `out`. `scratch` holds the decoded columns between calls, so a caller
+    /// decoding many chunks allocates them once.
+    fn decode_chunk_into(
+        meta: &ChunkMeta,
+        bytes: &ChunkBytes,
+        t_start: i64,
+        t_end: i64,
+        scratch: &mut DecodeScratch,
+        out: &mut Vec<(i64, f64)>,
+    ) -> Result<(), String> {
+        let (ts_data, val_data) = (bytes.ts(), bytes.val());
+        let DecodeScratch {
+            ts: timestamps,
+            val: values,
+        } = scratch;
+        if meta.encoding == ENC_RAW {
             if ts_data.len() % 8 != 0 || val_data.len() % 8 != 0 {
                 return Err(format!("raw payload misaligned in {:?}", meta.loc));
             }
-            (
+            timestamps.clear();
+            timestamps.extend(
                 ts_data
                     .as_chunks::<8>()
                     .0
                     .iter()
-                    .map(|b| i64::from_be_bytes(*b))
-                    .collect(),
+                    .map(|b| i64::from_be_bytes(*b)),
+            );
+            values.clear();
+            values.extend(
                 val_data
                     .as_chunks::<8>()
                     .0
                     .iter()
-                    .map(|b| f64::from_be_bytes(*b))
-                    .collect(),
-            )
+                    .map(|b| f64::from_be_bytes(*b)),
+            );
         } else {
             // Bounded by the index's point count (checked below): a
             // corrupt payload cannot drive the allocation, and a payload
@@ -6698,11 +6746,9 @@ impl Engine {
                     timeless_codec::MAX_BLOCK_ENTRIES
                 ));
             }
-            (
-                timeless_codec::pco_decompress_capped(ts_data, n, "chunk timestamps")?,
-                timeless_codec::pco_decompress_capped(val_data, n, "chunk values")?,
-            )
-        };
+            timeless_codec::pco_decompress_capped_into(ts_data, n, "chunk timestamps", timestamps)?;
+            timeless_codec::pco_decompress_capped_into(val_data, n, "chunk values", values)?;
+        }
         if timestamps.len() != values.len() {
             return Err(format!(
                 "timestamp/value length mismatch in {:?}: {} vs {}",
@@ -6719,14 +6765,34 @@ impl Engine {
                 meta.loc
             ));
         }
+        out.reserve(timestamps.len());
+        out.extend(
+            timestamps
+                .iter()
+                .zip(values.iter())
+                .filter(|(ts, _)| **ts >= t_start && **ts <= t_end)
+                .map(|(ts, value)| (*ts, *value)),
+        );
+        Ok(())
+    }
 
-        let mut results = Vec::new();
-        for i in 0..timestamps.len() {
-            if timestamps[i] >= t_start && timestamps[i] <= t_end {
-                results.push((timestamps[i], values[i]));
-            }
+    /// Decode a series' chunks into `out` in write order: the order
+    /// [`Self::sort_and_dedupe_last_write`] needs so the last write for a
+    /// timestamp wins. Same result as decoding each chunk and calling
+    /// [`Self::join_in_write_order`], without a vector per chunk.
+    fn decode_in_write_order<'a>(
+        chunks: impl IntoIterator<Item = (&'a ChunkMeta, &'a ChunkBytes)>,
+        t_start: i64,
+        t_end: i64,
+        scratch: &mut DecodeScratch,
+        out: &mut Vec<(i64, f64)>,
+    ) -> Result<(), String> {
+        let mut chunks: Vec<(&ChunkMeta, &ChunkBytes)> = chunks.into_iter().collect();
+        chunks.sort_by_key(|(meta, _)| meta.write_sequence());
+        for (meta, bytes) in chunks {
+            Self::decode_chunk_into(meta, bytes, t_start, t_end, scratch, out)?;
         }
-        Ok(results)
+        Ok(())
     }
 
     // ── Retention ────────────────────────────────────────────────────

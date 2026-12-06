@@ -434,6 +434,28 @@ pub fn pco_decompress_capped<T: pco::data_types::Number>(
     Ok(out)
 }
 
+/// [`pco_decompress_capped`] into a caller's buffer, which is resized to
+/// exactly `n` values: a caller decoding many columns in a row reuses one
+/// allocation instead of making one per column.
+pub fn pco_decompress_capped_into<T: pco::data_types::Number>(
+    bytes: &[u8],
+    n: usize,
+    what: &str,
+    out: &mut Vec<T>,
+) -> Result<(), String> {
+    out.clear();
+    out.resize(n, T::default());
+    let progress = pco::standalone::simple_decompress_into(bytes, out)
+        .map_err(|e| format!("pco decompress of {what} failed: {e}"))?;
+    if !progress.finished || progress.n_processed != n {
+        return Err(format!(
+            "pco decompress of {what}: stream holds {} values, expected {n}",
+            progress.n_processed
+        ));
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // i64 columns (timestamps, durations, any integer column)
 // ---------------------------------------------------------------------------
