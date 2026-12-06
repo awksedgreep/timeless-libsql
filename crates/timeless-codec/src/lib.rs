@@ -86,6 +86,12 @@ pub const ENC_U8_RLE: u8 = 7;
 pub const ENC_U8_ZSTD: u8 = 8;
 /// fixed-width byte groups: plain zstd.
 pub const ENC_FIXED_ZSTD: u8 = 9;
+/// str: sorted-unique dictionary (zstd) + codes 1, 2 or 4 bytes wide
+/// (the dictionary's size decides), either one per row or run-length
+/// encoded as (varint run, code), whichever compresses smaller; then
+/// zstd. The [`ENC_STR_DICT`] successor: its u32 (run, code) pairs cost
+/// eight bytes a row before zstd on unsorted columns.
+pub const ENC_STR_DICT_NARROW: u8 = 10;
 
 /// Adaptive-selection sample cap: strategies are auditioned on the
 /// first min(len, 65536) values. 64Ki is enough for the size ranking
@@ -657,10 +663,10 @@ const DICT_MAX_RATIO_DEN: usize = 8;
 /// HashSet pass — no trial encodes needed; the ratio predicts the
 /// winner reliably because the two strategies degenerate in opposite
 /// directions):
-///   ratio ≤ 1/8  → ENC_STR_DICT: sorted unique table (zstd), u32
-///                  codes per row, codes RLE'd then zstd. Sorted rows
-///                  (the engines sort by level/status, and runs of one
-///                  service arrive together) make the RLE collapse.
+///   ratio ≤ 1/8  → ENC_STR_DICT_NARROW: sorted unique table (zstd),
+///                  narrow codes per row, run-length encoded when that
+///                  is smaller (sorted rows, whole blocks of one
+///                  service), then zstd.
 ///   otherwise    → ENC_STR_ZSTD: u32-len-prefixed concat, zstd — the
 ///                  codec-2 message format verbatim.
 pub fn encode_str<'a, I>(strs: I, n: usize, zstd_level: i32) -> Result<ColumnEnc, String>
@@ -714,30 +720,11 @@ where
         }
         let dict_zstd = zstd_compress(&dict_blob, zstd_level)?;
 
-        // Codes, RLE'd: (u32 run_len, u32 code) pairs, then zstd. The
-        // RLE handles the sorted-input case (whole blocks of one
-        // service = one pair); zstd mops up whatever repetition the
-        // RLE missed on shuffled input.
-        let mut rle = Vec::new();
-        let mut iter = strs.iter().map(|s| table[s]);
-        let mut cur = iter.next().unwrap(); // n > 0 checked above
-        let mut run: u32 = 1;
-        for code in iter {
-            if code == cur && run < u32::MAX {
-                run += 1;
-            } else {
-                rle.extend_from_slice(&run.to_le_bytes());
-                rle.extend_from_slice(&cur.to_le_bytes());
-                cur = code;
-                run = 1;
-            }
-        }
-        rle.extend_from_slice(&run.to_le_bytes());
-        rle.extend_from_slice(&cur.to_le_bytes());
-        let codes_zstd = zstd_compress(&rle, zstd_level)?;
+        let codes: Vec<u32> = strs.iter().map(|s| table[s]).collect();
+        let codes_zstd = encode_narrow_codes(&codes, table.len(), zstd_level)?;
 
-        // Payload: [u32 dict_count][u32 dict_zstd_len][dict_zstd][codes_zstd].
-        // codes_zstd runs to the end of the payload — its length is
+        // Payload: [u32 dict_count][u32 dict_zstd_len][dict_zstd][codes].
+        // The codes run to the end of the payload — their length is
         // implied by the frame, no second length field needed.
         let mut payload = Vec::with_capacity(8 + dict_zstd.len() + codes_zstd.len());
         payload.extend_from_slice(
@@ -748,7 +735,7 @@ where
         payload.extend_from_slice(&dict_zstd);
         payload.extend_from_slice(&codes_zstd);
         Ok(ColumnEnc {
-            encoding: ENC_STR_DICT,
+            encoding: ENC_STR_DICT_NARROW,
             payload,
         })
     } else {
@@ -766,6 +753,201 @@ where
             payload: zstd_compress(&concat, zstd_level)?,
         })
     }
+}
+
+/// The narrow code stream of [`ENC_STR_DICT_NARROW`]:
+/// `[u8 width][u8 rle][zstd(codes)]`, width the bytes per code (1, 2 or
+/// 4), rle 1 for (varint run, code) pairs and 0 for one code per row.
+fn encode_narrow_codes(codes: &[u32], dict_len: usize, zstd_level: i32) -> Result<Vec<u8>, String> {
+    let width: usize = match dict_len {
+        0..=256 => 1,
+        257..=65_536 => 2,
+        _ => 4,
+    };
+    let push_code = |out: &mut Vec<u8>, code: u32| {
+        out.extend_from_slice(&code.to_le_bytes()[..width]);
+    };
+    let mut plain = Vec::with_capacity(codes.len() * width);
+    for &code in codes {
+        push_code(&mut plain, code);
+    }
+    let mut rle = Vec::new();
+    let mut runs = 0usize;
+    let mut index = 0usize;
+    while index < codes.len() {
+        let code = codes[index];
+        let run = codes[index..].iter().take_while(|&&c| c == code).count();
+        let mut value = run as u64;
+        while value >= 0x80 {
+            rle.push((value as u8) | 0x80);
+            value >>= 7;
+        }
+        rle.push(value as u8);
+        push_code(&mut rle, code);
+        runs += 1;
+        index += run;
+    }
+    let plain_zstd = zstd_compress(&plain, zstd_level)?;
+    // Unsorted columns are almost all runs of one: skip the second
+    // compression when RLE cannot win.
+    let (flag, body) = if runs * 2 <= codes.len() {
+        let rle_zstd = zstd_compress(&rle, zstd_level)?;
+        if rle_zstd.len() < plain_zstd.len() {
+            (1u8, rle_zstd)
+        } else {
+            (0u8, plain_zstd)
+        }
+    } else {
+        (0u8, plain_zstd)
+    };
+    let mut out = Vec::with_capacity(2 + body.len());
+    out.push(width as u8);
+    out.push(flag);
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
+/// A dictionary-encoded string column, read and validated: the
+/// dictionary's raw bytes (u32-len-prefixed entries), its entry count,
+/// and the rows as (run, code) pairs that sum to exactly `n`, every code
+/// in range. Shared by every reader of [`ENC_STR_DICT`] and
+/// [`ENC_STR_DICT_NARROW`] columns.
+pub struct DictColumn {
+    pub dict_raw: Vec<u8>,
+    pub dict_count: usize,
+    pub runs: Vec<(usize, usize)>,
+}
+
+/// Read a dictionary column's payload (`enc` is its frame's encoding).
+pub fn read_dict_column(enc: u8, payload: &[u8], n: usize) -> Result<DictColumn, String> {
+    let mut r = Reader::new(payload);
+    let dict_count = r.u32("dict count")? as usize;
+    let dict_zstd_len = r.u32("dict zstd length")? as usize;
+    let dict_zstd = r.take(dict_zstd_len, "dict bytes")?;
+    let dict_raw = zstd_decompress_capped(dict_zstd, "string dictionary", DECOMPRESS_MAX_BYTES)?;
+    validate_minimum_encoded_len(
+        dict_count,
+        size_of::<u32>(),
+        dict_raw.len(),
+        "string dictionary",
+    )?;
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut expanded = 0usize;
+    let mut push = |run: usize, code: usize, runs: &mut Vec<(usize, usize)>| {
+        if code >= dict_count {
+            return Err(format!(
+                "string column: code {code} out of range (dict has {dict_count})"
+            ));
+        }
+        if run == 0 || expanded.checked_add(run).is_none_or(|total| total > n) {
+            return Err(format!(
+                "string column: RLE runs sum past expected count {n}"
+            ));
+        }
+        expanded += run;
+        runs.push((run, code));
+        Ok(())
+    };
+    match enc {
+        ENC_STR_DICT => {
+            let codes_zstd = r.take(r.remaining(), "code bytes")?;
+            let codes_raw =
+                zstd_decompress_capped(codes_zstd, "string codes", DECOMPRESS_MAX_BYTES)?;
+            if codes_raw.len() % 8 != 0 {
+                return Err("string column: RLE stream is not (u32,u32) pairs".into());
+            }
+            for pair in codes_raw.as_chunks::<8>().0 {
+                let run = u32::from_le_bytes(pair[0..4].try_into().unwrap()) as usize;
+                let code = u32::from_le_bytes(pair[4..8].try_into().unwrap()) as usize;
+                push(run, code, &mut runs)?;
+            }
+        }
+        ENC_STR_DICT_NARROW => {
+            let width = r.u8("code width")? as usize;
+            if !matches!(width, 1 | 2 | 4) {
+                return Err(format!(
+                    "string column: code width {width} is not 1, 2 or 4"
+                ));
+            }
+            let rle = r.u8("code layout")?;
+            let codes_zstd = r.take(r.remaining(), "code bytes")?;
+            let codes_raw =
+                zstd_decompress_capped(codes_zstd, "string codes", DECOMPRESS_MAX_BYTES)?;
+            let code_at = |bytes: &[u8]| {
+                let mut buf = [0u8; 4];
+                buf[..width].copy_from_slice(bytes);
+                u32::from_le_bytes(buf) as usize
+            };
+            match rle {
+                0 => {
+                    if codes_raw.len() != n.saturating_mul(width) {
+                        return Err(format!(
+                            "string column: {} code bytes for {n} rows of width {width}",
+                            codes_raw.len()
+                        ));
+                    }
+                    runs.reserve(n.min(1 << 20));
+                    for chunk in codes_raw.chunks_exact(width) {
+                        push(1, code_at(chunk), &mut runs)?;
+                    }
+                }
+                1 => {
+                    let mut cr = Reader::new(&codes_raw);
+                    while cr.remaining() > 0 {
+                        let mut run = 0u64;
+                        let mut shift = 0u32;
+                        loop {
+                            let byte = cr.u8("run length")?;
+                            if shift > 63 {
+                                return Err("string column: run length overflows".into());
+                            }
+                            run |= u64::from(byte & 0x7f) << shift;
+                            if byte & 0x80 == 0 {
+                                break;
+                            }
+                            shift += 7;
+                        }
+                        let code = code_at(cr.take(width, "code")?);
+                        push(usize::try_from(run).unwrap_or(usize::MAX), code, &mut runs)?;
+                    }
+                }
+                other => return Err(format!("string column: unknown code layout {other}")),
+            }
+        }
+        other => {
+            return Err(format!(
+                "string column: encoding {other} is not a dictionary"
+            ))
+        }
+    }
+    if expanded != n {
+        return Err(format!(
+            "string column: RLE expanded to {expanded} values, expected {n}"
+        ));
+    }
+    Ok(DictColumn {
+        dict_raw,
+        dict_count,
+        runs,
+    })
+}
+
+/// The dictionary entries of a [`DictColumn`], as owned strings.
+fn dict_strings(column: &DictColumn) -> Result<Vec<String>, String> {
+    let mut dr = Reader::new(&column.dict_raw);
+    let mut dict: Vec<String> = Vec::new();
+    reserve_decoded(&mut dict, column.dict_count, "string dictionary")?;
+    for i in 0..column.dict_count {
+        let len = dr.u32("dict entry length")? as usize;
+        let b = dr.take(len, "dict entry bytes")?;
+        let s = std::str::from_utf8(b)
+            .map_err(|_| format!("string column: dict entry {i} is not valid UTF-8"))?;
+        dict.push(s.to_owned());
+    }
+    if dr.remaining() != 0 {
+        return Err("string column: trailing bytes in dictionary".into());
+    }
+    Ok(dict)
 }
 
 /// Decode a string column (framed bytes) back to exactly `n` strings.
@@ -790,70 +972,12 @@ pub fn decode_str(bytes: &[u8], n: usize) -> Result<Vec<String>, String> {
             }
             Ok(out)
         }
-        ENC_STR_DICT => {
-            let mut r = Reader::new(payload);
-            let dict_count = r.u32("dict count")? as usize;
-            let dict_zstd_len = r.u32("dict zstd length")? as usize;
-            let dict_zstd = r.take(dict_zstd_len, "dict bytes")?;
-            let codes_zstd = r.take(r.remaining(), "code bytes")?;
-
-            // Dictionary table.
-            let dict_raw =
-                zstd_decompress_capped(dict_zstd, "string dictionary", DECOMPRESS_MAX_BYTES)?;
-            let mut dr = Reader::new(&dict_raw);
-            validate_minimum_encoded_len(
-                dict_count,
-                size_of::<u32>(),
-                dict_raw.len(),
-                "string dictionary",
-            )?;
-            let mut dict: Vec<String> = Vec::new();
-            reserve_decoded(&mut dict, dict_count, "string dictionary")?;
-            for i in 0..dict_count {
-                let len = dr.u32("dict entry length")? as usize;
-                let b = dr.take(len, "dict entry bytes")?;
-                let s = std::str::from_utf8(b)
-                    .map_err(|_| format!("string column: dict entry {i} is not valid UTF-8"))?;
-                dict.push(s.to_owned());
-            }
-            if dr.remaining() != 0 {
-                return Err("string column: trailing bytes in dictionary".into());
-            }
-
-            // RLE codes. Total is validated INCREMENTALLY against n so a
-            // corrupt run length can't drive a huge allocation.
-            let codes_raw =
-                zstd_decompress_capped(codes_zstd, "string codes", DECOMPRESS_MAX_BYTES)?;
-            if codes_raw.len() % 8 != 0 {
-                return Err("string column: RLE stream is not (u32,u32) pairs".into());
-            }
-            let mut expanded = 0usize;
-            for pair in codes_raw.as_chunks::<8>().0 {
-                let run = u32::from_le_bytes(pair[0..4].try_into().unwrap()) as usize;
-                let code = u32::from_le_bytes(pair[4..8].try_into().unwrap()) as usize;
-                if code >= dict.len() {
-                    return Err(format!(
-                        "string column: code {code} out of range (dict has {})",
-                        dict.len()
-                    ));
-                }
-                if run == 0 || expanded.checked_add(run).is_none_or(|total| total > n) {
-                    return Err(format!(
-                        "string column: RLE runs sum past expected count {n}"
-                    ));
-                }
-                expanded += run;
-            }
-            if expanded != n {
-                return Err(format!(
-                    "string column: RLE expanded to {expanded} values, expected {n}"
-                ));
-            }
+        ENC_STR_DICT | ENC_STR_DICT_NARROW => {
+            let column = read_dict_column(enc, payload, n)?;
+            let dict = dict_strings(&column)?;
             let mut out = Vec::new();
             reserve_decoded(&mut out, n, "string column")?;
-            for pair in codes_raw.as_chunks::<8>().0 {
-                let run = u32::from_le_bytes(pair[0..4].try_into().unwrap()) as usize;
-                let code = u32::from_le_bytes(pair[4..8].try_into().unwrap()) as usize;
+            for &(run, code) in &column.runs {
                 for _ in 0..run {
                     out.push(dict[code].clone());
                 }
@@ -901,68 +1025,18 @@ pub fn decode_str_selected(
                 return Err("string column: trailing bytes after last string".into());
             }
         }
-        ENC_STR_DICT => {
-            let mut reader = Reader::new(payload);
-            let dict_count = reader.u32("dict count")? as usize;
-            let dict_zstd_len = reader.u32("dict zstd length")? as usize;
-            let dict_zstd = reader.take(dict_zstd_len, "dict bytes")?;
-            let codes_zstd = reader.take(reader.remaining(), "code bytes")?;
-
-            let dict_raw =
-                zstd_decompress_capped(dict_zstd, "string dictionary", DECOMPRESS_MAX_BYTES)?;
-            let mut dict_reader = Reader::new(&dict_raw);
-            validate_minimum_encoded_len(
-                dict_count,
-                size_of::<u32>(),
-                dict_raw.len(),
-                "string dictionary",
-            )?;
-            let mut dict = Vec::new();
-            reserve_decoded(&mut dict, dict_count, "string dictionary")?;
-            for index in 0..dict_count {
-                let len = dict_reader.u32("dict entry length")? as usize;
-                let value = dict_reader.take(len, "dict entry bytes")?;
-                let value = std::str::from_utf8(value)
-                    .map_err(|_| format!("string column: dict entry {index} is not valid UTF-8"))?;
-                dict.push(value.to_owned());
-            }
-            if dict_reader.remaining() != 0 {
-                return Err("string column: trailing bytes in dictionary".into());
-            }
-
-            let codes_raw =
-                zstd_decompress_capped(codes_zstd, "string codes", DECOMPRESS_MAX_BYTES)?;
-            if codes_raw.len() % 8 != 0 {
-                return Err("string column: RLE stream is not (u32,u32) pairs".into());
-            }
+        ENC_STR_DICT | ENC_STR_DICT_NARROW => {
+            let column = read_dict_column(enc, payload, n)?;
+            let dict = dict_strings(&column)?;
             let mut row = 0usize;
             let mut selected_pos = 0usize;
-            for pair in codes_raw.as_chunks::<8>().0 {
-                let run = u32::from_le_bytes(pair[0..4].try_into().unwrap()) as usize;
-                let code = u32::from_le_bytes(pair[4..8].try_into().unwrap()) as usize;
-                if code >= dict.len() {
-                    return Err(format!(
-                        "string column: code {code} out of range (dict has {})",
-                        dict.len()
-                    ));
-                }
-                if run == 0 || row.checked_add(run).is_none_or(|end| end > n) {
-                    return Err(format!(
-                        "string column: RLE runs sum past expected count {n}"
-                    ));
-                }
+            for &(run, code) in &column.runs {
                 let end = row + run;
                 while selected.get(selected_pos).is_some_and(|index| *index < end) {
-                    debug_assert!(selected[selected_pos] >= row);
                     out.push(dict[code].clone());
                     selected_pos += 1;
                 }
                 row = end;
-            }
-            if row != n {
-                return Err(format!(
-                    "string column: RLE expanded to {row} values, expected {n}"
-                ));
             }
         }
         other => return Err(format!("string column: unknown encoding id {other}")),
@@ -1234,7 +1308,103 @@ mod tests {
     fn str_dictionary_fires_on_low_cardinality() {
         // 3 distinct over 3000 rows = ratio 0.001 → dictionary.
         let services: Vec<&str> = (0..3000).map(|i| ["api", "web", "auth"][i % 3]).collect();
-        rt_str(&services, Some(ENC_STR_DICT));
+        rt_str(&services, Some(ENC_STR_DICT_NARROW));
+    }
+
+    /// The code width follows the dictionary size, and sorted input takes
+    /// the run-length layout; every shape round-trips, selected rows too.
+    #[test]
+    fn narrow_dictionary_widths_and_layouts_round_trip() {
+        // Width 4 needs more than 64Ki distinct values while the 64Ki-row
+        // sample stays under the 1/8 distinct ratio: runs of eight.
+        let cases: Vec<(Vec<String>, u8, Option<u8>)> = vec![
+            (
+                (0..3000).map(|i| format!("s{}", i % 3)).collect(),
+                1,
+                Some(0),
+            ),
+            (
+                (0..3000).map(|i| format!("s{}", i / 1000)).collect(),
+                1,
+                Some(1),
+            ),
+            (
+                (0..9000).map(|i| format!("v{}", i % 1000)).collect(),
+                2,
+                Some(0),
+            ),
+            (
+                (0..800_000).map(|i| format!("v{}", i / 8)).collect(),
+                4,
+                None,
+            ),
+        ];
+        for (values, width, rle) in cases {
+            let refs: Vec<&str> = values.iter().map(String::as_str).collect();
+            let enc = encode_str(refs.iter().copied(), refs.len(), LVL).unwrap();
+            assert_eq!(enc.encoding, ENC_STR_DICT_NARROW);
+            let dict_zstd_len = u32::from_le_bytes(enc.payload[4..8].try_into().unwrap()) as usize;
+            assert_eq!(enc.payload[8 + dict_zstd_len], width, "width");
+            if let Some(rle) = rle {
+                assert_eq!(enc.payload[9 + dict_zstd_len], rle, "layout");
+            }
+            let bytes = enc.to_bytes().unwrap();
+            assert_eq!(decode_str(&bytes, refs.len()).unwrap(), refs);
+            let selected = [0, refs.len() / 2, refs.len() - 1];
+            let picked = decode_str_selected(&bytes, refs.len(), &selected).unwrap();
+            assert_eq!(picked, selected.map(|i| refs[i].to_owned()));
+        }
+    }
+
+    /// Columns written before the narrow codes (u32 run/code pairs) still
+    /// decode.
+    #[test]
+    fn legacy_u32_pair_dictionary_still_decodes() {
+        let dict = ["api", "auth", "web"];
+        let mut blob = Vec::new();
+        for d in dict {
+            blob.extend_from_slice(&(d.len() as u32).to_le_bytes());
+            blob.extend_from_slice(d.as_bytes());
+        }
+        let dict_zstd = zstd_compress(&blob, LVL).unwrap();
+        let mut pairs = Vec::new();
+        for (run, code) in [(2u32, 0u32), (1, 2), (3, 1)] {
+            pairs.extend_from_slice(&run.to_le_bytes());
+            pairs.extend_from_slice(&code.to_le_bytes());
+        }
+        let mut payload = (dict.len() as u32).to_le_bytes().to_vec();
+        payload.extend_from_slice(&(dict_zstd.len() as u32).to_le_bytes());
+        payload.extend_from_slice(&dict_zstd);
+        payload.extend_from_slice(&zstd_compress(&pairs, LVL).unwrap());
+        let bytes = ColumnEnc {
+            encoding: ENC_STR_DICT,
+            payload,
+        }
+        .to_bytes()
+        .unwrap();
+        let want = ["api", "api", "web", "auth", "auth", "auth"];
+        assert_eq!(decode_str(&bytes, 6).unwrap(), want);
+        assert_eq!(
+            decode_str_selected(&bytes, 6, &[1, 2, 5]).unwrap(),
+            ["api", "web", "auth"]
+        );
+        assert!(decode_str(&bytes, 5).is_err());
+    }
+
+    /// A narrow code stream that disagrees with its header is an error.
+    #[test]
+    fn narrow_dictionary_rejects_corrupt_codes() {
+        let values: Vec<&str> = (0..3000).map(|i| ["api", "web", "auth"][i % 3]).collect();
+        let enc = encode_str(values.iter().copied(), values.len(), LVL).unwrap();
+        let dict_zstd_len = u32::from_le_bytes(enc.payload[4..8].try_into().unwrap()) as usize;
+        let mut bad_width = enc.clone();
+        bad_width.payload[8 + dict_zstd_len] = 3;
+        let mut bad_layout = enc.clone();
+        bad_layout.payload[9 + dict_zstd_len] = 9;
+        for broken in [bad_width, bad_layout] {
+            assert!(decode_str(&broken.to_bytes().unwrap(), values.len()).is_err());
+        }
+        assert!(decode_str(&enc.to_bytes().unwrap(), values.len() + 1).is_err());
     }
 
     #[test]

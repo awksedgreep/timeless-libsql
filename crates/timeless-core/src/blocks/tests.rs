@@ -15,7 +15,8 @@ use std::time::Duration;
 
 use super::codec::{
     decode_block, encode_block, CODEC_COLUMNAR, CODEC_COLUMNAR_V2, CODEC_RAW, CODEC_RICH_COLUMNAR,
-    CODEC_RICH_RAW, CODEC_RICH_TEMPLATE, CODEC_ZSTD, PAIRS_LEGACY, PAIRS_SHREDDED, SHRED_MAX_KEYS,
+    CODEC_RICH_RAW, CODEC_RICH_TEMPLATE, CODEC_ZSTD, PAIRS_LEGACY, PAIRS_SHREDDED,
+    PAIRS_SHREDDED_V2, SHRED_MAX_KEYS,
 };
 use super::engine::{BlockEngine, BlockEngineConfig, LogQuery, LogQueryOrder};
 use super::mem::MemBlockStore;
@@ -451,7 +452,7 @@ fn codec5_shreds_hostile_metadata_shapes_exactly() {
             entry(2, 1, "b", &[("beta", "2")]),
             entry(3, 1, "c", &[("gamma", "3")]),
         ],
-        PAIRS_SHREDDED,
+        PAIRS_SHREDDED_V2,
         "disjoint keys",
     );
 
@@ -459,7 +460,7 @@ fn codec5_shreds_hostile_metadata_shapes_exactly() {
     // just [strategy][n_keys=0].
     rt_v2(
         &[entry(1, 1, "a", &[]), entry(2, 2, "b", &[])],
-        PAIRS_SHREDDED,
+        PAIRS_SHREDDED_V2,
         "all empty",
     );
 
@@ -473,14 +474,14 @@ fn codec5_shreds_hostile_metadata_shapes_exactly() {
             entry(2, 1, "n", &[("サービス", "")]),
             entry(3, 1, "o", &[]),
         ],
-        PAIRS_SHREDDED,
+        PAIRS_SHREDDED_V2,
         "unicode",
     );
 
     // Single entry.
     rt_v2(
         &[entry(9, 3, "solo", &[("k1", "v1"), ("k2", "v2")])],
-        PAIRS_SHREDDED,
+        PAIRS_SHREDDED_V2,
         "single entry",
     );
 
@@ -490,7 +491,71 @@ fn codec5_shreds_hostile_metadata_shapes_exactly() {
     let same: Vec<LogEntry> = (0..500)
         .map(|i| entry(i, 1, "steady", &[("service", "api"), ("status", "200")]))
         .collect();
-    rt_v2(&same, PAIRS_SHREDDED, "all same pairs");
+    rt_v2(&same, PAIRS_SHREDDED_V2, "all same pairs");
+}
+
+/// V2 writes a bitmap only for keys some entries lack, and V1 columns
+/// (a bitmap for every key) still decode.
+#[test]
+fn shredded_v2_elides_full_bitmaps_and_v1_still_decodes() {
+    use crate::blocks::codec::{decode_pairs_column, encode_pairs_column};
+    let pairs: Vec<Vec<(String, String)>> = (0..1000)
+        .map(|i| {
+            let mut p = vec![("service".to_string(), format!("svc{}", i % 4))];
+            if i % 3 == 0 {
+                p.push(("trace".to_string(), format!("t{i}")));
+            }
+            p
+        })
+        .collect();
+    let refs: Vec<&[(String, String)]> = pairs.iter().map(Vec::as_slice).collect();
+    let no_legacy = |_: &[u8], _: usize| -> Result<Vec<Vec<(String, String)>>, String> {
+        panic!("not a legacy column")
+    };
+
+    let v2 = encode_pairs_column(&refs, &[], 7).unwrap();
+    assert_eq!(v2[0], PAIRS_SHREDDED_V2);
+    assert_eq!(
+        decode_pairs_column(&v2, pairs.len(), "metadata", no_legacy).unwrap(),
+        pairs
+    );
+
+    // The same column laid out as V1: a bitmap before every key.
+    let mut v1 = vec![PAIRS_SHREDDED];
+    v1.extend_from_slice(&2u16.to_le_bytes());
+    for key in ["service", "trace"] {
+        v1.extend_from_slice(&(key.len() as u16).to_le_bytes());
+        v1.extend_from_slice(key.as_bytes());
+    }
+    for key in ["service", "trace"] {
+        let present: Vec<bool> = pairs
+            .iter()
+            .map(|p| p.iter().any(|(k, _)| k == key))
+            .collect();
+        let dense: Vec<&str> = pairs
+            .iter()
+            .filter_map(|p| p.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str()))
+            .collect();
+        v1.extend_from_slice(&timeless_codec::encode_bitmap(&present));
+        v1.extend_from_slice(
+            &timeless_codec::encode_str(dense.iter().copied(), dense.len(), 7)
+                .unwrap()
+                .to_bytes()
+                .unwrap(),
+        );
+    }
+    assert_eq!(
+        decode_pairs_column(&v1, pairs.len(), "metadata", no_legacy).unwrap(),
+        pairs
+    );
+    // V2 saves the all-present key's bitmap and pays a byte per key.
+    assert_eq!(v1.len() - v2.len(), pairs.len().div_ceil(8) - 2);
+
+    let mut bad = v2.clone();
+    let presence_at = 1 + 2 + (2 + "service".len()) + (2 + "trace".len());
+    assert_eq!(bad[presence_at], 0);
+    bad[presence_at] = 7;
+    assert!(decode_pairs_column(&bad, pairs.len(), "metadata", no_legacy).is_err());
 }
 
 #[test]
@@ -516,7 +581,7 @@ fn codec5_key_explosion_falls_back_to_legacy() {
     let at_cap: Vec<LogEntry> = (0..SHRED_MAX_KEYS as i64)
         .map(|i| entry(i, 1, "ok", &[(&format!("key-{i:03}") as &str, "v")]))
         .collect();
-    rt_v2(&at_cap, PAIRS_SHREDDED, "at the cap");
+    rt_v2(&at_cap, PAIRS_SHREDDED_V2, "at the cap");
 }
 
 #[test]

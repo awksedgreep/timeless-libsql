@@ -85,7 +85,7 @@ use std::collections::BTreeSet;
 use timeless_codec::{
     bitmap_len, check_block_range, check_entry_count, decode_bitmap, decode_i64, decode_str,
     decode_u8, encode_bitmap, encode_i64, encode_str, encode_u8, read_column_frame, zstd_compress,
-    zstd_decompress, Reader, DECOMPRESS_MAX_BYTES, ENC_STR_DICT, ENC_STR_ZSTD,
+    zstd_decompress, Reader, DECOMPRESS_MAX_BYTES, ENC_STR_DICT, ENC_STR_DICT_NARROW, ENC_STR_ZSTD,
 };
 
 use super::{template, BlockMeta, LogEntry};
@@ -744,16 +744,10 @@ fn columnar_message_feasible(
             }
             Ok(found)
         }
-        ENC_STR_DICT => {
-            let mut r = Reader::new(payload);
-            let dict_count = r.u32("dict count")? as usize;
-            let dict_zstd_len = r.u32("dict zstd length")? as usize;
-            let dict_zstd = r.take(dict_zstd_len, "dict bytes")?;
-            let codes_zstd = r.take(r.remaining(), "code bytes")?;
-            let dict_raw =
-                zstd_decompress_capped(dict_zstd, "message dictionary", DECOMPRESS_MAX_BYTES)?;
-            let mut dr = Reader::new(&dict_raw);
-            let mut hits = vec![false; dict_count];
+        ENC_STR_DICT | ENC_STR_DICT_NARROW => {
+            let column = timeless_codec::read_dict_column(enc, payload, n)?;
+            let mut dr = Reader::new(&column.dict_raw);
+            let mut hits = vec![false; column.dict_count];
             for (index, hit) in hits.iter_mut().enumerate() {
                 let len = dr.u32("dict entry length")? as usize;
                 let bytes = dr.take(len, "dict entry bytes")?;
@@ -764,35 +758,7 @@ fn columnar_message_feasible(
             if dr.remaining() != 0 {
                 return Err("string column: trailing bytes in dictionary".into());
             }
-            let codes_raw =
-                zstd_decompress_capped(codes_zstd, "message codes", DECOMPRESS_MAX_BYTES)?;
-            if codes_raw.len() % 8 != 0 {
-                return Err("string column: RLE stream is not (u32,u32) pairs".into());
-            }
-            let mut expanded = 0usize;
-            let mut found = false;
-            for pair in codes_raw.as_chunks::<8>().0 {
-                let run = u32::from_le_bytes(pair[0..4].try_into().unwrap()) as usize;
-                let code = u32::from_le_bytes(pair[4..8].try_into().unwrap()) as usize;
-                if code >= dict_count {
-                    return Err(format!(
-                        "string column: code {code} out of range (dict has {dict_count})"
-                    ));
-                }
-                if run == 0 || expanded.checked_add(run).is_none_or(|total| total > n) {
-                    return Err(format!(
-                        "string column: RLE runs sum past expected count {n}"
-                    ));
-                }
-                expanded += run;
-                found = found || hits[code];
-            }
-            if expanded != n {
-                return Err(format!(
-                    "string column: RLE expanded to {expanded} values, expected {n}"
-                ));
-            }
-            Ok(found)
+            Ok(column.runs.iter().any(|&(_, code)| hits[code]))
         }
         other => Err(format!("string column: unknown encoding id {other}")),
     }
@@ -1116,6 +1082,13 @@ pub(crate) const SHRED_MAX_KEYS: usize = 64;
 /// regress vs codec 4, they just pay 1 extra byte.
 pub(crate) const PAIRS_LEGACY: u8 = 0;
 pub(crate) const PAIRS_SHREDDED: u8 = 1;
+/// SHREDDED with a presence byte before each key's bitmap: 0 when every
+/// entry has the key (no bitmap follows), 1 when the bitmap does. Common
+/// keys are on every entry, and their all-ones bitmaps cost an
+/// uncompressed bit per entry each.
+pub(crate) const PAIRS_SHREDDED_V2: u8 = 2;
+const PRESENCE_ALL: u8 = 0;
+const PRESENCE_BITMAP: u8 = 1;
 
 /// Encode a pairs column (logs metadata / span attributes) the codec-5
 /// way. `pairs` is one slice of canonical (sorted, deduped) key/value
@@ -1127,8 +1100,11 @@ pub(crate) const PAIRS_SHREDDED: u8 = 1;
 ///
 ///   u16               n_keys (≤ SHRED_MAX_KEYS)
 ///   per key           u16 key_len + key bytes   (sorted, ascending)
-///   per key, in the   ceil(n_entries/8) bytes   presence bitmap
-///   same sorted       framed encode_str column  DENSE values — only
+///   per key, in the   u8 presence (V2 only)     0 = every entry has
+///   same sorted                                 the key, no bitmap
+///   order             ceil(n_entries/8) bytes   presence bitmap (V1,
+///                                               or V2 presence 1)
+///                     framed encode_str column  DENSE values — only
 ///   order                                       the entries whose
 ///                                               bitmap bit is set, in
 ///                                               entry order
@@ -1179,7 +1155,7 @@ pub(crate) fn encode_pairs_column(
 
     let n = pairs.len();
     let mut out = Vec::new();
-    out.push(PAIRS_SHREDDED);
+    out.push(PAIRS_SHREDDED_V2);
 
     // Keys table: count + len-prefixed sorted keys. Key length is u16,
     // same policy as serialize_metadata (a >64KB key is nonsense).
@@ -1206,7 +1182,12 @@ pub(crate) fn encode_pairs_column(
                 Err(_) => present.push(false),
             }
         }
-        out.extend_from_slice(&encode_bitmap(&present));
+        if dense.len() == n {
+            out.push(PRESENCE_ALL);
+        } else {
+            out.push(PRESENCE_BITMAP);
+            out.extend_from_slice(&encode_bitmap(&present));
+        }
         let n_dense = dense.len();
         out.extend_from_slice(&encode_str(dense, n_dense, zstd_level)?.to_bytes()?);
     }
@@ -1231,7 +1212,7 @@ pub(crate) fn decode_pairs_column(
             let raw = zstd_decompress(r.take(r.remaining(), what)?, &format!("{what} column"))?;
             parse_legacy(&raw, n)
         }
-        PAIRS_SHREDDED => {
+        PAIRS_SHREDDED | PAIRS_SHREDDED_V2 => {
             let n_keys = r.u16(&format!("{what} key count"))? as usize;
             if n_keys > SHRED_MAX_KEYS {
                 return Err(format!(
@@ -1257,9 +1238,22 @@ pub(crate) fn decode_pairs_column(
 
             let mut out: Vec<Vec<(String, String)>> = vec![Vec::new(); n];
             for key in &keys {
-                let bm = r.take(bitmap_len(n), &format!("{what} presence bitmap"))?;
-                let present =
-                    decode_bitmap(bm, n).map_err(|e| format!("{what} column, key {key:?}: {e}"))?;
+                let has_bitmap = strategy == PAIRS_SHREDDED
+                    || match r.u8(&format!("{what} presence byte"))? {
+                        PRESENCE_ALL => false,
+                        PRESENCE_BITMAP => true,
+                        other => {
+                            return Err(format!(
+                                "{what} column, key {key:?}: unknown presence byte {other}"
+                            ))
+                        }
+                    };
+                let present = if has_bitmap {
+                    let bm = r.take(bitmap_len(n), &format!("{what} presence bitmap"))?;
+                    decode_bitmap(bm, n).map_err(|e| format!("{what} column, key {key:?}: {e}"))?
+                } else {
+                    vec![true; n]
+                };
                 let n_present = present.iter().filter(|&&b| b).count();
                 let frame = r.framed_column(&format!("{what} value column"))?;
                 let values = decode_str(frame, n_present)
