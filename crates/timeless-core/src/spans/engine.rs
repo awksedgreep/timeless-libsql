@@ -11,7 +11,8 @@
 //! deadlock).
 //!
 //! Differences from BlockEngine, all traced to the trace-store design:
-//!   - partition dimension is STATUS not level (3 pure buckets + mixed);
+//!   - partitions are by TRACE, not level: blocks hold whole traces, and
+//!     traces with an error span are kept in blocks of their own;
 //!   - query terms are always service:/kind:/status:/name: (no index_keys —
 //!     see spans/mod.rs for why span dimensions need no allowlist);
 //!     exact service/operation discovery adds compound catalog terms;
@@ -464,6 +465,8 @@ pub struct SpanOptimizeBacklog {
 enum SpanOptimizeKind {
     RawCompression,
     CompressedMerge,
+    /// The layout remap (`regroup_all`): any blocks, regrouped by trace.
+    Regroup,
 }
 
 struct SpanOptimizeGroup {
@@ -501,17 +504,15 @@ struct SpanDurationBackfillOutcome {
 }
 
 /// One entry in the engine's in-memory block index: persisted metadata
-/// plus the STATUS PARTITION tag — the same design as the logs
-/// IndexEntry (read blocks/engine.rs for the full "level-term weakness"
-/// story; status plays level's role here because 'find the failed
-/// requests' is THE trace query and error-pure blocks make
-/// `status:error` prune everything else).
+/// plus the TRACE PARTITION tag. Blocks hold whole traces, and traces with
+/// an error span live in blocks of their own ([`PARTITION_ERROR_TRACES`]),
+/// so `status:error` — 'find the failed requests', THE trace query —
+/// prunes every clean block, and a trace lookup reads one block.
 ///
-/// The tag is IN-MEMORY ONLY, re-derived at recovery from the `status:`
-/// posting lists (a block under exactly one status: term is pure, ≥2 is
-/// mixed — three metadata-only query_terms calls, zero new persistence).
-/// `Some(status)` = status-pure; `None` = mixed. Mixed blocks form
-/// their own merge partition and never merge with pure ones.
+/// The tag is IN-MEMORY ONLY, re-derived at recovery from the
+/// `status:error` posting list (one metadata-only query_terms call, zero
+/// new persistence). Compressed blocks merge only within their partition;
+/// `None` is never derived and remains only as the planner's "any" bucket.
 #[derive(Clone, Copy, Debug)]
 struct IndexEntry {
     meta: BlockMeta,
@@ -613,8 +614,8 @@ pub struct SpanBlockEngine {
 
 impl SpanBlockEngine {
     /// Construct over a store, recovering the block index via scan()
-    /// and each block's status partition via the `status:` posting
-    /// lists (see IndexEntry). Safe to call re-entrantly from
+    /// and each block's trace partition via the `status:error` posting
+    /// list (see IndexEntry). Safe to call re-entrantly from
     /// xCreate/xConnect — the calling thread already holds the host
     /// connection.
     pub fn new(store: Box<dyn SpanBlockStore>, config: SpanEngineConfig) -> Result<Self, String> {
@@ -642,33 +643,27 @@ impl SpanBlockEngine {
         })
     }
 
-    /// Every persisted block's index entry, with its status partition.
+    /// Every persisted block's index entry, with its trace partition: a
+    /// block holding any error span holds traces with errors
+    /// ([`PARTITION_ERROR_TRACES`]), every other block clean ones.
     fn load_index(store: &dyn SpanBlockStore) -> Result<Vec<IndexEntry>, String> {
         let scanned = store.scan()?;
-
-        // Partition derivation: which blocks carry each of the three
-        // status: terms? Exactly one hit = status-pure, several = mixed
-        // (0 hits should be impossible — every block emits at least one
-        // status term — but is treated as mixed, the conservative
-        // bucket, rather than guessed at).
-        let mut hits: HashMap<i64, (u32, u8)> = HashMap::new(); // id → (count, last status)
-        for st in 0u8..3 {
-            let term = vec![format!("status:{}", status_name(st))];
-            for (loc, _) in store.query_terms(&term, i64::MIN, i64::MAX)? {
-                let e = hits.entry(loc.id).or_insert((0, st));
-                e.0 += 1;
-                e.1 = st;
-            }
-        }
+        let term = vec![format!("status:{}", status_name(2))];
+        let errors: HashSet<i64> = store
+            .query_terms(&term, i64::MIN, i64::MAX)?
+            .into_iter()
+            .map(|(loc, _)| loc.id)
+            .collect();
         Ok(scanned
             .into_iter()
             .map(|(meta, loc)| IndexEntry {
                 meta,
                 loc,
-                partition: match hits.get(&loc.id) {
-                    Some((1, st)) => Some(*st),
-                    _ => None,
-                },
+                partition: Some(if errors.contains(&loc.id) {
+                    PARTITION_ERROR_TRACES
+                } else {
+                    PARTITION_CLEAN
+                }),
             })
             .collect())
     }
@@ -1024,11 +1019,10 @@ impl SpanBlockEngine {
         self.buffer_lock().len()
     }
 
-    /// Drain the buffer into RAW blocks — STATUS-PARTITIONED, exactly
-    /// like the logs level-partitioned flush: sort by (status,
-    /// start_ts), write one status-PURE block per status present (≤3),
-    /// so each block emits exactly one `status:` term and the posting-
-    /// list intersection prunes perfectly. Each block also records its
+    /// Drain the buffer into RAW blocks — TRACE-PARTITIONED: spans laid
+    /// out trace by trace, clean traces in one block and traces with an
+    /// error span in another, so only the latter carry `status:error`
+    /// and a trace lookup reads one block. Each block also records its
     /// deduped trace-id set for the trace index — created in the same
     /// put_blocks operation as the block rows (never dangles). Returns
     /// the number of spans flushed.
@@ -1097,21 +1091,23 @@ impl SpanBlockEngine {
                 j.buffer_mark = 0;
             }
         }
-        buf.sort_by_key(|e| (e.status, e.start_ts));
+        order_by_trace(&mut buf, true);
 
         let mut blocks: Vec<EncodedSpanBlock> = Vec::new();
         let mut duration_bounds: Vec<SpanDurationBounds> = Vec::new();
         let mut statuses: Vec<u8> = Vec::new(); // partition tag per block
+        let error_traces = error_trace_ids(&buf);
+        let class_of = |entry: &SpanEntry| trace_partition(&error_traces, entry);
         let mut start = 0usize;
         while start < buf.len() {
-            let status = buf[start].status;
+            let status = class_of(&buf[start]);
             let end = start
                 + buf[start..]
                     .iter()
-                    .take_while(|e| e.status == status)
+                    .take_while(|e| class_of(e) == status)
                     .count();
             // At most MAX_BLOCK_ENTRIES a block, the most the read path
-            // accepts: a longer status run is split (#214).
+            // accepts: a longer partition run is split (#214).
             for run in buf[start..end].chunks(timeless_codec::MAX_BLOCK_ENTRIES) {
                 let (data, meta) = encode_span_block(run, CODEC_RAW, self.config.zstd_level)?;
                 blocks.push(EncodedSpanBlock {
@@ -1164,14 +1160,15 @@ impl SpanBlockEngine {
     }
 
     /// Two-tier compaction ('optimize' command) — the same pass as
-    /// blocks/engine.rs::optimize, with STATUS partitions: raw blocks
+    /// blocks/engine.rs::optimize, with TRACE partitions: raw blocks
     /// are recompressed to CODEC_COLUMNAR_V2 (codec 5, adaptive
     /// per-column strategies + typed JSON string columns — legacy codec-2/4
     /// blocks stay decodable and upgrade whenever a merge rewrites
-    /// them), small blocks merge toward
-    /// merge_target_entries WITHIN their status partition only (merging
-    /// an error-pure block into an ok-pure one would re-create exactly
-    /// the mixed blocks the partitioned flush prevents), subject to the
+    /// them) in time-ordered groups across partitions, each group's spans
+    /// laid out trace by trace and split into clean and error-trace
+    /// blocks again (so a trace whose spans arrived in several flushes is
+    /// reunited); small blocks merge toward merge_target_entries WITHIN
+    /// their partition only, subject to the
     /// merge_max_ts_span retention-boundary cap, all in ONE
     /// replace_blocks call (the SQLite backend rides one host
     /// transaction: new blocks + terms + trace rows in, old ones out,
@@ -1365,7 +1362,7 @@ impl SpanBlockEngine {
                     backlog.raw_blocks += group.sources.len() as u64;
                     backlog.raw_entries += entries;
                 }
-                SpanOptimizeKind::CompressedMerge => {
+                SpanOptimizeKind::CompressedMerge | SpanOptimizeKind::Regroup => {
                     backlog.merge_ready_groups += 1;
                     backlog.merge_ready_blocks += group.sources.len() as u64;
                     backlog.merge_ready_entries += entries;
@@ -1383,25 +1380,24 @@ impl SpanBlockEngine {
     }
 
     fn plan_optimize(&self, candidates: &[IndexEntry]) -> Vec<SpanOptimizeGroup> {
-        let mut raw_buckets: [Vec<IndexEntry>; 4] = Default::default();
+        // Raw blocks group by time across partitions: a trace's error and
+        // clean spans can arrive in different flushes, and the group's
+        // output is split by trace partition again (`layout_group`).
+        // Compressed blocks already hold whole partitions and merge within
+        // their own.
+        let mut raw = Vec::new();
         let mut compressed_buckets: [Vec<IndexEntry>; 4] = Default::default();
         for entry in candidates {
-            let bucket = entry.partition.map_or(3, usize::from);
             if entry.meta.codec == CODEC_RAW {
-                raw_buckets[bucket].push(*entry);
+                raw.push(*entry);
             } else {
-                compressed_buckets[bucket].push(*entry);
+                compressed_buckets[entry.partition.map_or(3, usize::from)].push(*entry);
             }
         }
-        let mut groups = Vec::new();
-        for bucket in 0..4 {
+        let mut groups = self.plan_raw_groups(raw, None);
+        for (bucket, sources) in compressed_buckets.into_iter().enumerate() {
             let partition = (bucket < 3).then_some(bucket as u8);
-            groups
-                .extend(self.plan_raw_groups(std::mem::take(&mut raw_buckets[bucket]), partition));
-            groups.extend(self.plan_compressed_groups(
-                std::mem::take(&mut compressed_buckets[bucket]),
-                partition,
-            ));
+            groups.extend(self.plan_compressed_groups(sources, partition));
         }
         groups.sort_by_key(|group| {
             (
@@ -1617,6 +1613,80 @@ impl SpanBlockEngine {
             selected.push(group);
         }
 
+        self.apply_optimize_groups(&selected, budget_limited)
+    }
+
+    /// Rewrite every block of the table in the trace-grouped layout: the
+    /// remap `timeless_upgrade` runs once on tables written before it.
+    /// Blocks are taken in time windows of up to four merge targets, so a
+    /// trace whose spans an older layout scattered over parallel status
+    /// blocks lands in one block again. Each window is its own atomic
+    /// replace, so memory stays bounded by one window. Returns
+    /// (blocks_removed, blocks_written).
+    pub fn regroup_all(&self) -> Result<(usize, usize), String> {
+        let _transition = self.transition_write();
+        self.refresh_index_if_stale()?;
+        let mut entries: Vec<IndexEntry> = self.index_lock().clone();
+        entries.sort_by_key(|entry| (entry.meta.ts_min, entry.meta.ts_max, entry.loc.id));
+        let target = self.merge_target();
+        let window = MergeTarget {
+            entries: target.entries.saturating_mul(4),
+            bytes: target.bytes.saturating_mul(2),
+        };
+        let mut windows: Vec<Vec<IndexEntry>> = Vec::new();
+        let mut current: Vec<IndexEntry> = Vec::new();
+        let (mut count, mut bytes, mut min, mut max) = (0usize, 0u64, 0i64, 0i64);
+        for entry in entries {
+            let fits = current.is_empty()
+                || (window.holds_raw(
+                    count.saturating_add(entry.meta.entry_count as usize),
+                    bytes.saturating_add(entry.meta.raw_bytes),
+                ) && Self::merged_span_fits(
+                    min,
+                    max,
+                    entry.meta,
+                    self.config.merge_max_ts_span,
+                ));
+            if !fits {
+                windows.push(std::mem::take(&mut current));
+                (count, bytes) = (0, 0);
+            }
+            if current.is_empty() {
+                (min, max) = (entry.meta.ts_min, entry.meta.ts_max);
+            } else {
+                (min, max) = (min.min(entry.meta.ts_min), max.max(entry.meta.ts_max));
+            }
+            count = count.saturating_add(entry.meta.entry_count as usize);
+            bytes = bytes.saturating_add(entry.meta.raw_bytes);
+            current.push(entry);
+        }
+        if !current.is_empty() {
+            windows.push(current);
+        }
+        let (mut removed, mut written) = (0usize, 0usize);
+        for sources in windows {
+            let outcome = self.apply_optimize_groups(
+                &[SpanOptimizeGroup {
+                    sources,
+                    partition: None,
+                    kind: SpanOptimizeKind::Regroup,
+                }],
+                false,
+            )?;
+            removed += outcome.blocks_removed;
+            written += outcome.blocks_written;
+        }
+        Ok((removed, written))
+    }
+
+    /// Decode each group, lay its spans out by trace (`layout_group`),
+    /// and swap the new blocks in for the sources in one replace. The
+    /// caller holds the transition lock and has refreshed the index.
+    fn apply_optimize_groups(
+        &self,
+        selected: &[SpanOptimizeGroup],
+        budget_limited: bool,
+    ) -> Result<SpanOptimizeOutcome, String> {
         let mut adds: Vec<EncodedSpanBlock> = Vec::new();
         let mut add_duration_bounds: Vec<SpanDurationBounds> = Vec::new();
         let mut add_partitions: Vec<Option<u8>> = Vec::new();
@@ -1625,7 +1695,7 @@ impl SpanBlockEngine {
             budget_limited,
             ..SpanOptimizeOutcome::default()
         };
-        for group in &selected {
+        for group in selected {
             let phase_started = Instant::now();
             let expected_entries = group
                 .sources
@@ -1639,40 +1709,44 @@ impl SpanBlockEngine {
                 input_bytes = input_bytes.saturating_add(bytes.len() as u64);
                 entries.extend(decode_span_block(&bytes)?);
             }
-            entries.sort_by_key(|entry| entry.start_ts);
-            let terms = extract_terms(&entries);
-            let trace_ids = extract_trace_ids(&entries);
-            let (data, meta) =
-                encode_span_block(&entries, CODEC_COLUMNAR_V2, self.config.zstd_level)?;
-            let output_bytes = data.len() as u64;
-            adds.push(EncodedSpanBlock {
-                meta,
-                data,
-                terms,
-                trace_ids,
-                attribute_blooms: build_span_attribute_blooms(
-                    &entries,
-                    &self.config.attribute_indexes,
-                )?,
-            });
-            add_duration_bounds.push(span_duration_bounds(&entries)?);
-            add_partitions.push(group.partition);
+            let entry_count = entries.len() as u64;
+            let split = group.kind != SpanOptimizeKind::CompressedMerge;
+            let mut output_bytes = 0u64;
+            for (partition, block) in
+                layout_group(entries, split, group.partition, self.merge_target())
+            {
+                let (data, meta) =
+                    encode_span_block(&block, CODEC_COLUMNAR_V2, self.config.zstd_level)?;
+                output_bytes = output_bytes.saturating_add(data.len() as u64);
+                adds.push(EncodedSpanBlock {
+                    meta,
+                    terms: extract_terms(&block),
+                    trace_ids: extract_trace_ids(&block),
+                    attribute_blooms: build_span_attribute_blooms(
+                        &block,
+                        &self.config.attribute_indexes,
+                    )?,
+                    data,
+                });
+                add_duration_bounds.push(span_duration_bounds(&block)?);
+                add_partitions.push(partition);
+            }
             removes.extend(group.sources.iter().map(|entry| entry.loc));
             let elapsed = elapsed_ns(phase_started);
             match group.kind {
                 SpanOptimizeKind::RawCompression => {
                     outcome.raw_groups += 1;
                     outcome.raw_blocks += group.sources.len() as u64;
-                    outcome.raw_entries += entries.len() as u64;
+                    outcome.raw_entries += entry_count;
                     outcome.raw_input_bytes = outcome.raw_input_bytes.saturating_add(input_bytes);
                     outcome.raw_output_bytes =
                         outcome.raw_output_bytes.saturating_add(output_bytes);
                     outcome.raw_total_ns = outcome.raw_total_ns.saturating_add(elapsed);
                 }
-                SpanOptimizeKind::CompressedMerge => {
+                SpanOptimizeKind::CompressedMerge | SpanOptimizeKind::Regroup => {
                     outcome.merge_groups += 1;
                     outcome.merge_blocks += group.sources.len() as u64;
-                    outcome.merge_entries += entries.len() as u64;
+                    outcome.merge_entries += entry_count;
                     outcome.merge_input_bytes =
                         outcome.merge_input_bytes.saturating_add(input_bytes);
                     outcome.merge_output_bytes =
@@ -3313,6 +3387,137 @@ fn operation_prefix(service: &str) -> String {
     format!("operation:{}:{service}", service.len())
 }
 
+/// Block partitions. A block holds whole traces where it can, and the
+/// traces with an error span are kept in blocks of their own, so
+/// `status = 'error'` reads only those (the error spans' clean siblings
+/// come along, which is what a trace view wants anyway). Derived in
+/// memory from the `status:error` postings (see `load_index`).
+const PARTITION_CLEAN: u8 = 0;
+const PARTITION_ERROR_TRACES: u8 = 2;
+
+fn error_trace_ids(entries: &[SpanEntry]) -> HashSet<[u8; 16]> {
+    entries
+        .iter()
+        .filter(|entry| entry.status == 2)
+        .map(|entry| entry.trace_id)
+        .collect()
+}
+
+fn trace_partition(error_traces: &HashSet<[u8; 16]>, entry: &SpanEntry) -> u8 {
+    if error_traces.contains(&entry.trace_id) {
+        PARTITION_ERROR_TRACES
+    } else {
+        PARTITION_CLEAN
+    }
+}
+
+/// Order spans trace by trace: traces by their first start time, each
+/// trace's spans by start time. With `by_partition`, clean traces first,
+/// then traces with errors.
+fn order_by_trace(entries: &mut [SpanEntry], by_partition: bool) {
+    let error_traces = if by_partition {
+        error_trace_ids(entries)
+    } else {
+        HashSet::new()
+    };
+    let mut first: HashMap<[u8; 16], i64> = HashMap::new();
+    for entry in entries.iter() {
+        first
+            .entry(entry.trace_id)
+            .and_modify(|start| *start = (*start).min(entry.start_ts))
+            .or_insert(entry.start_ts);
+    }
+    entries.sort_by_cached_key(|entry| {
+        (
+            trace_partition(&error_traces, entry),
+            first[&entry.trace_id],
+            entry.trace_id,
+            entry.start_ts,
+        )
+    });
+}
+
+/// The output blocks of one optimize group: its spans split by trace
+/// partition (`split`) or kept in the group's own, ordered by trace, and
+/// cut into target-sized blocks at trace boundaries ([`trace_chunks`]).
+fn layout_group(
+    entries: Vec<SpanEntry>,
+    split: bool,
+    partition: Option<u8>,
+    target: MergeTarget,
+) -> Vec<(Option<u8>, Vec<SpanEntry>)> {
+    let parts = if split {
+        let error_traces = error_trace_ids(&entries);
+        let (errors, clean): (Vec<_>, Vec<_>) = entries
+            .into_iter()
+            .partition(|entry| error_traces.contains(&entry.trace_id));
+        vec![
+            (Some(PARTITION_CLEAN), clean),
+            (Some(PARTITION_ERROR_TRACES), errors),
+        ]
+    } else {
+        vec![(partition, entries)]
+    };
+    let mut out = Vec::new();
+    for (partition, mut part) in parts {
+        if part.is_empty() {
+            continue;
+        }
+        order_by_trace(&mut part, false);
+        for block in trace_chunks(part, target) {
+            out.push((partition, block));
+        }
+    }
+    out
+}
+
+/// Cut trace-ordered spans into blocks that each fit `target` (with the
+/// merge planner's 1.25x allowance, so a planned merge stays one block), at
+/// trace boundaries; a single trace over the target or over the codec's
+/// per-block ceiling is split.
+fn trace_chunks(mut entries: Vec<SpanEntry>, target: MergeTarget) -> Vec<Vec<SpanEntry>> {
+    let limit = timeless_codec::MAX_BLOCK_ENTRIES;
+    let mut cuts = Vec::new();
+    let (mut count, mut bytes) = (0usize, 0u64);
+    let mut start = 0usize;
+    while start < entries.len() {
+        let trace = entries[start].trace_id;
+        let end = start
+            + entries[start..]
+                .iter()
+                .take_while(|entry| entry.trace_id == trace)
+                .count();
+        let run_bytes: u64 = entries[start..end]
+            .iter()
+            .map(SpanEntry::raw_ingest_bytes)
+            .sum();
+        if count > 0
+            && (!target.holds_merge(count + (end - start), bytes.saturating_add(run_bytes))
+                || count + (end - start) > limit)
+        {
+            cuts.push(start);
+            (count, bytes) = (0, 0);
+        }
+        // A trace too big for one block: whole blocks of it, then the rest
+        // starts the next block.
+        let mut run_start = start;
+        while end - run_start > limit {
+            run_start += limit;
+            cuts.push(run_start);
+        }
+        count += end - run_start;
+        bytes = bytes.saturating_add(run_bytes);
+        start = end;
+    }
+    let mut blocks = Vec::with_capacity(cuts.len() + 1);
+    for cut in cuts.into_iter().rev() {
+        blocks.push(entries.split_off(cut));
+    }
+    blocks.push(entries);
+    blocks.reverse();
+    blocks
+}
+
 /// Deduped, sorted trace ids of a batch — the block's trace-index rows.
 /// BTreeSet gives dedup + deterministic order in one move ([u8;16] is
 /// Ord); a trace with many spans in one block still costs one row.
@@ -3337,7 +3542,7 @@ fn span_duration_bounds(entries: &[SpanEntry]) -> Result<SpanDurationBounds, Str
 
 /// Exact per-span filter — the truth the block-level indexes only
 /// approximate (a block containing the trace still contains other
-/// traces' spans; a status-pure block still spans a ts range).
+/// traces' spans; an error-trace block still holds clean spans).
 fn entry_matches(
     e: &SpanEntry,
     q: &SpanQuery,

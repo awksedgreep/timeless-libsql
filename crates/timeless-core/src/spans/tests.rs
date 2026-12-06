@@ -765,27 +765,29 @@ fn kind_and_status_names_are_strict() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn flush_writes_status_pure_blocks_with_single_status_term() {
+fn flush_keeps_traces_with_errors_apart_from_clean_traces() {
     let store = SpyStore::new();
     let put_terms = Arc::clone(&store.put_terms);
     let engine = SpanBlockEngine::new(Box::new(store), SpanEngineConfig::default()).unwrap();
 
-    // Interleave all three statuses in one buffer — an unpartitioned
-    // flush would write ONE block carrying all three status: terms.
+    // Five traces with every status interleaved; traces 1 and 3 carry an
+    // error span, the other three only unset and ok spans.
     let mut expect = Vec::new();
     for i in 0..30i64 {
+        let trace = (i % 5) as u8;
+        let status = if (trace == 1 || trace == 3) && i >= 25 {
+            2
+        } else {
+            (i % 2) as u8
+        };
         let e = span(
-            (i % 5) as u8,
+            trace,
             i as u8,
-            if i % 5 == 0 {
-                None
-            } else {
-                Some((i - 1) as u8)
-            },
+            if i < 5 { None } else { Some((i - 5) as u8) },
             "op",
             "api",
             (i % 5) as u8,
-            (i % 3) as u8,
+            status,
             1_000 + i,
             &[("http.method", "GET")],
         );
@@ -795,17 +797,17 @@ fn flush_writes_status_pure_blocks_with_single_status_term() {
     // Queryable BEFORE flush (buffer path)...
     assert_eq!(engine.query(&full_range_query()).unwrap(), expect);
     assert_eq!(engine.flush().unwrap(), 30);
-    // ...one block per status present, each with EXACTLY one status: term.
-    assert_eq!(engine.stats().0, 3, "one raw block per status present");
+    // ...one block of clean traces and one of traces with errors: only the
+    // second carries status:error, and each holds whole traces.
+    assert_eq!(engine.stats().0, 2, "one raw block per trace partition");
     let recorded = put_terms.lock().unwrap();
-    assert_eq!(recorded.len(), 3);
+    assert_eq!(recorded.len(), 2);
+    let with_error: Vec<bool> = recorded
+        .iter()
+        .map(|terms| terms.iter().any(|t| t == "status:error"))
+        .collect();
+    assert_eq!(with_error, vec![false, true]);
     for terms in recorded.iter() {
-        assert_eq!(
-            status_terms_of(terms).len(),
-            1,
-            "status-pure block must emit one status: term, got {terms:?}"
-        );
-        // Non-status terms present too (service/kind/name indexing).
         assert!(terms.iter().any(|t| t == "service:api"));
         assert!(terms.iter().any(|t| t == "name:op"));
     }
@@ -813,9 +815,9 @@ fn flush_writes_status_pure_blocks_with_single_status_term() {
     // The partitioned layout is invisible to queries: exact round-trip.
     assert_eq!(engine.query(&full_range_query()).unwrap(), expect);
 
-    // ...and identical after optimize (zstd path, per-partition).
+    // ...and identical after optimize, which keeps the partitions apart.
     let (removed, written) = engine.optimize().unwrap();
-    assert_eq!((removed, written), (3, 3));
+    assert_eq!((removed, written), (2, 2));
     assert_eq!(engine.query(&full_range_query()).unwrap(), expect);
 
     // Filtered queries are exact.
@@ -2604,4 +2606,161 @@ fn parent_references_round_trip_in_every_codec() {
         let expected: Vec<_> = entries.iter().map(|e| e.parent_span_id).collect();
         assert_eq!(parents, expected, "codec {codec} projected parents");
     }
+}
+
+/// Blocks hold whole traces: a trace whose clean spans and error span arrive
+/// in different flushes is reunited by optimize, in the error-trace
+/// partition, while clean traces stay apart from it.
+#[test]
+fn optimize_reunites_a_trace_split_across_flushes() {
+    let store = SpyStore::new();
+    let inner = Arc::clone(&store.inner);
+    let engine = SpanBlockEngine::new(Box::new(store), SpanEngineConfig::default()).unwrap();
+    for trace in 1..=4u8 {
+        let root = span(
+            trace,
+            trace * 10,
+            None,
+            "root",
+            "api",
+            1,
+            1,
+            1_000 + i64::from(trace),
+            &[],
+        );
+        engine.push(root).unwrap();
+    }
+    engine.flush().unwrap();
+    engine
+        .push(span(2, 21, Some(20), "child", "db", 2, 2, 2_000, &[]))
+        .unwrap();
+    engine
+        .push(span(3, 31, Some(30), "child", "db", 2, 1, 2_001, &[]))
+        .unwrap();
+    engine.flush().unwrap();
+    assert_eq!(
+        engine.stats().0,
+        3,
+        "flush 1, then flush 2's two partitions"
+    );
+    assert_eq!(inner.query_trace(&tid(2)).unwrap().len(), 2);
+    let before = engine.query(&full_range_query()).unwrap();
+
+    engine.optimize().unwrap();
+    assert_eq!(
+        engine.stats().0,
+        2,
+        "one clean block, one error-trace block"
+    );
+    for trace in 1..=4u8 {
+        assert_eq!(
+            inner.query_trace(&tid(trace)).unwrap().len(),
+            1,
+            "trace {trace} lives in one block"
+        );
+    }
+    assert_eq!(engine.query(&full_range_query()).unwrap(), before);
+    let candidates = engine.query_profile().query_candidate_blocks;
+    let errors = engine
+        .query(&SpanQuery {
+            status: Some(2),
+            ..full_range_query()
+        })
+        .unwrap();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(
+        engine.query_profile().query_candidate_blocks - candidates,
+        1,
+        "status = 'error' reads only the error-trace block"
+    );
+}
+
+/// The layout remap: blocks an older extension wrote, one per span status in
+/// generation 3, are rewritten as whole traces in generation 4, with traces
+/// that have an error span in blocks of their own. Queries see the same spans.
+#[test]
+fn regroup_all_rewrites_status_blocks_into_whole_traces() {
+    let store = SpyStore::new();
+    let inner = Arc::clone(&store.inner);
+    let mut spans = Vec::new();
+    for trace in 0..6u8 {
+        for child in 0..3u8 {
+            let status = if trace == 4 && child == 2 {
+                2
+            } else {
+                child % 2
+            };
+            spans.push(span(
+                trace,
+                trace * 3 + child,
+                (child > 0).then_some(trace * 3),
+                "op",
+                "api",
+                1,
+                status,
+                1_000 + i64::from(trace) * 10 + i64::from(child),
+                &[],
+            ));
+        }
+    }
+    for status in 0..3u8 {
+        let run: Vec<SpanEntry> = spans
+            .iter()
+            .filter(|s| s.status == status)
+            .cloned()
+            .collect();
+        let (data, meta) = encode_span_block_generation3(&run, CODEC_COLUMNAR_V2, 3).unwrap();
+        let mut trace_ids: Vec<[u8; 16]> = run.iter().map(|s| s.trace_id).collect();
+        trace_ids.sort();
+        trace_ids.dedup();
+        inner
+            .put_blocks(&[EncodedSpanBlock {
+                meta,
+                data,
+                terms: vec![format!("status:{}", super::status_name(status))],
+                trace_ids,
+                attribute_blooms: Vec::new(),
+            }])
+            .unwrap();
+    }
+    let engine = SpanBlockEngine::new(Box::new(store), SpanEngineConfig::default()).unwrap();
+    let mut before = engine.query(&full_range_query()).unwrap();
+    before.sort_by_key(|s| s.start_ts);
+    assert_eq!(
+        inner.query_trace(&tid(0)).unwrap().len(),
+        2,
+        "old layout splits traces"
+    );
+
+    let (removed, written) = engine.regroup_all().unwrap();
+    assert_eq!((removed, written), (3, 2));
+    for trace in 0..6u8 {
+        assert_eq!(
+            inner.query_trace(&tid(trace)).unwrap().len(),
+            1,
+            "trace {trace}"
+        );
+    }
+    let mut after = engine.query(&full_range_query()).unwrap();
+    after.sort_by_key(|s| s.start_ts);
+    assert_eq!(after, before);
+    for (loc, _) in inner
+        .scan()
+        .unwrap()
+        .into_iter()
+        .map(|(meta, loc)| (loc, meta))
+    {
+        assert_eq!(
+            inner.read_block(&loc).unwrap()[0],
+            4,
+            "rewritten as generation 4"
+        );
+    }
+    let errors = engine
+        .query(&SpanQuery {
+            status: Some(2),
+            ..full_range_query()
+        })
+        .unwrap();
+    assert_eq!(errors.len(), 1);
 }
