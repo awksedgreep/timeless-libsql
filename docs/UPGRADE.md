@@ -324,6 +324,24 @@ An older extension cannot read a remapped table, and the 0.12 handshake
 refuses a 0.11 partner: upgrade the extension and servers together. To roll
 back, restore the backup taken in step 2.
 
+## Metrics timestamp exceptions in 0.15.0
+
+Metrics chunks whose timestamps keep one step but for a few odd ones (a
+missed scrape, a restart, a scrape that crossed a second boundary) store the
+step and only the odd steps. In 0.14 such a chunk fell back to a compressed
+timestamp stream. Reads and compaction of these chunks skip that
+decompression. On demo data with 0.2% of scrapes missed, reads are 13% to
+18% faster and the table 5.5% smaller; data without gaps is unchanged.
+Queries return the same rows.
+
+No upgrade step is needed. Existing chunks stay readable, and they move to
+the new form only as compaction rewrites them.
+
+The change is one-way: a 0.14 or older extension cannot decode a chunk the
+0.15 extension has written, and the 0.15 handshake refuses a 0.14 partner.
+Upgrade the extension and servers together. To roll back, restore the backup
+taken in step 2.
+
 ## Metrics chunk encoding in 0.14.0
 
 Metrics chunks use a new payload encoding. Timestamps on a fixed scrape

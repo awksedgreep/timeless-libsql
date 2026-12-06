@@ -10,9 +10,41 @@ capability document remains authoritative for a particular binary pairing.
 See the [compatibility statement](docs/COMPATIBILITY.md) and
 [upgrade guide](docs/UPGRADE.md).
 
-<!-- release-target: 0.14.0 -->
+<!-- release-target: 0.15.0 -->
 
 ## [Unreleased]
+
+## [0.15.0] — 2026-12-06
+
+Both workspaces move to the 0.15 compatibility line with matching handshake
+floors; the data ABI is unchanged.
+
+### Changed
+
+- Metrics storage: a chunk whose timestamps keep one step but for a few odd
+  ones (a missed scrape, a restart, a scrape that crossed a second
+  boundary) stores the first timestamp, the step and only the odd steps,
+  instead of a pco stream. On demo data with 0.2% of scrapes missed, 74% of
+  chunks fell back to pco in 0.14.0; now none do. Timestamps are 73%
+  smaller (the table 5.5%), and the reads that decode them 13% to 18%
+  faster, flush 20% and compaction 15%. Data without gaps or boundary
+  crossings is unchanged.
+
+### Tools
+
+- The metrics benchmarks (`bench`, `bench-cardinality`, `t2micro`) and
+  demogen write metrics timestamps in epoch seconds, the unit the metrics
+  server stores; the benchmarks generate Prometheus-like scrape times.
+  `BENCH_TS_UNIT=ms` runs a benchmark in milliseconds. demogen's
+  millisecond metrics had shown far-future times in the observability
+  views and never aged out under retention.
+
+### Upgrade
+
+- Nothing to run: earlier chunks stay readable and are rewritten in the new
+  form by compaction. The change is one-way, so an older extension cannot
+  read a metrics table this one has compacted. See the
+  [upgrade guide](docs/UPGRADE.md#metrics-timestamp-exceptions-in-0150).
 
 ## [0.14.0] — 2026-12-06
 
