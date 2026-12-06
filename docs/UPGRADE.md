@@ -296,7 +296,7 @@ The logs and traces servers run this upgrade at writer startup themselves.
 Blocks written before the upgrade have no size row. Until `optimize`
 rewrites them, they are planned by entry count alone, as before.
 
-## Trace layout remap (unreleased)
+## Trace layout remap in 0.12.0
 
 Trace blocks now hold whole traces. Before, each flush wrote one block per
 span status, so the spans of one trace were spread over up to three blocks.
@@ -320,8 +320,9 @@ whatever the table's size. Until the next checkpoint, the WAL grows by about
 the size of the table's data. Queries return the same rows afterwards; only the order
 of rows from a query without `ORDER BY` can change.
 
-An older extension cannot read a remapped table. To roll back, restore the
-backup taken in step 2.
+An older extension cannot read a remapped table, and the 0.12 handshake
+refuses a 0.11 partner: upgrade the extension and servers together. To roll
+back, restore the backup taken in step 2.
 
 ## 2. Drain and create the rollback point
 

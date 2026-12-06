@@ -15,14 +15,14 @@ constants that enforce the handshake.
 
 | Contract key | Current value | Meaning |
 |---|---:|---|
-| `extension_workspace` | `0.11.11` | Current extension/core/dbhealth source line. |
-| `server_workspace` | `0.11.11` | Current metrics/logs/traces server source line. |
+| `extension_workspace` | `0.12.0` | Current extension/core/dbhealth source line. |
+| `server_workspace` | `0.12.0` | Current metrics/logs/traces server source line. |
 | `extension_data_abi` | `1` | Stored/public telemetry data compatibility generation. |
 | `sql_surface_version` | `1` | Advertised public SQL inventory generation. |
-| `extension_minimum_server` | `0.11.0` | Oldest server accepted by the current extension document. |
+| `extension_minimum_server` | `0.12.0` | Oldest server accepted by the current extension document. |
 | `server_data_schema` | `1` | Additive `_timeless_schema_migrations` ledger generation. |
 | `server_required_data_abi` | `1` | Data ABI required by all current signal servers. |
-| `server_minimum_extension` | `0.11.0` | Oldest extension semantic version considered by current servers. |
+| `server_minimum_extension` | `0.12.0` | Oldest extension semantic version considered by current servers. |
 
 <!-- public-compatibility-versions:end -->
 
@@ -143,11 +143,28 @@ write a 0.10 database and vice versa, but the handshake refuses a mixed
 0.11/0.10 pairing — use the matching server and extension, as always. See
 the [upgrade guide](UPGRADE.md).
 
+### Behavior changes on the 0.12 line
+
+- Traces tables store whole traces per block, traces with an error span in
+  blocks of their own, parents as in-block references (block generation 4),
+  and a trace index keyed by the last 8 bytes of each trace id. A traces
+  table written by an older extension refuses to open until
+  `timeless_upgrade` remaps it; the 0.12 traces server does this at startup.
+- Queries return the same rows. Rows of a query without `ORDER BY` can come
+  back in a different order.
+
+The data ABI is unchanged, but the remap is one-way: an older extension
+cannot open a remapped traces table. The handshake refuses a mixed
+0.12/0.11 pairing. See the
+[upgrade guide](UPGRADE.md#trace-layout-remap-in-0120).
+
 ## Supported artifact pairings
 
 | Extension | Rust server | Verdict | Reason |
 |---|---|---|---|
-| current `0.11.x` | matching current `0.11.x` | supported when the full capability preflight passes | Both sides require data ABI 1 and the same release floor. |
+| current `0.12.x` | matching current `0.12.x` | supported when the full capability preflight passes | Both sides require data ABI 1 and the same release floor. |
+| tagged `0.4.x`–`0.11.x` | current `0.12.x` server | unsupported | The current servers declare a `0.12.0` extension floor: an older extension cannot open a traces table the 0.12 extension has remapped. |
+| `0.12.x` | tagged `0.3.x`–`0.11.x` server | unsupported | The current extension declares a `0.12.0` server floor; an older server cannot prove it understands the current API/resource contract. |
 | `0.11.10` or older | `0.11.11` server | supported | The 0.11.11 extension fix is absent: table-valued functions take up to 7 µs longer per call to resolve their table. The server does not depend on it. |
 | `0.11.10` or `0.11.11` | `0.11.9` or older server | supported after `timeless_upgrade` | A logs or traces table from an older extension refuses to open until its block-size table exists. A 0.11.10 server adds it at startup, but an older server does not: run `SELECT timeless_upgrade('logs')` and `SELECT timeless_upgrade('traces')` on the database first (see the [upgrade guide](UPGRADE.md#block-size-table-in-01110)). |
 | `0.11.9` or older | `0.11.10` server | supported | The 0.11.10 extension fixes are absent. Optimize merges are bounded by entry count only. A collated text equality or a REAL/TEXT timestamp value can return wrong rows. An `OR` across projections can repeat rows. Unlimited ordered scans hold every row. A second `attribute_filter` is silently ignored. Schema names are case-sensitive and modules are guessed from shadow tables. `timeless_trace_buckets` has a grid cap rather than `max_work_entries`. Fixed-width columns inflate to the generic cap. The server's startup `timeless_upgrade` finds nothing to add. |
@@ -161,8 +178,8 @@ the [upgrade guide](UPGRADE.md).
 | `0.11.1` or older | `0.11.2` server | supported | Window functions answered by the window kernel (`*_over_time` on an exact metric name) count Prometheus stale markers as samples, unlike the raw path; the 0.11.2 extension skips them. |
 | `0.11.0` | `0.11.1` server | supported, without rollup tiers | The 0.11.1 server reads rollup tiers only through `timeless_rollup_plan`; without it, every native range is answered from raw samples and an explicit `range_source=rollup` is refused. |
 | tagged `v0.3.0` | `0.7.x` | unsupported | The tag predates `timeless_capabilities()` and the release-server query guards. |
-| tagged `0.4.x`–`0.10.x` | current `0.11.x` server | unsupported | The current servers declare a `0.11.0` extension floor, the release line they were verified against; they also expect a metrics write to be stored at commit and a read never refused; a pre-`0.5.0` extension additionally cannot decode codec-8 blocks a later optimize may already have written. |
-| `0.11.x` | tagged `0.3.x`–`0.10.x` server | unsupported | The current extension declares a `0.11.0` server floor; an old server cannot prove it understands the current API/resource contract. |
+| tagged `0.4.x`–`0.10.x` | `0.11.x` server | unsupported | The 0.11 servers declare a `0.11.0` extension floor, the release line they were verified against; they also expect a metrics write to be stored at commit and a read never refused; a pre-`0.5.0` extension additionally cannot decode codec-8 blocks a later optimize may already have written. |
+| `0.11.x` | tagged `0.3.x`–`0.10.x` server | unsupported | The 0.11 extension declares a `0.11.0` server floor; an old server cannot prove it understands the current API/resource contract. |
 | any version with a different `data_abi` | current servers | unsupported | The server refuses before virtual-table initialization. |
 | current extension with a future-schema database | current servers | unsupported/fail closed | The server does not downgrade or mutate a future ledger. |
 | current extension loaded directly by SQLite/libSQL | no Timeless server; host-owned | supported | The host must negotiate capabilities and own maintenance, backup, concurrency, and limits. |
@@ -193,6 +210,10 @@ Within data ABI 1:
 - trace duration extrema are additive private metadata: legacy blocks without
   a metadata row decode exactly, current writers publish both bounds atomically,
   and public optimize backfills them without changing the stored span payload;
+- the 0.12 trace layout (whole-trace blocks, generation-4 parents, and the
+  suffix-keyed trace index) is entered once through `timeless_upgrade`, which
+  reads every older block generation and rewrites it; a table without the
+  layout marker refuses to open rather than being read in the old layout;
 - trace attribute equality is opt-in immutable table metadata: configured
   current writers publish fixed-size filter rows atomically, a missing legacy
   row decodes and rechecks exactly, corrupt filter metadata fails closed, and

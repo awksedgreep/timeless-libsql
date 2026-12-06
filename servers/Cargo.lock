@@ -1871,7 +1871,7 @@ dependencies = [
 
 [[package]]
 name = "timeless-api-common"
-version = "0.11.11"
+version = "0.12.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -1902,7 +1902,7 @@ dependencies = [
 
 [[package]]
 name = "timeless-authctl"
-version = "0.11.11"
+version = "0.12.0"
 dependencies = [
  "axum",
  "base64",
@@ -1917,7 +1917,7 @@ dependencies = [
 
 [[package]]
 name = "timeless-logs-api"
-version = "0.11.11"
+version = "0.12.0"
 dependencies = [
  "axum",
  "base64",
@@ -1941,7 +1941,7 @@ dependencies = [
 
 [[package]]
 name = "timeless-metrics-api"
-version = "0.11.11"
+version = "0.12.0"
 dependencies = [
  "axum",
  "bytes",
@@ -1966,7 +1966,7 @@ dependencies = [
 
 [[package]]
 name = "timeless-traces-api"
-version = "0.11.11"
+version = "0.12.0"
 dependencies = [
  "axum",
  "base64",

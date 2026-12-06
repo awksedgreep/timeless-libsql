@@ -10,9 +10,14 @@ capability document remains authoritative for a particular binary pairing.
 See the [compatibility statement](docs/COMPATIBILITY.md) and
 [upgrade guide](docs/UPGRADE.md).
 
-<!-- release-target: 0.11.11 -->
+<!-- release-target: 0.12.0 -->
 
 ## [Unreleased]
+
+## [0.12.0] — 2026-12-05
+
+Both workspaces move to the 0.12 compatibility line with matching handshake
+floors; the data ABI is unchanged.
 
 ### Changed
 
@@ -32,7 +37,7 @@ See the [compatibility statement](docs/COMPATIBILITY.md) and
 - Existing traces tables must be remapped by `timeless_upgrade` before they
   open (the traces server does this at startup). The remap rewrites every
   block, and an older extension cannot read the result. See the
-  [upgrade guide](docs/UPGRADE.md#trace-layout-remap-unreleased).
+  [upgrade guide](docs/UPGRADE.md#trace-layout-remap-in-0120).
 
 ## [0.11.11] — 2026-12-05
 
