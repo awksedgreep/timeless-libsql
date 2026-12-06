@@ -324,6 +324,22 @@ An older extension cannot read a remapped table, and the 0.12 handshake
 refuses a 0.11 partner: upgrade the extension and servers together. To roll
 back, restore the backup taken in step 2.
 
+## Block encodings in 0.13.0
+
+Logs and traces blocks use smaller string-column encodings: dictionary
+codes take 1, 2 or 4 bytes instead of an 8-byte run/code pair, and a
+metadata or attribute key that every entry of a block has no longer stores a
+presence bitmap. On a typical logs table this is about 17% less storage, and
+about 5% on traces; queries return the same rows and are no slower.
+
+No upgrade step is needed. Existing blocks stay readable, and they move to
+the new encodings only as flush and optimize rewrite them.
+
+The change is one-way: a 0.12 or older extension cannot decode a block the
+0.13 extension has written, and the 0.13 handshake refuses a 0.12 partner.
+Upgrade the extension and servers together. To roll back, restore the backup
+taken in step 2.
+
 ## 2. Drain and create the rollback point
 
 For a Rust signal server, stop producers, call its flush route

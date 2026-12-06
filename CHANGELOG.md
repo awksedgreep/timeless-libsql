@@ -10,9 +10,31 @@ capability document remains authoritative for a particular binary pairing.
 See the [compatibility statement](docs/COMPATIBILITY.md) and
 [upgrade guide](docs/UPGRADE.md).
 
-<!-- release-target: 0.12.0 -->
+<!-- release-target: 0.13.0 -->
 
 ## [Unreleased]
+
+## [0.13.0] — 2026-12-06
+
+Both workspaces move to the 0.13 compatibility line with matching handshake
+floors; the data ABI is unchanged.
+
+### Changed
+
+- Storage: dictionary-encoded string columns store each code in 1, 2 or 4
+  bytes (by dictionary size), one per row or run-length encoded, whichever
+  compresses smaller, instead of 8-byte run/code pairs. Logs metadata and
+  span attribute columns no longer store a presence bitmap for a key every
+  entry of the block has. A logs table is about 17% smaller (metadata 53%
+  smaller) and a traces table about 5% smaller; queries return the same rows
+  and are no slower.
+
+### Upgrade
+
+- Nothing to run: earlier blocks stay readable and are rewritten in the new
+  encodings by flush and optimize. The change is one-way, so an older
+  extension cannot read a table this one has written to. See the
+  [upgrade guide](docs/UPGRADE.md#block-encodings-in-0130).
 
 ## [0.12.0] — 2026-12-05
 

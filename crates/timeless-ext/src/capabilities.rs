@@ -31,7 +31,7 @@ fn document() -> &'static str {
             "data_abi": DATA_ABI,
             "sql_surface_version": 1,
             "observability_schema": crate::schema::SCHEMA_VERSION,
-            "minimum_server_version": "0.12.0",
+            "minimum_server_version": "0.13.0",
             "build": {
                 "commit": env!("TIMELESS_BUILD_COMMIT_RESOLVED"),
                 "target": env!("TIMELESS_BUILD_TARGET"),
@@ -220,12 +220,12 @@ mod tests {
             "the tagged v0.3.0 artifact predates the capability handshake"
         );
         assert!(
-            env!("CARGO_PKG_VERSION").starts_with("0.12."),
-            "the current extension must remain on the documented 0.12 compatibility line"
+            env!("CARGO_PKG_VERSION").starts_with("0.13."),
+            "the current extension must remain on the documented 0.13 compatibility line"
         );
         assert_eq!(
-            value["minimum_server_version"], "0.12.0",
-            "the 0.12 line moved the server floor with the workspace bump"
+            value["minimum_server_version"], "0.13.0",
+            "the 0.13 line moved the server floor with the workspace bump"
         );
         assert_eq!(value["data_abi"], 1);
         assert_eq!(value["sql_surface_version"], 1);

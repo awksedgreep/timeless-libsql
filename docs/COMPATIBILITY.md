@@ -15,14 +15,14 @@ constants that enforce the handshake.
 
 | Contract key | Current value | Meaning |
 |---|---:|---|
-| `extension_workspace` | `0.12.0` | Current extension/core/dbhealth source line. |
-| `server_workspace` | `0.12.0` | Current metrics/logs/traces server source line. |
+| `extension_workspace` | `0.13.0` | Current extension/core/dbhealth source line. |
+| `server_workspace` | `0.13.0` | Current metrics/logs/traces server source line. |
 | `extension_data_abi` | `1` | Stored/public telemetry data compatibility generation. |
 | `sql_surface_version` | `1` | Advertised public SQL inventory generation. |
-| `extension_minimum_server` | `0.12.0` | Oldest server accepted by the current extension document. |
+| `extension_minimum_server` | `0.13.0` | Oldest server accepted by the current extension document. |
 | `server_data_schema` | `1` | Additive `_timeless_schema_migrations` ledger generation. |
 | `server_required_data_abi` | `1` | Data ABI required by all current signal servers. |
-| `server_minimum_extension` | `0.12.0` | Oldest extension semantic version considered by current servers. |
+| `server_minimum_extension` | `0.13.0` | Oldest extension semantic version considered by current servers. |
 
 <!-- public-compatibility-versions:end -->
 
@@ -158,13 +158,29 @@ cannot open a remapped traces table. The handshake refuses a mixed
 0.12/0.11 pairing. See the
 [upgrade guide](UPGRADE.md#trace-layout-remap-in-0120).
 
+### Behavior changes on the 0.13 line
+
+- Logs and traces blocks written by the 0.13 extension store dictionary
+  string codes 1, 2 or 4 bytes wide instead of 8-byte run/code pairs, and
+  shredded metadata or attribute columns omit the presence bitmap of a key
+  every entry has. Older blocks stay readable and are rewritten in the new
+  encodings only as flush and optimize rewrite them; nothing is remapped.
+- Queries return the same rows.
+
+The data ABI is unchanged, but the change is one-way: a 0.12 or older
+extension cannot decode a block the 0.13 extension has written. The
+handshake refuses a mixed 0.13/0.12 pairing. See the
+[upgrade guide](UPGRADE.md#block-encodings-in-0130).
+
 ## Supported artifact pairings
 
 | Extension | Rust server | Verdict | Reason |
 |---|---|---|---|
-| current `0.12.x` | matching current `0.12.x` | supported when the full capability preflight passes | Both sides require data ABI 1 and the same release floor. |
-| tagged `0.4.x`–`0.11.x` | current `0.12.x` server | unsupported | The current servers declare a `0.12.0` extension floor: an older extension cannot open a traces table the 0.12 extension has remapped. |
-| `0.12.x` | tagged `0.3.x`–`0.11.x` server | unsupported | The current extension declares a `0.12.0` server floor; an older server cannot prove it understands the current API/resource contract. |
+| current `0.13.x` | matching current `0.13.x` | supported when the full capability preflight passes | Both sides require data ABI 1 and the same release floor. |
+| tagged `0.4.x`–`0.12.x` | current `0.13.x` server | unsupported | The current servers declare a `0.13.0` extension floor: an older extension cannot decode a block the 0.13 extension has written. |
+| `0.13.x` | tagged `0.3.x`–`0.12.x` server | unsupported | The current extension declares a `0.13.0` server floor; an older server cannot prove it understands the current API/resource contract. |
+| tagged `0.4.x`–`0.11.x` | `0.12.x` server | unsupported | The 0.12 servers declare a `0.12.0` extension floor: an older extension cannot open a traces table the 0.12 extension has remapped. |
+| `0.12.x` | tagged `0.3.x`–`0.11.x` server | unsupported | The 0.12 extension declares a `0.12.0` server floor; an older server cannot prove it understands the current API/resource contract. |
 | `0.11.10` or older | `0.11.11` server | supported | The 0.11.11 extension fix is absent: table-valued functions take up to 7 µs longer per call to resolve their table. The server does not depend on it. |
 | `0.11.10` or `0.11.11` | `0.11.9` or older server | supported after `timeless_upgrade` | A logs or traces table from an older extension refuses to open until its block-size table exists. A 0.11.10 server adds it at startup, but an older server does not: run `SELECT timeless_upgrade('logs')` and `SELECT timeless_upgrade('traces')` on the database first (see the [upgrade guide](UPGRADE.md#block-size-table-in-01110)). |
 | `0.11.9` or older | `0.11.10` server | supported | The 0.11.10 extension fixes are absent. Optimize merges are bounded by entry count only. A collated text equality or a REAL/TEXT timestamp value can return wrong rows. An `OR` across projections can repeat rows. Unlimited ordered scans hold every row. A second `attribute_filter` is silently ignored. Schema names are case-sensitive and modules are guessed from shadow tables. `timeless_trace_buckets` has a grid cap rather than `max_work_entries`. Fixed-width columns inflate to the generic cap. The server's startup `timeless_upgrade` finds nothing to add. |
@@ -210,6 +226,10 @@ Within data ABI 1:
 - trace duration extrema are additive private metadata: legacy blocks without
   a metadata row decode exactly, current writers publish both bounds atomically,
   and public optimize backfills them without changing the stored span payload;
+- the 0.13 string-column encodings (narrow dictionary codes and presence
+  bytes before shredded-key bitmaps) are new private codec choices inside
+  existing block codecs; every earlier encoding still decodes, and the 0.13
+  floors keep an older reader from meeting a block in the new encodings;
 - the 0.12 trace layout (whole-trace blocks, generation-4 parents, and the
   suffix-keyed trace index) is entered once through `timeless_upgrade`, which
   reads every older block generation and rewrites it; a table without the
