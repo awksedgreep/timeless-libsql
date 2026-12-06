@@ -9,27 +9,30 @@ reachable from `main`.
 
 ## Current publication status
 
-[`v0.13.0`](https://github.com/awksedgreep/timeless-libsql/releases/tag/v0.13.0)
-was published on 2026-12-06 at 06:22:04 UTC from `main` commit
-`80c3898310d96569427613d45bb66bb81ce461bb`. The first release on the 0.13
-line: dictionary-encoded string columns store narrow codes, and shredded
-metadata and attribute columns omit the presence bitmap of a key every
-entry has. A logs table is about 17% smaller and a traces table about 5%,
-with no query slower. Older blocks stay readable; the change is one-way,
-and the handshake refuses 0.12 partners. See the
-[changelog](../CHANGELOG.md) and the
-[upgrade guide](UPGRADE.md#block-encodings-in-0130).
+[`v0.14.0`](https://github.com/awksedgreep/timeless-libsql/releases/tag/v0.14.0)
+was published on 2026-12-06 at 06:57:33 UTC from `main` commit
+`7bdc256abb5d48a16402cade9b5f7d3a8261aa87`. The first release on the 0.14
+line: metrics reads are faster (`rate` over 21,600 series -31%, a
+10-minute raw range -65%), and new metrics chunks store fixed-step
+timestamps as start and step and exact-decimal values as integers. Older
+chunks stay readable; the change is one-way, and the handshake refuses 0.13
+partners. See the [changelog](../CHANGELOG.md) and the
+[upgrade guide](UPGRADE.md#metrics-chunk-encoding-in-0140).
 
-The [release workflow](https://github.com/awksedgreep/timeless-libsql/actions/runs/47616935840)
+The [release workflow](https://github.com/awksedgreep/timeless-libsql/actions/runs/47619890750)
 built, identity-checked, and install/remove-drilled the three native
 Linux/macOS archives (Linux x86-64, Linux AArch64, macOS Apple Silicon),
 verified the complete outer `SHA256SUMS`, and published the three archives
 plus that checksum file as permanent release assets. All assets were
 downloaded and verified after publication, including outer and inner
-checksums and manifest source identities (version `0.13.0`, commit
-`80c3898` on every target), and the published macOS extension read, wrote
-and optimized a logs table written by 0.12.0. The complete post-bump local
-checklist in [RELEASING.md](RELEASING.md) passed before the tag.
+checksums and manifest source identities (version `0.14.0`, commit
+`7bdc256` on every target), and the published macOS extension read, wrote
+and compacted a metrics table written by 0.12.0. The complete post-bump
+local checklist in [RELEASING.md](RELEASING.md) passed before the tag.
+
+`v0.13.0` (commit `80c3898`) was the last 0.13 release; it narrowed the
+logs and traces string encodings (see the
+[upgrade guide](UPGRADE.md#block-encodings-in-0130)).
 
 `v0.12.0` (commit `027a18f`) was the last 0.12 release; it moved traces to
 whole-trace blocks (see the
@@ -49,7 +52,7 @@ logs-review milestones;
 same day and verified the same way.
 
 This is the current download channel. Complete published releases also exist
-for `v0.12.0`, `v0.11.11`, `v0.11.10`, `v0.11.9`, `v0.11.8`, `v0.11.7`, `v0.11.6`, `v0.11.5`, `v0.11.4`, `v0.11.3`, `v0.11.2`, `v0.11.1`, `v0.11.0`, `v0.10.0`, `v0.9.0`, `v0.8.17`, `v0.8.16`, `v0.8.15`, `v0.8.14`, `v0.8.13`, `v0.8.12`, `v0.8.11`, `v0.8.10`, `v0.8.9`, `v0.8.8`, `v0.8.7`, `v0.8.6`, `v0.8.5`, `v0.8.4`, `v0.8.3`, `v0.8.2`,
+for `v0.13.0`, `v0.12.0`, `v0.11.11`, `v0.11.10`, `v0.11.9`, `v0.11.8`, `v0.11.7`, `v0.11.6`, `v0.11.5`, `v0.11.4`, `v0.11.3`, `v0.11.2`, `v0.11.1`, `v0.11.0`, `v0.10.0`, `v0.9.0`, `v0.8.17`, `v0.8.16`, `v0.8.15`, `v0.8.14`, `v0.8.13`, `v0.8.12`, `v0.8.11`, `v0.8.10`, `v0.8.9`, `v0.8.8`, `v0.8.7`, `v0.8.6`, `v0.8.5`, `v0.8.4`, `v0.8.3`, `v0.8.2`,
 `v0.8.1`, `v0.8.0`,
 `v0.7.9`, `v0.7.8`, `v0.7.7`, `v0.7.6`, `v0.7.5` back through `v0.7.1`,
 `v0.6.4`, `v0.6.2`, `v0.6.1`, `v0.6.0`, `v0.5.0`, and `v0.4.2`.
